@@ -1,1 +1,9 @@
-{}
+{
+  "mobileNavbarCommands": [
+    "app:show-tab-switcher",
+    "switcher:open",
+    "app:go-back",
+    "app:go-forward",
+    "graph:open"
+  ]
+}

@@ -11,17 +11,10 @@
             "id": "8ba15ff428125a57",
             "type": "leaf",
             "state": {
-              "type": "markdown",
-              "state": {
-                "file": "README.md",
-                "mode": "source",
-                "source": false,
-                "backlinks": null,
-                "propertiesDisplay": null,
-                "inlineTitle": null
-              },
-              "icon": "lucide-file",
-              "title": "README"
+              "type": "graph",
+              "state": {},
+              "icon": "lucide-git-fork",
+              "title": "Graph view"
             }
           }
         ]
@@ -178,9 +171,10 @@
   },
   "active": "8ba15ff428125a57",
   "lastOpenFiles": [
+    "Project and Memory.md",
+    "README.md",
     "Roadmap.md",
     "Recovery.md",
-    "Project and Memory.md",
     "Computing and Vision.md",
     "Collaboration.md",
     "Architecture.md",
