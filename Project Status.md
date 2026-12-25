@@ -44,3 +44,6 @@ Task details reload and show the latest persisted local handoff after app reopen
 
 ## Explicit task progress
 Running tasks now support local, explicitly reported 0–100% progress with validation, a durable activity event and metadata-only export. The Android task details include a touch +10% reporting control and a clearly labeled local estimate; 100% never changes task state or claims successful provider execution. The simulation test confirms 10% survives interruption, handoff and reopen. Existing snapshots without a progress field remain supported. 83 host test entries passed, no failures; host and ARM64 Clippy and native build passed. QA4 predates this source update, no phone runtime verification.
+
+## QA5 packaging
+Version 0.1.4 (code 5) packages the already-tested receipt and local progress changes. Signed Android ARM64 debug APK, alignment and v2/v3 signatures verified; 2,097,602 bytes; SHA256 d3e51ee435c07da1e5f6ed8b1da62efb19486564b2ff42bb9417c656970a122a. No physical-device run.
