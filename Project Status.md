@@ -25,3 +25,7 @@ Next: implement local database and real editable task/agent workflows, then chec
 - Remaining: real phone run, custom input and accessible UI, durable recovery context, explicit reviewed export from Android, Git integration.
 
 Next: test physical QA2, add durable handoff artifact and text input access. Preserve the user's mobile sync edits.
+
+## Durable handoff checkpoint
+Follow-up integration: schema 2 upgrades schema 1 transactionally. A simulated handoff now saves the bounded recovery package, exact source snapshot and new owner in one SQLite transaction. Reopening reads a validated receipt; stale revisions cannot transfer again. History capped at 128 records per project. Actual UI touch-model test checks stored receipt after handoff. 76 host test entries, zero failures; ARM64 build and Clippy pass. QA3 debug APK SHA256 7b00b3dff84c1efb047541ce586e990fd99d4e84587ca3d911b821444efeaa7c.
+No physical-device test or actual agent execution. User-authored context and accessible input remain open, as does Android vault sync. Next: richer text/IME UI and reviewed export.

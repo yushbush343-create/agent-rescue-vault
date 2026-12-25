@@ -14,9 +14,16 @@ use std::{
 };
 
 const DB_NAME: &str = "agent-rescue.sqlite3";
-const SCHEMA: i64 = 1;
+const SCHEMA: i64 = 2;
+const HANDOFF_TABLE: &str = "CREATE TABLE handoffs (project_id TEXT NOT NULL REFERENCES projects(id), task_id TEXT NOT NULL, source_revision INTEGER NOT NULL CHECK(source_revision>0), result_revision INTEGER NOT NULL CHECK(result_revision=source_revision+1), to_agent TEXT NOT NULL, payload BLOB NOT NULL CHECK(length(payload)<=131072), snapshot BLOB NOT NULL CHECK(length(snapshot)<=4194304), PRIMARY KEY(project_id,task_id,source_revision));";
 const APP_ID: i64 = 0x4152_4553;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoffReceipt {
+    pub package: crate::recovery::RecoveryPackage,
+    pub to_agent: String,
+    pub result_revision: u64,
+}
 pub struct DatabaseStore {
     root: PathBuf,
 }
@@ -64,7 +71,7 @@ impl DatabaseStore {
             if count != 0 {
                 return Err(RescueError::Invalid("unrecognized database"));
             }
-        } else if version != SCHEMA || app != APP_ID {
+        } else if !(1..=SCHEMA).contains(&version) || app != APP_ID {
             return Err(RescueError::Invalid("unknown database schema"));
         }
         c.pragma_update(None, "journal_mode", "DELETE")?;
@@ -83,7 +90,11 @@ impl DatabaseStore {
                 return Err(RescueError::Invalid("unrecognized database"));
             }
             tx.execute_batch("CREATE TABLE projects (id TEXT PRIMARY KEY NOT NULL, revision INTEGER NOT NULL CHECK(revision > 0), payload BLOB NOT NULL CHECK(length(payload) <= 4194304), legacy_digest TEXT);")?;
+            tx.execute_batch(HANDOFF_TABLE)?;
             tx.pragma_update(None, "application_id", APP_ID)?;
+            tx.pragma_update(None, "user_version", SCHEMA)?;
+        } else if version == 1 && app == APP_ID {
+            tx.execute_batch(HANDOFF_TABLE)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
         } else if version != SCHEMA || app != APP_ID {
             return Err(RescueError::Invalid("unknown database schema"));
@@ -206,6 +217,93 @@ impl DatabaseStore {
         }
         tx.commit()?;
         Ok(p)
+    }
+    /// Save source package, immutable snapshot and ownership transfer as one transaction.
+    /// Limited to explicit local simulations; never starts external execution.
+    pub fn handoff_simulated(
+        &self,
+        project: &str,
+        task: &str,
+        from: &str,
+        to: &str,
+        expected: u64,
+        context: crate::recovery::RecoveryContext,
+    ) -> Result<(Project, HandoffReceipt)> {
+        validate_id(project)?;
+        validate_id(task)?;
+        validate_id(from)?;
+        validate_id(to)?;
+        let mut c = self.connect()?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let p = self
+            .import(&tx, project)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "project not found"))?;
+        if p.revision() != expected {
+            return Err(RescueError::Conflict {
+                expected: Some(expected),
+                actual: Some(p.revision()),
+            });
+        }
+        let package = crate::recovery::RecoveryPackage::create(&p, task, context)?;
+        let snapshot = encode_project(&p)?;
+        let mut next = p.clone();
+        crate::simulation::reassign(&mut next, task, from, to)?;
+        let next = self.save_in(&tx, &next, Some(expected))?;
+        let count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM handoffs WHERE project_id=?1",
+            params![project],
+            |r| r.get(0),
+        )?;
+        if count >= 128 {
+            return Err(RescueError::Invalid("handoff history limit"));
+        }
+        let result_revision = next.revision();
+        tx.execute("INSERT INTO handoffs(project_id,task_id,source_revision,result_revision,to_agent,payload,snapshot)VALUES(?1,?2,?3,?4,?5,?6,?7)",params![project,task,i64::try_from(expected).map_err(|_|RescueError::Invalid("revision overflow"))?,i64::try_from(result_revision).map_err(|_|RescueError::Invalid("revision overflow"))?,to,package.to_json()?,snapshot])?;
+        tx.commit()?;
+        Ok((
+            next,
+            HandoffReceipt {
+                package,
+                to_agent: to.into(),
+                result_revision,
+            },
+        ))
+    }
+    pub fn handoff_receipt(
+        &self,
+        project: &str,
+        task: &str,
+        source_revision: u64,
+    ) -> Result<HandoffReceipt> {
+        validate_id(project)?;
+        validate_id(task)?;
+        let c = self.connect()?;
+        let (result_revision,to_agent,payload,snapshot):(i64,String,Vec<u8>,Vec<u8>)=c.query_row("SELECT result_revision,to_agent,payload,snapshot FROM handoffs WHERE project_id=?1 AND task_id=?2 AND source_revision=?3",params![project,task,i64::try_from(source_revision).map_err(|_|RescueError::Invalid("revision overflow"))?],|r|{
+            let payload=r.get_ref(2)?.as_blob()?;
+            let snapshot=r.get_ref(3)?.as_blob()?;
+            if payload.len()>crate::recovery::MAX_PACKAGE_BYTES||snapshot.len() as u64>MAX_BYTES{return Err(rusqlite::Error::InvalidQuery)}
+            Ok((r.get(0)?,r.get(1)?,payload.to_vec(),snapshot.to_vec()))
+        })?;
+        validate_id(&to_agent)?;
+        let result_revision = u64::try_from(result_revision).map_err(|_| RescueError::Integrity)?;
+        if source_revision.checked_add(1) != Some(result_revision) {
+            return Err(RescueError::Integrity);
+        }
+        let package = crate::recovery::RecoveryPackage::from_json(&payload)?;
+        let p = decode_project(project, &snapshot)?;
+        if package.project_revision() != source_revision || package.task_id() != task {
+            return Err(RescueError::Integrity);
+        }
+        package.validate_against(&p)?;
+        // Independently enforce that the same handoff was valid for the recorded state.
+        let from = package.assignee().ok_or(RescueError::Integrity)?.to_owned();
+        let mut candidate = p;
+        crate::simulation::reassign(&mut candidate, task, &from, &to_agent)?;
+        Ok(HandoffReceipt {
+            package,
+            to_agent,
+            result_revision,
+        })
     }
     pub fn integrity_check(&self) -> Result<String> {
         let c = self.connect()?;

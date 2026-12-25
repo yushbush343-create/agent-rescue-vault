@@ -154,3 +154,78 @@ fn database_and_sidecar_symlinks_rejected() {
         );
     }
 }
+
+#[test]
+fn durable_handoff_binds_package_to_transaction_and_reopens() {
+    use rescue_core::{
+        agents::{AgentKind, AgentRole},
+        recovery::RecoveryContext,
+        simulation,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = DatabaseStore::new(dir.path());
+    let mut p = Project::new("demo", "Demo").unwrap();
+    p.add_task("work", "Work").unwrap();
+    for id in ["a", "b"] {
+        p.register_agent(id, id, AgentRole::Developer, AgentKind::Simulated)
+            .unwrap();
+    }
+    simulation::start(&mut p, "work", "a").unwrap();
+    simulation::interrupt(&mut p, "work", "a").unwrap();
+    let p = store.save(&p, None).unwrap();
+    let ctx = RecoveryContext {
+        summary: "Interrupted local simulation".into(),
+        next_action: "Review and resume".into(),
+        remaining_work: vec![],
+        attempted_solutions: vec![],
+        evidence: vec![],
+        artifacts: vec![],
+    };
+    let (next, receipt) = store
+        .handoff_simulated("demo", "work", "a", "b", p.revision(), ctx.clone())
+        .unwrap();
+    assert_eq!(next.agents().assignee("work"), Some("b"));
+    assert!(
+        store
+            .handoff_simulated("demo", "work", "b", "a", p.revision(), ctx)
+            .is_err()
+    );
+    let reopened = DatabaseStore::new(dir.path());
+    let stored = reopened
+        .handoff_receipt("demo", "work", p.revision())
+        .unwrap();
+    assert_eq!(receipt, stored);
+    assert_eq!(
+        stored.package.context().summary,
+        "Interrupted local simulation"
+    );
+    assert_eq!(stored.to_agent, "b");
+    assert_eq!(stored.result_revision, next.revision());
+    stored.package.validate_against(&p).unwrap();
+    assert_eq!(reopened.load("demo").unwrap(), next);
+}
+
+#[test]
+fn schema_one_upgrades_without_losing_saved_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = DatabaseStore::new(dir.path());
+    let p = d
+        .save(&Project::new("demo", "Demo").unwrap(), None)
+        .unwrap();
+    let conn = rusqlite::Connection::open(dir.path().join("agent-rescue.sqlite3")).unwrap();
+    conn.execute_batch("DROP TABLE handoffs; PRAGMA user_version=1;")
+        .unwrap();
+    drop(conn);
+    assert_eq!(d.load("demo").unwrap(), p);
+    let conn = rusqlite::Connection::open(dir.path().join("agent-rescue.sqlite3")).unwrap();
+    assert_eq!(
+        conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM handoffs", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}

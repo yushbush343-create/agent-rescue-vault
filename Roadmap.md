@@ -21,6 +21,7 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [x] Host regression and security tests
 - [x] SQLite database, transactional migration, revision-safe writes
 - [x] Offline touch-driven task/agent simulation and recovery handoff workflow
+- [x] Persist simulated handoff packages and source snapshots atomically
 - [ ] Complete accessible dashboard, custom text/IME task editing and themes
 - [ ] First physical Android launch and workflow verification
 
