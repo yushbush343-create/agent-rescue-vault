@@ -13,7 +13,7 @@
             "state": {
               "type": "markdown",
               "state": {
-                "file": "Project Status.md",
+                "file": "app/docs/ARCHITECTURE.md",
                 "mode": "source",
                 "source": false,
                 "backlinks": null,
@@ -21,7 +21,7 @@
                 "inlineTitle": null
               },
               "icon": "lucide-file",
-              "title": "Project Status"
+              "title": "ARCHITECTURE"
             }
           }
         ]
@@ -178,8 +178,8 @@
   },
   "active": "8ba15ff428125a57",
   "lastOpenFiles": [
-    "Roadmap.md",
     "Project Status.md",
+    "Roadmap.md",
     "app/crates/rescue-core/tests/wave2.rs",
     "app/crates/rescue-core/tests/database.rs",
     "app/crates/rescue-core/src/simulation.rs",
