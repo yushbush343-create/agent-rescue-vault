@@ -32,3 +32,6 @@
 - Actual QA6 device launch reached Projects but failed to open SQLite; owner screenshot.
 - RED: Android-style ancestor symlink fixture reproduced SQLite CannotOpen extended 1550.
 - GREEN: 117 host test entries including catalog creation/reopen through system alias, native first-launch controller, and state-root/database/sidecar symlink rejection; 0 failures/skips. No on-device QA7 run yet.
+
+## QA8 visual redesign
+118 host entries passed, zero failures/skips, including live Rust presentation assertions for empty state, navigation, local metrics and task rows. Host/Android Clippy and signed ARM64 native/DEX build passed. APK SHA256 9ef96c89f0dc62eb34708686880b8935b265e407d77e497af1cec784759b640d. Physical Android layout and accessibility remain unverified.
