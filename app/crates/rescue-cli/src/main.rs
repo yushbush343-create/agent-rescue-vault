@@ -2,7 +2,7 @@ use rescue_core::memory_export::{render_task_history, write_new_markdown};
 use rescue_core::{Project, TaskState, database::DatabaseStore as Store};
 use std::path::{Path, PathBuf};
 fn usage() -> &'static str {
-    "usage: rescue-cli <store-dir> <new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST>"
+    "usage: rescue-cli <store-dir> <new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST>"
 }
 fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let [root, command, rest @ ..] = args else {
@@ -54,6 +54,11 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         ("rename", [id, task, title]) => {
             let mut p = store.load(id)?;
             p.rename_task(task, title)?;
+            store.save(&p, Some(p.revision()))?
+        }
+        ("progress", [id, task, percent]) => {
+            let mut p = store.load(id)?;
+            p.record_task_progress(task, percent.parse()?)?;
             store.save(&p, Some(p.revision()))?
         }
         ("transition", [id, task, state]) => {

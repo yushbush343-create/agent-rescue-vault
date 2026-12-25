@@ -41,3 +41,6 @@ The native task detail screen now opens a simple touch keyboard for pending-task
 
 ## Recovery receipt discovery
 Task details reload and show the latest persisted local handoff after app reopen, including previous owner, recipient and source revision; the desktop CLI can explicitly display the selected private receipt and recovery summary. This is historical evidence, not a claim that the former handoff is still current or a real provider ran. 82 host test entries passed; host and ARM64 Clippy and native build passed. QA4 attachment predates this follow-up; physical runtime remains pending.
+
+## Explicit task progress
+Running tasks now support local, explicitly reported 0–100% progress with validation, a durable activity event and metadata-only export. The Android task details include a touch +10% reporting control and a clearly labeled local estimate; 100% never changes task state or claims successful provider execution. The simulation test confirms 10% survives interruption, handoff and reopen. Existing snapshots without a progress field remain supported. 83 host test entries passed, no failures; host and ARM64 Clippy and native build passed. QA4 predates this source update, no phone runtime verification.

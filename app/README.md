@@ -52,3 +52,6 @@ technology, and actual Android runtime QA are still pending.
 The desktop CLI `rescue-cli STORE show-handoff PROJECT TASK` displays the latest
 validated saved receipt, including **private** context. Do not paste its output
 into a public vault; use the separate reviewed metadata export.
+
+`rescue-cli STORE progress PROJECT TASK PERCENT` records a local estimate for
+a running task. It cannot automatically complete a task, even at 100%.

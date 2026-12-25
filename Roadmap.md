@@ -26,6 +26,7 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [x] Pending-task rename API and CLI with durable metadata history (Phase 2 subset)
 - [x] Native limited touch title editor with revision-safe save/cancel
 - [x] Discover and display latest durable simulated handoff receipt after reopen
+- [x] Explicit local task progress and durable history, including simulated handoff (Phase 2 subset)
 - [ ] Complete accessible dashboard, custom text/IME task editing and themes
 - [ ] First physical Android launch and workflow verification
 

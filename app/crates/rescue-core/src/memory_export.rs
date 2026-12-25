@@ -120,6 +120,13 @@ pub fn render_task_history(project: &Project) -> Result<ReviewedMarkdown> {
             task.state()
         )
         .unwrap();
+        if let Some(percent) = task.reported_progress() {
+            writeln!(
+                out,
+                "  - Locally reported progress: {percent}% (not independently verified)"
+            )
+            .unwrap();
+        }
         let deps = project.workflow().dependencies(task.id());
         if !deps.is_empty() {
             out.push_str("  - Dependencies:");
@@ -156,6 +163,9 @@ pub fn render_task_history(project: &Project) -> Result<ReviewedMarkdown> {
         match event.kind {
             ActivityKind::Created => out.push_str("Created\n"),
             ActivityKind::Renamed => out.push_str("Renamed\n"),
+            ActivityKind::ProgressReported { percent } => {
+                writeln!(out, "Locally reported progress: {percent}%").unwrap()
+            }
             ActivityKind::DependenciesChanged => out.push_str("Dependencies changed\n"),
             ActivityKind::Transition { from, to } => {
                 writeln!(out, "State: {from:?} → {to:?}").unwrap()

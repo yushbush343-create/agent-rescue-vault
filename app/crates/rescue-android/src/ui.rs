@@ -65,6 +65,7 @@ pub(crate) enum Action {
     TitleDelete,
     TitleCancel,
     TitleSave,
+    ReportProgress,
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Rect {
@@ -208,7 +209,8 @@ impl Ui {
             | Action::Interrupt
             | Action::Handoff
             | Action::Complete
-            | Action::Checkpoint => {
+            | Action::Checkpoint
+            | Action::ReportProgress => {
                 self.mutate(action);
             }
         }
@@ -428,6 +430,19 @@ impl Ui {
                     )?;
                 }
                 Action::Checkpoint => {}
+                Action::ReportProgress => {
+                    let id =
+                        selected.ok_or(rescue_core::RescueError::Invalid("no selected task"))?;
+                    let task = candidate
+                        .tasks()
+                        .iter()
+                        .find(|t| t.id() == id)
+                        .ok_or(rescue_core::RescueError::Invalid("unknown task"))?;
+                    let percent = task
+                        .reported_progress()
+                        .map_or(10, |p| p.saturating_add(10).min(100));
+                    candidate.record_task_progress(id, percent)?;
+                }
                 Action::Assign | Action::Start | Action::Interrupt | Action::Complete => {
                     if !self
                         .details_actions()
@@ -564,6 +579,12 @@ impl Ui {
                 })
             }
             Route::Detail => {
+                if self.current_task().is_some_and(|t| {
+                    t.state() == TaskState::Running && t.reported_progress() != Some(100)
+                }) && layout.progress().contains(x, y)
+                {
+                    return Some(Action::ReportProgress);
+                }
                 if self
                     .current_task()
                     .is_some_and(|t| t.state() == TaskState::Pending)
@@ -648,6 +669,14 @@ impl Layout {
             y: 198,
             w: width,
             h: 46,
+        }
+    }
+    fn progress(self) -> Rect {
+        Rect {
+            x: self.w - 120,
+            y: 72,
+            w: 96,
+            h: 28,
         }
     }
     fn edit_title(self) -> Rect {
@@ -1102,8 +1131,21 @@ pub(crate) fn render(ui: &Ui, layout: Layout) -> Canvas {
                 if t.state() == TaskState::Pending {
                     c.button(layout.edit_title(), "EDIT TITLE", false);
                 }
+                if t.state() == TaskState::Running && t.reported_progress() != Some(100) {
+                    c.button(layout.progress(), "REPORT +10%", false);
+                }
                 if wide {
                     c.text(24, 184, ui.status, 1, SECONDARY, (layout.w - 48) / 6);
+                    if let Some(percent) = t.reported_progress() {
+                        c.text(
+                            layout.w - 240,
+                            136,
+                            &format!("REPORTED {percent}% / LOCAL"),
+                            1,
+                            SECONDARY,
+                            36,
+                        );
+                    }
                     if let Some(receipt) = &ui.last_handoff {
                         c.text(
                             layout.w - 240,
@@ -1116,6 +1158,16 @@ pub(crate) fn render(ui: &Ui, layout: Layout) -> Canvas {
                     }
                 }
                 if !wide {
+                    if let Some(percent) = t.reported_progress() {
+                        c.text(
+                            24,
+                            249,
+                            &format!("REPORTED {percent}% / LOCAL ESTIMATE"),
+                            1,
+                            ACCENT,
+                            50,
+                        );
+                    }
                     c.text(24, 265, ui.status, 1, SECONDARY, (layout.w - 48) / 6);
                     c.text(
                         24,
@@ -1290,6 +1342,9 @@ fn glyph(c: char) -> [u8; 7] {
         '9' => [14, 17, 17, 15, 1, 1, 14],
         '-' => [0, 0, 0, 31, 0, 0, 0],
         '/' => [1, 2, 2, 4, 8, 8, 16],
+        '%' => [25, 25, 2, 4, 8, 19, 19],
+        '+' => [0, 4, 4, 31, 4, 4, 0],
+        '_' => [0, 0, 0, 0, 0, 0, 31],
         ':' => [0, 4, 4, 0, 4, 4, 0],
         '.' => [0, 0, 0, 0, 0, 6, 6],
         ' ' => [0; 7],
@@ -1349,6 +1404,8 @@ mod tests {
         tap(&mut ui, l, l.task_row(0), Action::SelectTask(0));
         tap(&mut ui, l, l.detail_button(0), Action::Assign);
         tap(&mut ui, l, l.detail_button(0), Action::Start);
+        tap(&mut ui, l, l.progress(), Action::ReportProgress);
+        assert_eq!(ui.current_task().unwrap().reported_progress(), Some(10));
         let revision = ui.project.as_ref().unwrap().revision();
         tap(&mut ui, l, l.checkpoint(), Action::Checkpoint);
         assert_eq!(ui.project.as_ref().unwrap().revision(), revision + 1);
@@ -1373,6 +1430,7 @@ mod tests {
         tap(&mut ui, l, l.task_row(0), Action::SelectTask(0));
         assert_eq!(ui.current_task().unwrap().state(), TaskState::Interrupted);
         assert_eq!(ui.last_handoff.as_ref(), Some(&receipt));
+        assert_eq!(ui.current_task().unwrap().reported_progress(), Some(10));
         tap(&mut ui, l, l.detail_button(0), Action::Start);
         tap(&mut ui, l, l.detail_button(1), Action::Complete);
         assert_eq!(ui.completed(), 1);

@@ -67,6 +67,8 @@ pub struct Task {
     id: String,
     title: String,
     state: TaskState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reported_progress: Option<u8>,
 }
 impl Task {
     pub fn id(&self) -> &str {
@@ -74,6 +76,9 @@ impl Task {
     }
     pub fn title(&self) -> &str {
         &self.title
+    }
+    pub fn reported_progress(&self) -> Option<u8> {
+        self.reported_progress
     }
     pub fn state(&self) -> TaskState {
         self.state
@@ -175,6 +180,7 @@ impl Project {
             id: id.into(),
             title: title.into(),
             state: TaskState::Pending,
+            reported_progress: None,
         });
         Ok(())
     }
@@ -194,6 +200,28 @@ impl Project {
         }
         self.workflow.record_renamed(id)?;
         task.title = title.into();
+        Ok(())
+    }
+    /// User-recorded estimate, not evidence of successful execution.
+    pub fn record_task_progress(&mut self, id: &str, value: u8) -> Result<()> {
+        if value > 100 {
+            return Err(RescueError::Invalid("progress range"));
+        }
+        let task = self
+            .tasks
+            .iter_mut()
+            .find(|t| t.id == id)
+            .ok_or(RescueError::Invalid("unknown task"))?;
+        if task.state != TaskState::Running {
+            return Err(RescueError::Invalid(
+                "only running task progress can change",
+            ));
+        }
+        if task.reported_progress == Some(value) {
+            return Ok(());
+        }
+        self.workflow.record_progress(id, value)?;
+        task.reported_progress = Some(value);
         Ok(())
     }
     pub fn transition(&mut self, id: &str, next: TaskState) -> Result<()> {
@@ -266,6 +294,9 @@ impl Project {
         for t in &self.tasks {
             validate_id(&t.id)?;
             validate_title(&t.title)?;
+            if t.reported_progress.is_some_and(|value| value > 100) {
+                return Err(RescueError::Invalid("progress range"));
+            }
             if !seen.insert(&t.id) {
                 return Err(RescueError::Invalid("duplicate task"));
             }

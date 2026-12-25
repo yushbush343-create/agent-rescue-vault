@@ -29,6 +29,7 @@ pub enum ActivityKind {
     Transition { from: TaskState, to: TaskState },
     DependenciesChanged,
     Renamed,
+    ProgressReported { percent: u8 },
 }
 
 impl TaskWorkflow {
@@ -136,6 +137,10 @@ impl TaskWorkflow {
         self.record(id, ActivityKind::Renamed)
     }
 
+    pub(crate) fn record_progress(&mut self, id: &str, percent: u8) -> Result<()> {
+        self.record(id, ActivityKind::ProgressReported { percent })
+    }
+
     pub fn record_transition(&mut self, id: &str, from: TaskState, to: TaskState) -> Result<()> {
         if !from.can_transition(to) {
             return Err(RescueError::Invalid("activity transition"));
@@ -235,6 +240,7 @@ impl TaskWorkflow {
         let first = self.next_sequence - len;
         let mut historical_states: BTreeMap<&str, TaskState> = BTreeMap::new();
         let mut seen_events = BTreeSet::new();
+        let mut progress = BTreeMap::new();
         for (i, event) in self.activity.iter().enumerate() {
             if event.sequence != first + i as u64 || !by_id.contains_key(event.task_id.as_str()) {
                 return Err(RescueError::Invalid("activity sequence or task"));
@@ -257,6 +263,16 @@ impl TaskWorkflow {
                     }
                     historical_states.insert(id, to);
                 }
+                ActivityKind::ProgressReported { percent } => {
+                    if percent > 100
+                        || historical_states
+                            .get(id)
+                            .is_some_and(|state| *state != TaskState::Running)
+                    {
+                        return Err(RescueError::Invalid("progress activity"));
+                    }
+                    progress.insert(id, percent);
+                }
                 ActivityKind::DependenciesChanged | ActivityKind::Renamed => {
                     if historical_states
                         .get(id)
@@ -269,6 +285,18 @@ impl TaskWorkflow {
                 }
             }
             seen_events.insert(id);
+        }
+        for (id, percent) in progress {
+            if tasks
+                .iter()
+                .find(|t| t.id() == id)
+                .and_then(Task::reported_progress)
+                != Some(percent)
+            {
+                return Err(RescueError::Invalid(
+                    "progress activity does not match task",
+                ));
+            }
         }
         for (id, historical) in historical_states {
             if by_id.get(id) != Some(&historical) {
@@ -287,6 +315,7 @@ mod tests {
             id: id.into(),
             title: id.into(),
             state,
+            reported_progress: None,
         }
     }
     #[test]
