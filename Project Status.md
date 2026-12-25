@@ -32,3 +32,6 @@ No physical-device test or actual agent execution. User-authored context and acc
 
 ## Reviewed desktop vault export
 The CLI now previews metadata-only task history and requires the exact BLAKE3 digest of the preview to write a new Markdown note to an existing, user-selected vault directory. Wrong or stale digests and existing destinations are rejected; no Git operation or network publication is performed. Regression: 77 host test entries, zero failures; host Clippy passes. Android file picker, synchronization and automatic conflict recovery remain open. QA3 is unchanged.
+
+## Task editing foundation
+Pending tasks can now be renamed through the Rust API and desktop CLI without changing IDs, assignment or prerequisite links. Invalid and non-pending edits fail; identical names do not add a duplicate activity entry. The persisted rename event exports only its type, never the title. Host regression: 79 passing entries, zero failures; host Clippy passes. Android text input is not yet wired.

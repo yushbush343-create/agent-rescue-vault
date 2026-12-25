@@ -28,6 +28,7 @@ pub enum ActivityKind {
     Created,
     Transition { from: TaskState, to: TaskState },
     DependenciesChanged,
+    Renamed,
 }
 
 impl TaskWorkflow {
@@ -129,6 +130,10 @@ impl TaskWorkflow {
 
     pub fn record_created(&mut self, id: &str) -> Result<()> {
         self.record(id, ActivityKind::Created)
+    }
+
+    pub(crate) fn record_renamed(&mut self, id: &str) -> Result<()> {
+        self.record(id, ActivityKind::Renamed)
     }
 
     pub fn record_transition(&mut self, id: &str, from: TaskState, to: TaskState) -> Result<()> {
@@ -252,13 +257,13 @@ impl TaskWorkflow {
                     }
                     historical_states.insert(id, to);
                 }
-                ActivityKind::DependenciesChanged => {
+                ActivityKind::DependenciesChanged | ActivityKind::Renamed => {
                     if historical_states
                         .get(id)
                         .is_some_and(|state| *state != TaskState::Pending)
                     {
                         return Err(RescueError::Invalid(
-                            "dependency activity during non-pending task",
+                            "edit activity during non-pending task",
                         ));
                     }
                 }

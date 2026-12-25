@@ -155,6 +155,7 @@ pub fn render_task_history(project: &Project) -> Result<ReviewedMarkdown> {
         .unwrap();
         match event.kind {
             ActivityKind::Created => out.push_str("Created\n"),
+            ActivityKind::Renamed => out.push_str("Renamed\n"),
             ActivityKind::DependenciesChanged => out.push_str("Dependencies changed\n"),
             ActivityKind::Transition { from, to } => {
                 writeln!(out, "State: {from:?} → {to:?}").unwrap()

@@ -38,3 +38,7 @@ Read the preview first and substitute its displayed digest. A changed snapshot o
 wrong digest rejects the export, as does an existing destination. The export
 omits free-form titles and recovery payloads; inspect identifiers before sharing.
 This is a local file write, not automatic Git synchronization or proof of human review.
+
+Task editing: `rescue-cli STORE rename PROJECT TASK "New title"` updates a pending
+task and records a metadata-only rename event. Running and completed task titles
+are intentionally immutable in this version. Android text editing remains open.

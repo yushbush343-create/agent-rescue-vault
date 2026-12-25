@@ -60,3 +60,38 @@ fn preview_and_reviewed_export_are_explicit_and_no_clobber() {
     );
     assert!(!vault.path().join("Stale.md").exists());
 }
+
+#[test]
+fn rename_command_keeps_id_and_rejects_invalid_pending_title() {
+    let root = tempfile::tempdir().unwrap();
+    let r = root.path().to_str().unwrap();
+    assert!(cmd(&[r, "new", "demo", "Project"]).status.success());
+    assert!(
+        cmd(&[r, "add", "demo", "task-a", "Original"])
+            .status
+            .success()
+    );
+    assert!(!cmd(&[r, "rename", "demo", "task-a", ""]).status.success());
+    assert!(
+        cmd(&[r, "rename", "demo", "task-a", "New title"])
+            .status
+            .success()
+    );
+    let show = cmd(&[r, "show", "demo"]);
+    assert!(show.status.success());
+    assert!(
+        String::from_utf8(show.stdout)
+            .unwrap()
+            .contains("task-a: New title [Pending]")
+    );
+    assert!(
+        cmd(&[r, "transition", "demo", "task-a", "running"])
+            .status
+            .success()
+    );
+    assert!(
+        !cmd(&[r, "rename", "demo", "task-a", "Invalid edit"])
+            .status
+            .success()
+    );
+}

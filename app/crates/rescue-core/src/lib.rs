@@ -178,6 +178,24 @@ impl Project {
         });
         Ok(())
     }
+    /// Rename an unstarted task without changing its identity or dependencies.
+    pub fn rename_task(&mut self, id: &str, title: &str) -> Result<()> {
+        validate_title(title)?;
+        let task = self
+            .tasks
+            .iter_mut()
+            .find(|t| t.id == id)
+            .ok_or(RescueError::Invalid("unknown task"))?;
+        if task.state != TaskState::Pending {
+            return Err(RescueError::Invalid("only pending tasks may be renamed"));
+        }
+        if task.title == title {
+            return Ok(());
+        }
+        self.workflow.record_renamed(id)?;
+        task.title = title.into();
+        Ok(())
+    }
     pub fn transition(&mut self, id: &str, next: TaskState) -> Result<()> {
         self.workflow.check_transition(&self.tasks, id, next)?;
         let task = self
