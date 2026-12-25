@@ -13,3 +13,10 @@
 - NDK r27d/API26 arm64 build and Android-target Clippy pass; ELF links no dynamic SQLite.
 - QA2 debug APK SDK35 v2/v3 signature, alignment and CRC verify; same QA1 debug key in this session; versionCode 2, SHA256 d40c50f78022e4452e97341917a27ab4b3f779eab18b3a4bb3838b9c916846d2.
 - Real phone launch unverified; no persistent recovery package file or Android Git sync yet.
+
+## Durable handoff follow-up
+- 76 host test entries, 0 failures; host and Android-target Clippy pass; NDK arm64 link pass.
+- Schema 1 migration and durable atomic handoff/reopen regression tests pass.
+- QA3 signed, aligned, ZIP CRC checked. VersionCode 3, same debug key from this session.
+- SHA256 7b00b3dff84c1efb047541ce586e990fd99d4e84587ca3d911b821444efeaa7c.
+- Not real-device tested.

@@ -261,6 +261,48 @@ impl Ui {
         let (Some(store), Some(existing)) = (&self.store, &self.project) else {
             return;
         };
+        if action == Action::Handoff {
+            let result = (|| {
+                if !self
+                    .details_actions()
+                    .iter()
+                    .flatten()
+                    .any(|(a, _)| *a == action)
+                {
+                    return Err(rescue_core::RescueError::Invalid("operation unavailable"));
+                }
+                let id = self
+                    .selected_task
+                    .as_deref()
+                    .ok_or(rescue_core::RescueError::Invalid("no selected task"))?;
+                let owner = existing
+                    .agents()
+                    .assignee(id)
+                    .ok_or(rescue_core::RescueError::Invalid("no owner"))?;
+                let to = Self::idle_agent(existing)
+                    .ok_or(rescue_core::RescueError::Invalid("no idle simulation"))?;
+                let package = Self::recovery_package(existing, id)?;
+                store.handoff_simulated(
+                    existing.id(),
+                    id,
+                    owner,
+                    to,
+                    existing.revision(),
+                    package.context().clone(),
+                )
+            })();
+            match result {
+                Ok((p, _receipt)) => {
+                    self.project = Some(p);
+                    self.status = "HANDOFF PACKAGE SAVED";
+                }
+                Err(_) => {
+                    self.refresh();
+                    self.status = "OPERATION FAILED - NO OVERWRITE";
+                }
+            }
+            return;
+        }
         let mut candidate = existing.clone();
         let selected = self.selected_task.as_deref();
         let result: rescue_core::Result<()> = (|| {
@@ -285,11 +327,7 @@ impl Ui {
                     )?;
                 }
                 Action::Checkpoint => {}
-                Action::Assign
-                | Action::Start
-                | Action::Interrupt
-                | Action::Handoff
-                | Action::Complete => {
+                Action::Assign | Action::Start | Action::Interrupt | Action::Complete => {
                     if !self
                         .details_actions()
                         .iter()
@@ -324,19 +362,6 @@ impl Ui {
                             let owner =
                                 owner.ok_or(rescue_core::RescueError::Invalid("no owner"))?;
                             rescue_core::simulation::interrupt(&mut candidate, id, &owner)?;
-                        }
-                        Action::Handoff => {
-                            let owner =
-                                owner.ok_or(rescue_core::RescueError::Invalid("no owner"))?;
-                            let idle = Self::idle_agent(&candidate)
-                                .ok_or(rescue_core::RescueError::Invalid("no idle simulation"))?
-                                .to_owned();
-                            let package = Self::recovery_package(existing, id)?;
-                            let restored = rescue_core::recovery::RecoveryPackage::from_json(
-                                &package.to_json()?,
-                            )?;
-                            restored.validate_against(existing)?;
-                            rescue_core::simulation::reassign(&mut candidate, id, &owner, &idle)?;
                         }
                         Action::Complete => {
                             let owner =
@@ -1077,7 +1102,13 @@ mod tests {
         assert_eq!(ui.current_task().unwrap().state(), TaskState::Interrupted);
         let package = Ui::recovery_package(ui.project.as_ref().unwrap(), "task-1").unwrap();
         assert_eq!(package.assignee(), Some("sim-1"));
+        let source_revision = package.project_revision();
         tap(&mut ui, l, l.detail_button(1), Action::Handoff);
+        let receipt = Store::new(dir.path())
+            .handoff_receipt("local", "task-1", source_revision)
+            .unwrap();
+        assert_eq!(receipt.to_agent, "sim-2");
+        assert_eq!(receipt.package, package);
         assert_eq!(
             ui.project.as_ref().unwrap().agents().assignee("task-1"),
             Some("sim-2")
