@@ -69,3 +69,13 @@ The research agent used a cloud browser and directly inspected six sufficiently 
 
 ### QA11 host presentation review
 13 fixture screens were exported from real Rust controller state, rendered using a separate HTML preview shell, and visually inspected. This prompted copy refinements, more specific form actions, a single primary recovery action, and evidence labels. Browser preview is not pixel-equivalent to Android native widgets; native screenshot and measured motion remain open. Explicitly do not assign redesign's 90/100 target as achieved.
+
+### QA12: 20 direct reference compositions verified
+The research specialist visually inspected 14 additional publisher-supplied App Store mobile screenshots with discernible layouts; combined with six QA11 compositions, 20 distinct reference compositions are verified. No logos, clipped thumbnails or duplicate light/dark variants counted. These are publisher illustrations of shipped interfaces, not live installed-app testing:
+- [Linear Mobile](https://apps.apple.com/us/app/linear-mobile/id1645587184), 4: project list with inline status; priority inbox; agent chat with project context and keyboard; issue composer with metadata and IME toolbar.
+- [Obsidian](https://apps.apple.com/us/app/obsidian-connected-notes/id1557175442), 3: note reader, nested project checklist, separate note editing state/format toolbar.
+- [Todoist](https://apps.apple.com/us/app/todoist-to-do-list-calendar/id572688855), 2: voice-capture interpreted task list with real metadata, calendar and task-detail bottom sheet.
+- [Raycast](https://apps.apple.com/us/app/raycast-keyboard-ai-and-more/id6503428327), 2: command/recents search list, note editing with inline checklist and formatting strip.
+- [Superhuman](https://apps.apple.com/us/app/superhuman-mail/id1120837655), 3: split inbox, auto-draft review, voice-writing compose/explicit confirmation.
+
+QA12 implementation applies contextual primary actions, more readable state/owner metadata, native radio choices, adaptive row reflow, and a dedicated queue for all interrupted tasks. Visual feedback targets actual task state after a successful committed change, not workspace revision differences.

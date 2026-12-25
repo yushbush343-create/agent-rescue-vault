@@ -24,3 +24,6 @@ Destination change is quick and interruptible, with no content hidden pending an
 
 ## QA
 See UI-UX-RESEARCH.md for the acceptance matrix. Browser concept and host presentation previews are explicitly not Android screenshots. Actual Android visual/performance verification is necessary.
+
+## QA12 refinement
+A dedicated Recovery queue (six records/page) shows exclusively on-record interrupted tasks; stable ID selection resolves against refreshed project state and fails closed if no longer interrupted. Returning after resuming a task preserves and clamps the page. No need to scan the unfiltered Tasks list. Overview shows at most two interrupted examples and a primary queue action. Established projects cease showing first-run onboarding after the first actual running event. Task title takes precedence over generic detail heading; task state/progress, owner and history are actual local record evidence. Native radio selections expose checked state, not text-only "selected" labels; large-font metadata reflows. Effects cancel on pause or rebuild; confirmed same-route feedback is tagged by real committed command outcome and targets the task state row, with no animation when passive or failed. Android frame timings still not measured.

@@ -35,7 +35,8 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [x] QA9 mission-control design, original vector icon family, workload and priority recovery UI (host/build verified)
 - [x] QA10 adaptive layout policy, inset handling and accessible transitions (host/build verified)
 - [x] QA11 first overhaul implementation: setup rail, recovery-first native presentation, host and build verified
-- [ ] UI/UX overhaul acceptance: 20 directly inspected reference screens, actual native screenshots and motion/accessibility QA (see [[UI-UX Design Overhaul Master Prompt]])
+- [x] QA12: 20 directly inspected reference compositions, dedicated stable-ID recovery queue and native UI refinement (host/build verified)
+- [ ] UI/UX overhaul acceptance: actual native screenshots and motion/accessibility QA (see [[UI-UX Design Overhaul Master Prompt]])
 - [ ] Physical Android workflow verification (QA6 launch succeeded, storage failed; QA7 corrective retest pending)
 
 See [[Master Development Prompt]], [[Project Status]], [[Architecture]].

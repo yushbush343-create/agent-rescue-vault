@@ -20,7 +20,7 @@ public class MotionPolicyTest {
                             } else if (!same) {
                                 expect(p, MotionPolicy.Target.CONTENT, 180, 6, .92f);
                             } else {
-                                expect(p, MotionPolicy.Target.CONFIRMED_FEEDBACK, 120, 0, .96f);
+                                expect(p, MotionPolicy.Target.CONFIRMED_FEEDBACK, 120, 0, .85f);
                             }
                             checked++;
                         }

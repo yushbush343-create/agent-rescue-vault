@@ -108,3 +108,18 @@ controller-derived host browser previews reviewed; no actual native run.
   visually inspected; 20-screen direct visual target and actual Android visual /
   performance acceptance open. Future Phase 2+ screens remain design-only plans.
   Phase 1 remains 0/10 overall accepted until actual function/device gate.
+
+## QA12 — recovery-focused refinement
+Six-agent wave verified remaining 14 publisher reference screenshots (20 direct
+visual compositions overall). Dedicated recovery queue filters all interrupted
+tasks, paginates safely and resolves stable IDs from fresh state. Return from
+details restores/clamps the queue; closed interruptions reject stale actions.
+Polished recovery hierarchy, task history, native radio theme selection and
+large-font row reflow. Fixed onboarding reappearing after prior actual work;
+committed task feedback targets state rather than unrelated workspace header.
+124 Rust tests and 89 JVM policy cases pass; host/Android Clippy and signed
+APK packaging pass. 14 controller-derived browser fixture previews reviewed.
+QA12 package dev.agentrescue.mobile.qa12, 12/0.1.11, 2,327,125 bytes, SHA256
+e5b81c218ab20978c8f834576e3ad8c77da2534ed37f18900668d6ef9278f0de.
+Physical Android visual/interaction/animation acceptance still open, not a
+production-readiness claim; previous apps/data preserved. No new real provider.

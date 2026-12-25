@@ -10,6 +10,7 @@ use std::path::PathBuf;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Screen {
     Projects,
+    Recovery,
     Main,
     Settings,
     NewProject,
@@ -22,6 +23,9 @@ enum Screen {
 #[derive(Clone, Debug)]
 enum Command {
     OpenProject(String),
+    OpenRecoveryTask(String),
+    RecoveryPage(usize),
+    ReturnRecovery,
     CreateProject,
     CreateTask,
     CreateAgent,
@@ -49,6 +53,9 @@ enum Widget {
     Toolbar(String, Command),
     Step(String, String, bool, bool),
     InfoRow(String, String, String),
+    Choice(String, Command, bool),
+    SecondaryButton(String, Command),
+    FocusRow(String, String, String),
 }
 #[derive(Clone, Debug)]
 struct Presentation {
@@ -105,9 +112,6 @@ impl Presentation {
     fn empty(&mut self, text: impl Into<String>) {
         self.widgets.push(Widget::Text(text.into(), 3));
     }
-    fn subheading(&mut self, text: impl Into<String>) {
-        self.widgets.push(Widget::Text(text.into(), 4));
-    }
     fn nav(&mut self, label: impl Into<String>, cmd: Command, selected: bool) {
         self.widgets.push(Widget::Nav(label.into(), cmd, selected));
     }
@@ -149,6 +153,9 @@ struct Controller {
     catalog: Option<rescue_core::database::ProjectCatalog>,
     catalog_error: Option<String>,
     catalog_page: usize,
+    recovery_page: usize,
+    detail_from_recovery: bool,
+    confirmed_feedback: bool,
 }
 impl Controller {
     fn new(root: &Path, system_dark: bool) -> Self {
@@ -179,6 +186,9 @@ impl Controller {
             catalog: None,
             catalog_error: None,
             catalog_page: 0,
+            recovery_page: 0,
+            detail_from_recovery: false,
+            confirmed_feedback: false,
         };
         if screen == Screen::Projects {
             controller.refresh_catalog();
@@ -201,10 +211,17 @@ impl Controller {
     fn back(&mut self) -> bool {
         let cmd = match self.screen {
             Screen::Projects => return false,
+            Screen::Recovery => Command::Action(Action::Navigate(Route::Dashboard)),
             Screen::NewProject => Command::Screen(Screen::Projects),
             Screen::Settings => Command::Screen(self.settings_return),
             Screen::NewTask | Screen::NewAgent | Screen::RenameTask | Screen::Progress => {
                 Command::Screen(Screen::Main)
+            }
+            Screen::Main
+                if self.detail_from_recovery
+                    && matches!(self.ui.route, Route::Detail | Route::EditTitle) =>
+            {
+                Command::ReturnRecovery
             }
             Screen::Main if matches!(self.ui.route, Route::Detail | Route::EditTitle) => {
                 Command::Action(Action::Navigate(Route::Tasks))
@@ -240,6 +257,11 @@ impl Controller {
         if screen == Screen::Settings && self.screen != Screen::Settings {
             self.settings_return = self.screen;
         }
+        if screen == Screen::Recovery && self.screen != Screen::Recovery {
+            self.recovery_page = 0;
+            self.ui.refresh();
+            self.detail_from_recovery = false;
+        }
         self.screen = screen;
         if screen == Screen::Projects {
             self.refresh_catalog();
@@ -267,6 +289,7 @@ impl Controller {
     }
     fn execute(&mut self, cmd: Command, input: String) {
         self.error.clear();
+        self.confirmed_feedback = false;
         if matches!(
             self.screen,
             Screen::NewProject
@@ -282,18 +305,69 @@ impl Controller {
             }
             self.draft = input;
         }
+        let before = self.ui.project.as_ref().map(Project::revision);
+        let feedback_action = matches!(
+            cmd,
+            Command::Action(
+                Action::Assign
+                    | Action::Start
+                    | Action::Interrupt
+                    | Action::Handoff
+                    | Action::Complete
+                    | Action::ReportProgress
+            ) | Command::SaveProgress
+        );
         if let Err(e) = self.apply(cmd) {
             self.error = e.to_string();
+        } else {
+            self.confirmed_feedback = feedback_action
+                && matches!(
+                    self.ui.status,
+                    "LOCAL CHECKPOINT SAVED" | "HANDOFF PACKAGE SAVED"
+                )
+                && before.is_some()
+                && self.ui.project.as_ref().map(Project::revision) != before;
         }
     }
     fn apply(&mut self, cmd: Command) -> rescue_core::Result<()> {
         match cmd {
             Command::OpenProject(id) => {
+                self.detail_from_recovery = false;
                 let project = self.store()?.load(&id)?;
                 self.ui.project_id = id;
                 self.ui.project = Some(project);
                 self.ui.navigate(Route::Dashboard);
                 self.screen = Screen::Main;
+            }
+            Command::OpenRecoveryTask(id) => {
+                if self.screen != Screen::Recovery {
+                    self.recovery_page = 0;
+                }
+                self.ui.refresh();
+                let index = self
+                    .project()?
+                    .tasks()
+                    .iter()
+                    .position(|t| t.id() == id && t.state() == TaskState::Interrupted)
+                    .ok_or(rescue_core::RescueError::Invalid(
+                        "That interruption is no longer current; refresh the queue",
+                    ))?;
+                self.ui
+                    .activate(Action::SelectTask(index), Layout::for_view(360, 640));
+                self.detail_from_recovery = true;
+                self.screen = Screen::Main;
+            }
+            Command::RecoveryPage(page) => {
+                self.ui.refresh();
+                self.recovery_page = page.min(self.recovery_pages().saturating_sub(1));
+            }
+            Command::ReturnRecovery => {
+                self.ui.refresh();
+                self.recovery_page = self
+                    .recovery_page
+                    .min(self.recovery_pages().saturating_sub(1));
+                self.screen = Screen::Recovery;
+                self.detail_from_recovery = false;
             }
             Command::Screen(Screen::Main) => {
                 if self.ui.route == Route::EditTitle {
@@ -304,7 +378,11 @@ impl Controller {
             }
             Command::Screen(screen) => self.choose_screen(screen),
             Command::Action(action) => {
+                if matches!(action, Action::Navigate(_) | Action::SelectTask(_)) {
+                    self.detail_from_recovery = false;
+                }
                 self.ui.activate(action, Layout::for_view(360, 640));
+                self.screen = Screen::Main;
             }
             Command::CatalogPage(page) => {
                 self.catalog_page = page;
@@ -416,7 +494,9 @@ impl Controller {
     }
     fn destination_key(&self) -> String {
         let project = self.ui.project.as_ref().map(Project::id).unwrap_or("");
-        let task = if matches!(self.ui.route, Route::Detail | Route::EditTitle) {
+        let task = if self.screen == Screen::Main
+            && matches!(self.ui.route, Route::Detail | Route::EditTitle)
+        {
             self.ui.current_task().map(|t| t.id()).unwrap_or("")
         } else {
             ""
@@ -426,11 +506,27 @@ impl Controller {
         } else {
             String::new()
         };
-        format!("{:?}:{project}:{route}:{task}", self.screen)
+        let page = if self.screen == Screen::Recovery {
+            self.recovery_page
+        } else {
+            0
+        };
+        format!("{:?}:{project}:{route}:{task}:{page}", self.screen)
+    }
+    fn recovery_pages(&self) -> usize {
+        self.ui.project.as_ref().map_or(1, |p| {
+            p.tasks()
+                .iter()
+                .filter(|t| t.state() == TaskState::Interrupted)
+                .count()
+                .div_ceil(6)
+                .max(1)
+        })
     }
     fn presentation(&self) -> Presentation {
         let mut p = Presentation::new(match self.screen {
             Screen::Projects => "Projects",
+            Screen::Recovery => "Recovery queue",
             Screen::Settings => "Settings",
             Screen::NewProject => "New project",
             Screen::NewTask => "New task",
@@ -510,34 +606,75 @@ impl Controller {
                 p.nav("Projects", Command::Screen(Screen::Projects), true);
                 p.nav("Settings", Command::Screen(Screen::Settings), false);
             }
+            Screen::Recovery => {
+                if let Some(project) = &self.ui.project {
+                    let count = project
+                        .tasks()
+                        .iter()
+                        .filter(|t| t.state() == TaskState::Interrupted)
+                        .count();
+                    let page = self.recovery_page.min(self.recovery_pages() - 1);
+                    p.info(
+                        project.title(),
+                        format!("Workspace · revision {}", project.revision()),
+                        "Local",
+                    );
+                    p.empty(if count == 0 {
+                        "You're caught up".to_owned()
+                    } else {
+                        format!(
+                            "{count} interrupted task{}",
+                            if count == 1 { "" } else { "s" }
+                        )
+                    });
+                    p.secondary(
+                        "Review saved context. Only local simulations can be resumed here.",
+                    );
+                    for t in project
+                        .tasks()
+                        .iter()
+                        .filter(|t| t.state() == TaskState::Interrupted)
+                        .skip(page * 6)
+                        .take(6)
+                    {
+                        p.row(
+                            t.title(),
+                            task_detail(project, t),
+                            "Interrupted",
+                            Command::OpenRecoveryTask(t.id().to_owned()),
+                        );
+                    }
+                    if self.recovery_pages() > 1 {
+                        p.secondary(format!("Page {} of {}", page + 1, self.recovery_pages()));
+                    }
+                    if page > 0 {
+                        p.button("Previous page", Command::RecoveryPage(page - 1));
+                    }
+                    if page + 1 < self.recovery_pages() {
+                        p.button("Next page", Command::RecoveryPage(page + 1));
+                    }
+                } else {
+                    p.error("Workspace unavailable");
+                }
+                p.button(
+                    "Return to overview",
+                    Command::Action(Action::Navigate(Route::Dashboard)),
+                );
+            }
             Screen::Settings => {
                 p.secondary("App preferences");
                 p.heading("Appearance");
-                p.text(format!("Current theme: {:?}", self.theme));
-                p.button(
-                    if self.theme == ThemePreference::System {
-                        "System theme · selected"
-                    } else {
-                        "Use system theme"
-                    },
-                    Command::Theme(ThemePreference::System),
-                );
-                p.button(
-                    if self.theme == ThemePreference::Light {
-                        "Light theme · selected"
-                    } else {
-                        "Light theme"
-                    },
-                    Command::Theme(ThemePreference::Light),
-                );
-                p.button(
-                    if self.theme == ThemePreference::Dark {
-                        "Dark theme · selected"
-                    } else {
-                        "Dark theme"
-                    },
-                    Command::Theme(ThemePreference::Dark),
-                );
+                for (label, theme) in [
+                    ("System theme", ThemePreference::System),
+                    ("Light theme", ThemePreference::Light),
+                    ("Dark theme", ThemePreference::Dark),
+                ] {
+                    p.widgets.push(Widget::Choice(
+                        label.to_owned(),
+                        Command::Theme(theme),
+                        self.theme == theme,
+                    ));
+                }
                 p.heading("Data & privacy");
                 p.text("Projects are stored privately on this device. No provider or background execution is connected.");
                 p.nav("Projects", Command::Screen(Screen::Projects), false);
@@ -611,16 +748,18 @@ impl Controller {
                         let has_task = !project.tasks().is_empty();
                         let has_sim = project.agents().agents().iter().any(|a| matches!(a.kind(), AgentKind::Simulated));
                         let assigned = project.tasks().iter().any(|t| project.agents().assignee(t.id()).is_some());
+                        let started_before=project.workflow().events().iter().any(|e|matches!(e.kind,rescue_core::tasks::ActivityKind::Transition{to:TaskState::Running,..}));
+                        let onboarding= !has_task || !started_before && !assigned && project.tasks().iter().all(|t|t.state()==TaskState::Pending);
                         let interrupted = project.tasks().iter().filter(|t| t.state()==TaskState::Interrupted).count();
                         if interrupted > 0 {
                             p.empty(if interrupted==1 { "Pick up where you left off".to_owned() } else { format!("{interrupted} tasks interrupted") });
-                            p.secondary("Interrupted local work needs review before restarting.");
-                            for (index,task) in project.tasks().iter().enumerate().filter(|(_,t)| t.state()==TaskState::Interrupted).take(3) {
-                                p.row(task.title(),format!("Interrupted · {} · review and resume",task_detail(project,task)), "Recovery", Command::Action(Action::SelectTask(index)));
+                            p.secondary("Review interrupted tasks before restarting. Only local simulations can resume here.");
+                            for task in project.tasks().iter().filter(|t| t.state()==TaskState::Interrupted).take(2) {
+                                p.row(task.title(),task_detail(project,task),"Interrupted",Command::OpenRecoveryTask(task.id().to_owned()));
                             }
-                            if interrupted > 3 { p.action("View all tasks",Action::Navigate(Route::Tasks)); }
+                            p.button("Open recovery queue",Command::Screen(Screen::Recovery));
                         }
-                        if !has_task || (!has_sim || !assigned) && project.tasks().iter().any(|t|t.state()==TaskState::Pending && project.agents().assignee(t.id()).is_none()) {
+                        if onboarding {
                             p.empty("Set up recovery");
                             p.step("Create workspace", "Private, saved on this device", true, false);
                             p.step("Register simulated agent", "Practice locally without an AI provider", has_sim, !has_sim);
@@ -646,7 +785,7 @@ impl Controller {
                             for (index,task) in project.tasks().iter().enumerate().filter(|(_,t)| matches!(t.state(),TaskState::Pending|TaskState::Running)).take(3) {
                                 p.row(task.title(), task_detail(project, task), format!("{:?}",task.state()),Command::Action(Action::SelectTask(index)));
                             }
-                            p.button("New task",Command::Screen(Screen::NewTask));
+                            if interrupted>0 {p.widgets.push(Widget::SecondaryButton("New task".to_owned(),Command::Screen(Screen::NewTask)));}else{p.button("New task",Command::Screen(Screen::NewTask));}
                         }
                         if has_task {
                             match dashboard::summarize(project) {
@@ -654,7 +793,7 @@ impl Controller {
                                     p.workload([s.tasks.pending,s.tasks.running,s.tasks.interrupted,s.tasks.completed,s.tasks.failed,s.tasks.cancelled]);
                                     p.secondary(format!("{} dependency-ready · {} assigned",s.ready_tasks,s.assigned_tasks));
                                     if let Some(r)=s.reported_progress {
-                                        p.secondary(format!("Reported progress: {}% across {} tasks",r.mean_percent,r.sample_count));
+                                        p.secondary(format!("Reported progress: {}% across {} task{}",r.mean_percent,r.sample_count,if r.sample_count==1{""}else{"s"}));
                                     }
                                 }
                                 Err(e)=>p.error(format!("Dashboard unavailable: {e}")),
@@ -700,8 +839,8 @@ impl Controller {
                     }
                     Route::Detail|Route::EditTitle=>{
                         if let Some(task)=self.ui.current_task() {
-                            p.subheading(task.title());
-                            p.text(format!("{:?}  ·  {}",task.state(),task.id()));
+                            p.empty(task.title());
+                            p.widgets.push(Widget::FocusRow(format!("{:?}",task.state()),task.id().to_owned(),"Task state".to_owned()));
                             p.secondary(format!("Assignee: {}",project.agents().assignee(task.id()).and_then(|id|project.agents().agent(id)).map(|a|a.name()).unwrap_or("Unassigned")));
                             p.secondary(format!("Dependencies: {}",if project.workflow().dependencies(task.id()).is_empty(){"None".into()}else{project.workflow().dependencies(task.id()).join(", ")}));
                             p.info("Reported progress", "Local estimate, not verified execution",task.reported_progress().map(|v|format!("{v}%")).unwrap_or("Not reported".into()));
@@ -727,10 +866,11 @@ impl Controller {
                                 p.text(r.package.context().summary.clone());
                                 p.secondary(r.package.context().next_action.clone());
                             }
+                            if self.detail_from_recovery {p.button("Back to recovery queue",Command::ReturnRecovery);}
                             p.heading("Task history");
                             if !project.workflow().events().iter().any(|e|e.task_id==task.id()) { p.secondary("No recorded events"); }
                             for event in project.workflow().events().iter().rev().filter(|event|event.task_id==task.id()).take(12) {
-                                p.event(task.title(),activity_label(&event.kind),format!("#{:03}",event.sequence));
+                                p.event(activity_label(&event.kind),"Saved local activity",format!("#{:03}",event.sequence));
                             }
                         }else{p.text("Task unavailable");}
                     }
@@ -787,7 +927,9 @@ fn primary_action(cmd: &Command) -> bool {
             | Command::CreateAgent
             | Command::RenameTask
             | Command::SaveProgress
-            | Command::Screen(Screen::NewProject | Screen::NewTask | Screen::NewAgent)
+            | Command::Screen(
+                Screen::NewProject | Screen::NewTask | Screen::NewAgent | Screen::Recovery
+            )
             | Command::Action(Action::Start | Action::Assign | Action::Complete)
     )
 }
@@ -832,17 +974,57 @@ mod jni_bridge {
         env.call_method(
             activity,
             jni_str!("beginScreen"),
-            jni_sig!("(ZLjava/lang/String;Ljava/lang/String;J)V"),
+            jni_sig!("(ZLjava/lang/String;Ljava/lang/String;JZ)V"),
             &[
                 JValue::Bool(s.controller.dark()),
                 JValue::Object(title.as_ref()),
                 JValue::Object(key.as_ref()),
                 JValue::Long(revision),
+                JValue::Bool(s.controller.confirmed_feedback),
             ],
         )?
         .v()?;
         for widget in p.widgets {
             match widget {
+                Widget::Choice(label, cmd, selected) => {
+                    let index = s
+                        .first_action
+                        .checked_add(s.commands.len() as jint)
+                        .ok_or(jni::errors::Error::NullPtr("action counter overflow"))?;
+                    s.commands.push(cmd);
+                    let label = env.new_string(label)?;
+                    env.call_method(
+                        activity,
+                        jni_str!("addChoice"),
+                        jni_sig!("(ILjava/lang/String;Z)V"),
+                        &[
+                            JValue::Int(index),
+                            JValue::Object(label.as_ref()),
+                            JValue::Bool(selected),
+                        ],
+                    )?
+                    .v()?;
+                    env.delete_local_ref(label);
+                }
+                Widget::FocusRow(title, detail, badge) => {
+                    let title = env.new_string(title)?;
+                    let detail = env.new_string(detail)?;
+                    let badge = env.new_string(badge)?;
+                    env.call_method(
+                        activity,
+                        jni_str!("addFocusRow"),
+                        jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
+                        &[
+                            JValue::Object(title.as_ref()),
+                            JValue::Object(detail.as_ref()),
+                            JValue::Object(badge.as_ref()),
+                        ],
+                    )?
+                    .v()?;
+                    env.delete_local_ref(title);
+                    env.delete_local_ref(detail);
+                    env.delete_local_ref(badge);
+                }
                 Widget::Step(title, detail, complete, active) => {
                     let title = env.new_string(title)?;
                     let detail = env.new_string(detail)?;
@@ -911,6 +1093,26 @@ mod jni_bridge {
                     .v()?;
                     env.delete_local_ref(label);
                     env.delete_local_ref(value);
+                }
+                Widget::SecondaryButton(label, cmd) => {
+                    let index = s
+                        .first_action
+                        .checked_add(s.commands.len() as jint)
+                        .ok_or(jni::errors::Error::NullPtr("action counter overflow"))?;
+                    s.commands.push(cmd);
+                    let label = env.new_string(label)?;
+                    env.call_method(
+                        activity,
+                        jni_str!("addButton"),
+                        jni_sig!("(ILjava/lang/String;Z)V"),
+                        &[
+                            JValue::Int(index),
+                            JValue::Object(label.as_ref()),
+                            JValue::Bool(false),
+                        ],
+                    )?
+                    .v()?;
+                    env.delete_local_ref(label);
                 }
                 Widget::Button(label, cmd) => {
                     let primary = primary_action(&cmd);
@@ -1031,6 +1233,7 @@ mod jni_bridge {
                 }
             }
         }
+        s.controller.confirmed_feedback = false;
         env.call_method(activity, jni_str!("finishScreen"), jni_sig!("()V"), &[])?
             .v()?;
         Ok(())
@@ -1157,12 +1360,21 @@ mod jni_bridge {
                 SESSION.with(|slot| {
                     let mut current = slot.borrow_mut();
                     if let Some(s) = current.as_mut().filter(|s| s.id == session)
-                        && matches!(s.controller.screen, Screen::Main | Screen::Projects)
+                        && matches!(
+                            s.controller.screen,
+                            Screen::Main | Screen::Projects | Screen::Recovery
+                        )
                     {
                         if s.controller.screen == Screen::Projects {
                             s.controller.refresh_catalog();
                         } else {
                             s.controller.ui.refresh();
+                            if s.controller.screen == Screen::Recovery {
+                                s.controller.recovery_page = s
+                                    .controller
+                                    .recovery_page
+                                    .min(s.controller.recovery_pages() - 1);
+                            }
                         }
                         render(env, &activity, s)?;
                     }
@@ -1209,7 +1421,7 @@ mod tests {
         fn dump(p: Presentation, name: &str, out: &mut String) {
             use std::fmt::Write;
             writeln!(out, "<section class=fixture><h2>{}</h2><article class=phone><header>╱ Agent Rescue</header><main>", escape(name)).unwrap();
-            if p.title != "Overview" {
+            if !matches!(p.title, "Overview" | "Task details" | "Recovery queue") {
                 writeln!(out, "<h1>{}</h1>", escape(p.title)).unwrap();
             }
             let mut nav = String::new();
@@ -1218,15 +1430,17 @@ mod tests {
                     Widget::Text(t, role) => writeln!(out,"<div class='text role{}'>{}</div>",role,escape(&t)),
                     Widget::Input{label,value,numeric:_} => writeln!(out,"<label>{}<input value=\"{}\" readonly></label>",escape(label),escape(&value)),
                     Widget::Button(t, cmd) => writeln!(out,"<div class='button {}'>{}<span>→</span></div>",if primary_action(&cmd){"primary"}else{""},escape(&t)),
+                    Widget::SecondaryButton(t,cmd)=>{assert!(matches!(cmd,Command::Screen(Screen::NewTask)));writeln!(out,"<div class=button>{}</div>",escape(&t))},
                     Widget::Nav(t,_,selected) => writeln!(nav,"<span class='{}'>{}</span>",if selected{"selected"}else{""},escape(&t)),
                     Widget::Row(t,d,b,_) => writeln!(out,"<div class=row><strong>{}</strong><small>{}</small><em>{}</em></div>",escape(&t),escape(&d),escape(&b)),
-                    Widget::InfoRow(t,d,b) => writeln!(out,"<div class='{}'><strong>{}</strong><small>{}</small><em>{}</em></div>",if d.starts_with("Workspace · revision "){"workspace"}else{"row"},escape(&t),escape(&d),escape(&b)),
+                    Widget::InfoRow(t,d,b) | Widget::FocusRow(t,d,b) => writeln!(out,"<div class='{}'><strong>{}</strong><small>{}</small><em>{}</em></div>",if d.starts_with("Workspace · revision "){"workspace"}else{"row"},escape(&t),escape(&d),escape(&b)),
                     Widget::Workload(counts) => {
                         let labels=["Pending","Running","Interrupted","Completed","Failed","Cancelled"];
                         let visible=labels.iter().zip(counts).filter(|(_,n)|*n>0).map(|(l,n)|format!("{l} {n}")).collect::<Vec<_>>().join(" · ");
                         writeln!(out,"<div class=row><strong>{} recorded tasks</strong><small>{}</small></div>",counts.iter().sum::<usize>(),escape(&visible))
                     }
                     Widget::Event(t,d,seq) => writeln!(out,"<div class=event><strong>{}</strong><small>{}</small><em>{}</em></div>",escape(&t),escape(&d),escape(&seq)),
+                    Widget::Choice(t,_,selected) => writeln!(out,"<div class='row'><strong>{}</strong><small>{}</small></div>",escape(&t),if selected{"Selected"}else{"Not selected"}),
                     Widget::Toolbar(t,_) => { assert_eq!(t,"Settings"); Ok(()) },
                     Widget::Step(t,d,done,active) => writeln!(out,"<div class='step {}'><strong>{}</strong><small>{}</small></div>",if done{"done"}else if active{"active"}else{""},escape(&t),escape(&d)),
                 }.unwrap();
@@ -1272,6 +1486,8 @@ mod tests {
             "",
         );
         dump(c.presentation(), "Overview / recovery", &mut out);
+        command(&mut c, Command::Screen(Screen::Recovery), "");
+        dump(c.presentation(), "Recovery queue", &mut out);
         command(&mut c, Command::Action(Action::Navigate(Route::Tasks)), "");
         dump(c.presentation(), "Tasks / populated", &mut out);
         command(&mut c, Command::Screen(Screen::Settings), "");
@@ -1282,6 +1498,121 @@ mod tests {
             std::fs::write(path, out).unwrap();
         }
     }
+    #[test]
+    fn recovery_queue_filters_paginates_and_returns_by_stable_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Queue fixture");
+        for i in 0..8 {
+            command(&mut c, Command::Screen(Screen::NewAgent), "");
+            command(&mut c, Command::CreateAgent, &format!("Simulator {i}"));
+        }
+        for i in 0..10 {
+            command(&mut c, Command::Screen(Screen::NewTask), "");
+            command(&mut c, Command::CreateTask, &format!("Task {i}"));
+            if i >= 2 {
+                command(&mut c, Command::Action(Action::SelectTask(i)), "");
+                command(&mut c, Command::Action(Action::Assign), "");
+                assert!(c.confirmed_feedback);
+                command(&mut c, Command::Action(Action::Start), "");
+                command(&mut c, Command::Action(Action::Interrupt), "");
+                assert!(c.confirmed_feedback);
+            }
+        }
+        command(
+            &mut c,
+            Command::Action(Action::Navigate(Route::Dashboard)),
+            "",
+        );
+        assert!(
+            c.presentation()
+                .widgets
+                .iter()
+                .any(|w| matches!(w, Widget::Button(_, Command::Screen(Screen::Recovery))))
+        );
+        command(&mut c, Command::Screen(Screen::Recovery), "");
+        assert_eq!(c.recovery_pages(), 2);
+        let rows = |c: &Controller| {
+            c.presentation()
+                .widgets
+                .iter()
+                .filter_map(|w| match w {
+                    Widget::Row(_, _, _, Command::OpenRecoveryTask(id)) => Some(id.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rows(&c),
+            (3..=8).map(|n| format!("task-{n}")).collect::<Vec<_>>()
+        );
+        command(&mut c, Command::RecoveryPage(1), "");
+        assert_eq!(rows(&c), vec!["task-9", "task-10"]);
+        command(&mut c, Command::OpenRecoveryTask("task-10".into()), "");
+        assert_eq!(c.ui.current_task().unwrap().id(), "task-10");
+        command(&mut c, Command::Action(Action::Start), "");
+        assert!(c.confirmed_feedback);
+        assert!(c.back());
+        assert_eq!(c.screen, Screen::Recovery);
+        assert_eq!(rows(&c), vec!["task-9"]);
+        command(&mut c, Command::OpenRecoveryTask("task-9".into()), "");
+        command(&mut c, Command::Action(Action::Start), "");
+        assert!(c.back());
+        assert_eq!(c.recovery_page, 0);
+        assert_eq!(rows(&c).len(), 6);
+        c.execute(Command::OpenRecoveryTask("task-9".into()), String::new());
+        assert!(!c.error.is_empty());
+        assert!(!c.confirmed_feedback);
+        assert_eq!(c.screen, Screen::Recovery);
+    }
+
+    #[test]
+    fn established_dashboard_does_not_restart_onboarding_and_theme_choice_is_unique() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Fixture");
+        command(&mut c, Command::Screen(Screen::NewAgent), "");
+        command(&mut c, Command::CreateAgent, "Local");
+        command(&mut c, Command::Screen(Screen::NewTask), "");
+        command(&mut c, Command::CreateTask, "First");
+        command(&mut c, Command::Action(Action::SelectTask(0)), "");
+        command(&mut c, Command::Action(Action::Assign), "");
+        command(&mut c, Command::Action(Action::Start), "");
+        command(&mut c, Command::Action(Action::Complete), "");
+        assert!(c.confirmed_feedback);
+        command(&mut c, Command::Action(Action::Complete), "");
+        assert!(!c.confirmed_feedback);
+        command(&mut c, Command::Screen(Screen::NewTask), "");
+        command(&mut c, Command::CreateTask, "Next");
+        command(
+            &mut c,
+            Command::Action(Action::Navigate(Route::Dashboard)),
+            "",
+        );
+        assert!(
+            !c.presentation()
+                .widgets
+                .iter()
+                .any(|w| matches!(w, Widget::Step(..)))
+        );
+        command(&mut c, Command::Screen(Screen::Settings), "");
+        command(&mut c, Command::Theme(ThemePreference::Light), "");
+        let p = c.presentation();
+        assert_eq!(
+            p.widgets
+                .iter()
+                .filter(|w| matches!(w, Widget::Choice(_, _, true)))
+                .count(),
+            1
+        );
+        assert!(p.widgets.iter().any(|w| matches!(
+            w,
+            Widget::Choice(_, Command::Theme(ThemePreference::Light), true)
+        )));
+    }
+
     #[test]
     fn destination_identity_distinguishes_details_and_projects() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1371,7 +1702,7 @@ mod tests {
                 .iter()
                 .any(|w| matches!(w,Widget::Workload(counts) if counts==&[0,0,1,0,0,0]))
         );
-        assert!(p.widgets.iter().any(|w|matches!(w,Widget::Row(t,detail,_,Command::Action(Action::SelectTask(0))) if t=="Recover a build" && detail.contains("Interrupted"))));
+        assert!(p.widgets.iter().any(|w|matches!(w,Widget::Row(t,detail,_,Command::OpenRecoveryTask(id)) if t=="Recover a build" && id=="task-1" && !detail.is_empty())));
         assert!(p.widgets.iter().any(|w|matches!(w,Widget::Event(title,detail,seq) if title=="Recover a build" && detail.contains("Interrupted") && seq.starts_with("#"))));
         assert!(p.widgets.iter().any(|w|matches!(w,Widget::Toolbar(label,Command::Screen(Screen::Settings)) if label=="Settings")));
     }
@@ -1521,7 +1852,10 @@ mod tests {
                 | Widget::Event(..)
                 | Widget::Toolbar(..)
                 | Widget::Step(..)
-                | Widget::InfoRow(..) => {
+                | Widget::InfoRow(..)
+                | Widget::FocusRow(..)
+                | Widget::Choice(..)
+                | Widget::SecondaryButton(..) => {
                     panic!("unexpected form widget")
                 }
                 Widget::Button(label, cmd) => {

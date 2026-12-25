@@ -18,7 +18,7 @@ final class MotionPolicy {
     }
     private static final Plan NONE = new Plan(Target.NONE, 0, 0, 1f);
     private static final Plan NAVIGATION = new Plan(Target.CONTENT, 180, 6, .92f);
-    private static final Plan FEEDBACK = new Plan(Target.CONFIRMED_FEEDBACK, 120, 0, .96f);
+    private static final Plan FEEDBACK = new Plan(Target.CONFIRMED_FEEDBACK, 120, 0, .85f);
 
     /**
      * Stable keys encode the actual destination, including selected entity where
