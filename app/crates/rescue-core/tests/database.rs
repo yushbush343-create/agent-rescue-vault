@@ -196,6 +196,14 @@ fn durable_handoff_binds_package_to_transaction_and_reopens() {
         .unwrap();
     assert_eq!(receipt, stored);
     assert_eq!(
+        reopened.latest_handoff_receipt("demo", "work").unwrap(),
+        Some(stored.clone())
+    );
+    assert_eq!(
+        reopened.latest_handoff_receipt("demo", "unknown").unwrap(),
+        None
+    );
+    assert_eq!(
         stored.package.context().summary,
         "Interrupted local simulation"
     );

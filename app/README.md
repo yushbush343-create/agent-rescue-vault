@@ -48,3 +48,7 @@ Tap a task in Tasks, then Edit Title. Save uses an optimistic revision check;
 Cancel discards the draft. Latin capital letters, digits, space, hyphen and
 underscore are supported. Full system keyboard, Unicode entry, assistive
 technology, and actual Android runtime QA are still pending.
+
+The desktop CLI `rescue-cli STORE show-handoff PROJECT TASK` displays the latest
+validated saved receipt, including **private** context. Do not paste its output
+into a public vault; use the separate reviewed metadata export.

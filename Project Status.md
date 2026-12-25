@@ -38,3 +38,6 @@ Pending tasks can now be renamed through the Rust API and desktop CLI without ch
 
 ## QA4 — touch task title editing
 The native task detail screen now opens a simple touch keyboard for pending-task titles (Latin capital letters, digits, space, hyphen and underscore; deletion and save/cancel). It preserves the prior title unless saved and rejects stale edits from concurrent writers. Both portrait and landscape view models exercise the actual shared hitboxes, and the persisted SQLite record is verified after reopening. 81 host test entries passed, zero failures; host and ARM64 Clippy and native build passed. QA4 SDK-35 debug APK signed v2/v3 and aligned, 2,052,546 bytes, SHA256 0d6d2c6ff95a0d86b9f34df96c5132a1146453a8286de7716adaccc28eb57b8b. This is not the final accessible Unicode/IME editor, and a physical run remains unverified.
+
+## Recovery receipt discovery
+Task details reload and show the latest persisted local handoff after app reopen, including previous owner, recipient and source revision; the desktop CLI can explicitly display the selected private receipt and recovery summary. This is historical evidence, not a claim that the former handoff is still current or a real provider ran. 82 host test entries passed; host and ARM64 Clippy and native build passed. QA4 attachment predates this follow-up; physical runtime remains pending.

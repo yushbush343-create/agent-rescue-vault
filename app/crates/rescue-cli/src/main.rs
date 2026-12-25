@@ -2,7 +2,7 @@ use rescue_core::memory_export::{render_task_history, write_new_markdown};
 use rescue_core::{Project, TaskState, database::DatabaseStore as Store};
 use std::path::{Path, PathBuf};
 fn usage() -> &'static str {
-    "usage: rescue-cli <store-dir> <new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | transition ID TASK STATE | show ID | recover-stopped ID | preview-history ID | export-history ID VAULT FILENAME DIGEST>"
+    "usage: rescue-cli <store-dir> <new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST>"
 }
 fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let [root, command, rest @ ..] = args else {
@@ -10,6 +10,23 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     };
     let store = Store::new(PathBuf::from(root));
     let project = match (command.as_str(), rest) {
+        ("show-handoff", [id, task]) => {
+            let receipt = store
+                .latest_handoff_receipt(id, task)?
+                .ok_or("no local handoff receipt")?;
+            println!(
+                "Local handoff (not external execution): revision {} -> {}, recipient {}",
+                receipt.package.project_revision(),
+                receipt.result_revision,
+                receipt.to_agent
+            );
+            println!(
+                "Private recovery context: {}",
+                receipt.package.context().summary
+            );
+            println!("Next action: {}", receipt.package.context().next_action);
+            return Ok(());
+        }
         ("preview-history", [id]) => {
             let doc = render_task_history(&store.load(id)?)?;
             println!(

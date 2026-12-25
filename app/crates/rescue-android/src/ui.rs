@@ -87,6 +87,7 @@ pub(crate) struct Ui {
     store: Option<Store>,
     status: &'static str,
     title_draft: Option<(u64, String)>,
+    last_handoff: Option<rescue_core::database::HandoffReceipt>,
 }
 impl Ui {
     pub(crate) fn new(root: Option<&Path>) -> Self {
@@ -98,11 +99,13 @@ impl Ui {
             store: root.map(Store::new),
             status: "STORAGE UNAVAILABLE",
             title_draft: None,
+            last_handoff: None,
         };
         ui.refresh();
         ui
     }
     pub(crate) fn refresh(&mut self) {
+        self.last_handoff = None;
         if let Some(store) = &self.store {
             match store.load("local") {
                 Ok(project) => {
@@ -121,12 +124,16 @@ impl Ui {
                 }
             }
         }
+        if self.selected_task.is_some() {
+            self.load_receipt();
+        }
     }
     pub(crate) fn navigate(&mut self, route: Route) {
         self.route = route;
         self.page = 0;
         self.selected_task = None;
         self.title_draft = None;
+        self.last_handoff = None;
         self.refresh();
     }
     pub(crate) fn activate(&mut self, action: Action, layout: Layout) {
@@ -159,6 +166,7 @@ impl Ui {
                 if let Some(task) = self.project.as_ref().and_then(|p| p.tasks().get(index)) {
                     self.selected_task = Some(task.id().to_owned());
                     self.route = Route::Detail;
+                    self.load_receipt();
                 }
             }
             Action::EditTitle if self.route == Route::Detail => {
@@ -203,6 +211,17 @@ impl Ui {
             | Action::Checkpoint => {
                 self.mutate(action);
             }
+        }
+    }
+    fn load_receipt(&mut self) {
+        self.last_handoff = None;
+        let (Some(store), Some(p), Some(task)) = (&self.store, &self.project, &self.selected_task)
+        else {
+            return;
+        };
+        match store.latest_handoff_receipt(p.id(), task) {
+            Ok(receipt) => self.last_handoff = receipt,
+            Err(_) => self.status = "HANDOFF HISTORY READ FAILED",
         }
     }
     fn save_title(&mut self) {
@@ -373,8 +392,9 @@ impl Ui {
                 )
             })();
             match result {
-                Ok((p, _receipt)) => {
+                Ok((p, receipt)) => {
                     self.project = Some(p);
+                    self.last_handoff = Some(receipt);
                     self.status = "HANDOFF PACKAGE SAVED";
                 }
                 Err(_) => {
@@ -1084,6 +1104,16 @@ pub(crate) fn render(ui: &Ui, layout: Layout) -> Canvas {
                 }
                 if wide {
                     c.text(24, 184, ui.status, 1, SECONDARY, (layout.w - 48) / 6);
+                    if let Some(receipt) = &ui.last_handoff {
+                        c.text(
+                            layout.w - 240,
+                            153,
+                            &format!("LAST HANDOFF REV {}", receipt.result_revision),
+                            1,
+                            SECONDARY,
+                            36,
+                        );
+                    }
                 }
                 if !wide {
                     c.text(24, 265, ui.status, 1, SECONDARY, (layout.w - 48) / 6);
@@ -1111,7 +1141,44 @@ pub(crate) fn render(ui: &Ui, layout: Layout) -> Canvas {
                         SECONDARY,
                         50,
                     );
-                    if let Some(package) = (t.state() == TaskState::Interrupted)
+                    if let Some(receipt) = &ui.last_handoff {
+                        c.text(24, 352, "LAST SAVED HANDOFF", 2, ACCENT, 26);
+                        c.text(
+                            24,
+                            378,
+                            &format!(
+                                "FROM: {}",
+                                receipt.package.assignee().unwrap_or("UNASSIGNED")
+                            ),
+                            1,
+                            SECONDARY,
+                            50,
+                        );
+                        c.text(
+                            24,
+                            395,
+                            &format!("TO: {}", receipt.to_agent),
+                            1,
+                            SECONDARY,
+                            50,
+                        );
+                        c.text(
+                            24,
+                            412,
+                            &format!("SOURCE REVISION {}", receipt.package.project_revision()),
+                            1,
+                            SECONDARY,
+                            50,
+                        );
+                        c.text(
+                            24,
+                            429,
+                            "RECOVERY RECEIPT VERIFIED LOCALLY",
+                            1,
+                            SECONDARY,
+                            50,
+                        );
+                    } else if let Some(package) = (t.state() == TaskState::Interrupted)
                         .then(|| Ui::recovery_package(p, t.id()).ok())
                         .flatten()
                     {
@@ -1305,6 +1372,7 @@ mod tests {
         tap(&mut ui, l, tasks_nav, Action::Navigate(Route::Tasks));
         tap(&mut ui, l, l.task_row(0), Action::SelectTask(0));
         assert_eq!(ui.current_task().unwrap().state(), TaskState::Interrupted);
+        assert_eq!(ui.last_handoff.as_ref(), Some(&receipt));
         tap(&mut ui, l, l.detail_button(0), Action::Start);
         tap(&mut ui, l, l.detail_button(1), Action::Complete);
         assert_eq!(ui.completed(), 1);

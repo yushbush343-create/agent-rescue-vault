@@ -269,6 +269,26 @@ impl DatabaseStore {
             },
         ))
     }
+    /// Retrieve the most recent durable handoff for a task. Records are immutable;
+    /// the selected receipt is validated exactly as a revision-specific receipt.
+    pub fn latest_handoff_receipt(
+        &self,
+        project: &str,
+        task: &str,
+    ) -> Result<Option<HandoffReceipt>> {
+        validate_id(project)?;
+        validate_id(task)?;
+        let c = self.connect()?;
+        let revision: Option<i64> = c.query_row(
+            "SELECT source_revision FROM handoffs WHERE project_id=?1 AND task_id=?2 ORDER BY source_revision DESC LIMIT 1",
+            params![project, task], |r| r.get(0)).optional()?;
+        revision
+            .map(|rev| {
+                let rev = u64::try_from(rev).map_err(|_| RescueError::Integrity)?;
+                self.handoff_receipt(project, task, rev)
+            })
+            .transpose()
+    }
     pub fn handoff_receipt(
         &self,
         project: &str,

@@ -95,3 +95,56 @@ fn rename_command_keeps_id_and_rejects_invalid_pending_title() {
             .success()
     );
 }
+
+#[test]
+fn show_handoff_only_returns_the_selected_durable_local_record() {
+    use rescue_core::{
+        Project,
+        agents::{AgentKind, AgentRole},
+        database::DatabaseStore,
+        recovery::RecoveryContext,
+        simulation,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let r = root.path().to_str().unwrap();
+    let db = DatabaseStore::new(root.path());
+    let mut p = Project::new("demo", "Demo").unwrap();
+    p.add_task("first", "Work").unwrap();
+    for agent in ["a", "b"] {
+        p.register_agent(agent, agent, AgentRole::Developer, AgentKind::Simulated)
+            .unwrap();
+    }
+    simulation::start(&mut p, "first", "a").unwrap();
+    simulation::interrupt(&mut p, "first", "a").unwrap();
+    let p = db.save(&p, None).unwrap();
+    assert!(!cmd(&[r, "show-handoff", "demo", "first"]).status.success());
+    db.handoff_simulated(
+        "demo",
+        "first",
+        "a",
+        "b",
+        p.revision(),
+        RecoveryContext {
+            summary: "Review private context".into(),
+            next_action: "Resume explicitly".into(),
+            remaining_work: vec![],
+            attempted_solutions: vec![],
+            evidence: vec![],
+            artifacts: vec![],
+        },
+    )
+    .unwrap();
+    let result = cmd(&[r, "show-handoff", "demo", "first"]);
+    assert!(result.status.success());
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(
+        text.contains("recipient b")
+            && text.contains("Review private context")
+            && text.contains("not external execution")
+    );
+    assert!(
+        !cmd(&[r, "show-handoff", "demo", "unknown"])
+            .status
+            .success()
+    );
+}
