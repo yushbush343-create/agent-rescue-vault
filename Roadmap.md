@@ -27,7 +27,10 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [x] Native limited touch title editor with revision-safe save/cancel
 - [x] Discover and display latest durable simulated handoff receipt after reopen
 - [x] Explicit local task progress and durable history, including simulated handoff (Phase 2 subset)
-- [ ] Complete accessible dashboard, custom text/IME task editing and themes
+- [x] Native Android widget dashboard, Unicode task/project/agent forms and theme preferences (host controller, cross-build)
+- [x] Bounded local project catalog, multi-project selection, truthful metrics and revision-safe editing
+- [x] Regression repairs: project-limit concurrency, stale retry estimates, assigned CLI lifecycle guard
+- [ ] Physical verification of keyboard, TalkBack, themes, rotation and app lifecycle
 - [ ] First physical Android launch and workflow verification
 
 See [[Master Development Prompt]], [[Project Status]], [[Architecture]].

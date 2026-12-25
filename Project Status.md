@@ -47,3 +47,20 @@ Running tasks now support local, explicitly reported 0–100% progress with vali
 
 ## QA5 packaging
 Version 0.1.4 (code 5) packages the already-tested receipt and local progress changes. Signed Android ARM64 debug APK, alignment and v2/v3 signatures verified; 2,097,602 bytes; SHA256 d3e51ee435c07da1e5f6ed8b1da62efb19486564b2ff42bb9417c656970a122a. No physical-device run.
+
+## Phase 1 targeted swarm (QA6)
+Two coordinated development/review passes with six specialist agents. The new
+native-widget launcher implements project selection and creation, named simulated
+agents and tasks, Unicode-ready EditText, dark/light/system theme preferences,
+truthful dashboard metrics, navigation, locally reported progress and durable
+handoff review. A minimal Java bridge supplies Android platform widgets and
+callbacks; application state, validation and UI decisions are Rust. The prior
+bitmap activity is unexported. Catalog discovery is bounded and safe at the
+256-project cap, including concurrent creators. Fixed preference namespace
+collision, stale progress on retry (with old-snapshot compatibility), and raw
+CLI transitions bypassing the assigned-agent workflow.
+- Full locked host regression: 114 entries passed, 0 failed or skipped; formatting and host Clippy passed.
+- Android ARM64 cross-build and Clippy passed; Java and DEX compiled. Packaging evidence recorded separately.
+- 0/10 phases fully accepted until real-device checks. No physical launch/TalkBack/IME testing; catalog decode remains synchronous and requires profiling, unsaved drafts are not process-death persistent. No real AI provider integration.
+- See `app/docs/PHASE1-QA.md` for device steps. New preview application ID isolates QA6 from QA5 (earlier ephemeral signing key was unavailable after environment reset).
+- QA6 isolated preview APK (versionCode 6, versionName 0.1.5; package dev.agentrescue.mobile.preview), 2,286,099 bytes; SHA256 ca77b08454c83508ea525dd263f84d12291f4b3ec2d58a17dbb3f7e3f6a44d28. DEX and native payload checked byte-exact; six JNI entrypoints, 16KiB ELF/ZIP alignment, v2/v3 signatures and launcher verified. Preview signing certificate SHA256 377a14e2bcc125dddd2f7e95d598ebceb146722f1e3d8b294a14b78326d974de. No physical install.

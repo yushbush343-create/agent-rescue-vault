@@ -1,7 +1,9 @@
 pub mod agents;
+pub mod dashboard;
 pub mod database;
 pub mod memory;
 pub mod memory_export;
+pub mod preferences;
 pub mod recovery;
 pub mod simulation;
 pub mod tasks;
@@ -234,7 +236,18 @@ impl Project {
         if !task.state.can_transition(next) {
             return Err(RescueError::Invalid("task transition"));
         }
-        self.workflow.record_transition(id, task.state, next)?;
+        if task.state == TaskState::Failed
+            && next == TaskState::Pending
+            && task.reported_progress.is_some()
+        {
+            let mut workflow = self.workflow.clone();
+            workflow.record_transition(id, task.state, next)?;
+            workflow.record_progress_reset(id)?;
+            self.workflow = workflow;
+            task.reported_progress = None;
+        } else {
+            self.workflow.record_transition(id, task.state, next)?;
+        }
         task.state = next;
         Ok(())
     }

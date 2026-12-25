@@ -2,7 +2,7 @@ use rescue_core::memory_export::{render_task_history, write_new_markdown};
 use rescue_core::{Project, TaskState, database::DatabaseStore as Store};
 use std::path::{Path, PathBuf};
 fn usage() -> &'static str {
-    "usage: rescue-cli <store-dir> <new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST>"
+    "usage: rescue-cli <store-dir> <projects | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST>"
 }
 fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let [root, command, rest @ ..] = args else {
@@ -10,6 +10,55 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     };
     let store = Store::new(PathBuf::from(root));
     let project = match (command.as_str(), rest) {
+        ("projects", []) => {
+            let catalog = store.list_projects()?;
+            for p in catalog.projects {
+                println!(
+                    "{}: {} (revision {}, {} tasks, {} agents, {:?})",
+                    p.id, p.title, p.revision, p.task_count, p.agent_count, p.source
+                );
+            }
+            for id in catalog.unreadable {
+                eprintln!("Unreadable project: {id}");
+            }
+            return Ok(());
+        }
+        ("dashboard", [id]) => {
+            let p = store.load(id)?;
+            let s = rescue_core::dashboard::summarize(&p)?;
+            println!(
+                "Local dashboard for {} (not live provider telemetry)",
+                p.id()
+            );
+            println!(
+                "{} pending, {} running, {} interrupted, {} completed, {} failed, {} cancelled",
+                s.tasks.pending,
+                s.tasks.running,
+                s.tasks.interrupted,
+                s.tasks.completed,
+                s.tasks.failed,
+                s.tasks.cancelled
+            );
+            println!(
+                "Dependency-ready: {}; assigned: {}",
+                s.ready_tasks, s.assigned_tasks
+            );
+            println!(
+                "Agents: {} simulated; {} registered providers, {} unverified, {} historical observations",
+                s.agents.simulated,
+                s.agents.registered_providers,
+                s.agents.unverified_providers,
+                s.agents.observed_providers
+            );
+            match s.reported_progress {
+                Some(progress) => println!(
+                    "Reported progress: {}% from {} local estimates",
+                    progress.mean_percent, progress.sample_count
+                ),
+                None => println!("Reported progress: unavailable"),
+            }
+            return Ok(());
+        }
         ("show-handoff", [id, task]) => {
             let receipt = store
                 .latest_handoff_receipt(id, task)?
@@ -63,6 +112,11 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         ("transition", [id, task, state]) => {
             let mut p = store.load(id)?;
+            if p.agents().assignee(task).is_some() {
+                return Err(
+                    "assigned task requires agent workflow; use the simulation controls".into(),
+                );
+            }
             let next = match state.as_str() {
                 "running" => TaskState::Running,
                 "interrupted" => TaskState::Interrupted,

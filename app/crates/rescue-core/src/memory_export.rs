@@ -163,6 +163,7 @@ pub fn render_task_history(project: &Project) -> Result<ReviewedMarkdown> {
         match event.kind {
             ActivityKind::Created => out.push_str("Created\n"),
             ActivityKind::Renamed => out.push_str("Renamed\n"),
+            ActivityKind::ProgressReset => out.push_str("Progress estimate reset on retry\n"),
             ActivityKind::ProgressReported { percent } => {
                 writeln!(out, "Locally reported progress: {percent}%").unwrap()
             }

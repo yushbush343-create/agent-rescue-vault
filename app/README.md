@@ -1,5 +1,5 @@
 # Agent Rescue — Phase 1 foundation preview
-Rust-only native Android command center. This checkpoint includes offline project/task persistence,
+Rust application logic with native Android platform widgets and a minimal Java lifecycle/callback bridge. This checkpoint includes offline project/task persistence,
 validated state transitions, agent registry (simulated only), task dependency graph, bounded activity
 history, Markdown knowledge indexing and a minimal native Android dashboard.
 
@@ -16,17 +16,32 @@ and AR_aarch64_linux_android to llvm-ar. Then:
 ```sh
 cargo build --locked -p rescue-android --target aarch64-linux-android
 ```
-Package the native library under lib/arm64-v8a/librescue_android.so with the checked-in
-android/AndroidManifest.xml using SDK 35 aapt2, zipalign and apksigner. The debug build
-uses a debug key; do not reuse credentials or commit a key. No Java application code,
-network permission, AI-provider connection, or background execution is present.
+To package the Android preview with the standard native widgets, use the checked-in
+`android/build-apk.sh`. It compiles the platform-only Java bridge to DEX, cross-builds
+Rust, packages the native library, signs with a private external key, and checks
+the package/launcher, exact bundled bytes and alignment. See script required
+environment variables. The preview package is distinct from the original QA5
+application so a lost debug key cannot force removal of prior user data.
+No network permission, AI-provider connection or background agent execution.
 
 ## Honest limits
-The app is a bootstrap dashboard, not the whole MVP. SQLite stores checksummed, bounded project snapshots and migrates legacy JSON without deleting it. Both CLI and Android use SQLite now; do not run the legacy Store as a concurrent writer. The native Android UI creates numbered tasks and explicitly simulated agents, assigns, starts, interrupts, validates a handoff, resumes and completes. Durable recovery packages and source snapshots are stored in SQLite at simulated handoff. Arbitrary text editing, user-authored context and Android Git sync are still open.
-No emulator or physical phone run has occurred. Native bitmap text is temporary and
-not a claim of accessibility. The checksum detects corruption, not adversarial modification.
-Caller must establish that execution is stopped before recovery/handoff; ownership is
-local, not an external worker lease. Provider observations are not connected yet.
+SQLite stores checked, bounded project snapshots and imports legacy JSON without
+deleting it; do not run the legacy Store as a concurrent writer. The Android
+preview uses standard Android widgets for native text input and accessibility
+semantics. It supports Unicode project/task/agent names, local project switching,
+system/light/dark themes, tasks and simulated agents, user-reported progress and
+durable recovery handoffs. The earlier bitmap screen is unexported and is not
+the launcher. No real provider execution. The project catalog is bounded; large
+catalog reads are still synchronous and need device profiling. Unsaved form drafts
+are not durable across process death. No emulator or physical phone run has been
+performed; actual IME, TalkBack and theme rendering require device testing.
+Caller must establish that execution is stopped before recovery/handoff; local
+ownership is not a distributed lease. The checksum detects corruption, not
+adversarial modification. See [Phase 1 QA](docs/PHASE1-QA.md).
+
+`rescue-cli STORE projects` lists validated local project metadata;
+`rescue-cli STORE dashboard PROJECT` shows task counts and explicit local
+estimates, not live provider telemetry.
 
 ## Reviewed offline Obsidian export (desktop CLI)
 With an existing user-selected vault directory:
@@ -41,13 +56,12 @@ This is a local file write, not automatic Git synchronization or proof of human 
 
 Task editing: `rescue-cli STORE rename PROJECT TASK "New title"` updates a pending
 task and records a metadata-only rename event. Running and completed task titles
-are intentionally immutable in this version. Android text editing remains open.
+are intentionally immutable in this version. Android native text editing is now provided in the QA6 preview.
 
 QA4 adds a deliberately limited on-screen task-title editor for pending tasks.
 Tap a task in Tasks, then Edit Title. Save uses an optimistic revision check;
 Cancel discards the draft. Latin capital letters, digits, space, hyphen and
-underscore are supported. Full system keyboard, Unicode entry, assistive
-technology, and actual Android runtime QA are still pending.
+underscore are supported. QA6 replaces the limited launcher editor with native Android EditText. Actual IME and assistive technology runtime QA remain pending.
 
 The desktop CLI `rescue-cli STORE show-handoff PROJECT TASK` displays the latest
 validated saved receipt, including **private** context. Do not paste its output

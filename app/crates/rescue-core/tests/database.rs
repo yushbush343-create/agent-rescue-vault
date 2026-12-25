@@ -237,3 +237,211 @@ fn schema_one_upgrades_without_losing_saved_project() {
         0
     );
 }
+
+#[test]
+fn catalogs_multiple_projects_without_migrating_until_selected() {
+    use rescue_core::database::ProjectSource;
+    let dir = tempfile::tempdir().unwrap();
+    let db = DatabaseStore::new(dir.path());
+    let legacy = Store::new(dir.path());
+    let old = legacy
+        .save(&Project::new("legacy", "Legacy title").unwrap(), None)
+        .unwrap();
+    let mut native = Project::new("native", "Native title").unwrap();
+    native.add_task("task", "Task").unwrap();
+    let native = db.save(&native, None).unwrap();
+    let catalog = db.list_projects().unwrap();
+    assert!(catalog.unreadable.is_empty());
+    assert_eq!(catalog.projects.len(), 2);
+    assert_eq!(catalog.projects[0].id, "legacy");
+    assert_eq!(catalog.projects[0].source, ProjectSource::Legacy);
+    assert_eq!(catalog.projects[0].revision, old.revision());
+    assert_eq!(catalog.projects[1].id, "native");
+    assert_eq!(catalog.projects[1].title, native.title());
+    assert_eq!(catalog.projects[1].task_count, 1);
+    assert_eq!(catalog.projects[1].source, ProjectSource::Database);
+    let conn = rusqlite::Connection::open(dir.path().join("agent-rescue.sqlite3")).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM projects", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    drop(conn);
+    assert_eq!(db.load("legacy").unwrap(), old);
+    let original = std::fs::read(dir.path().join("legacy.json")).unwrap();
+    assert_eq!(
+        db.list_projects().unwrap().projects[0].source,
+        ProjectSource::Database
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("legacy.json")).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn catalog_detects_corruption_and_never_falls_back_to_stale_legacy() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = DatabaseStore::new(dir.path());
+    let legacy = Store::new(dir.path());
+    let old = legacy
+        .save(&Project::new("broken", "Legacy title").unwrap(), None)
+        .unwrap();
+    assert_eq!(db.load("broken").unwrap(), old);
+    db.save(&Project::new("good", "Good").unwrap(), None)
+        .unwrap();
+    let conn = rusqlite::Connection::open(dir.path().join("agent-rescue.sqlite3")).unwrap();
+    conn.execute("UPDATE projects SET payload=X'00' WHERE id='broken'", [])
+        .unwrap();
+    drop(conn);
+    std::fs::write(dir.path().join("bad.json"), b"broken").unwrap();
+    std::fs::write(dir.path().join("not a project.json"), b"ignored").unwrap();
+    let catalog = db.list_projects().unwrap();
+    assert_eq!(
+        catalog
+            .projects
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["good"]
+    );
+    assert_eq!(catalog.unreadable, vec!["bad", "broken"]);
+    assert!(db.load("broken").is_err());
+    assert_eq!(legacy.load("broken").unwrap(), old);
+}
+
+#[cfg(unix)]
+#[test]
+fn catalog_does_not_follow_legacy_symlinks_or_nonregular_files() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let remote = Store::new(outside.path());
+    remote
+        .save(&Project::new("secret", "Private title").unwrap(), None)
+        .unwrap();
+    symlink(
+        outside.path().join("secret.json"),
+        dir.path().join("secret.json"),
+    )
+    .unwrap();
+    std::fs::create_dir(dir.path().join("dir.json")).unwrap();
+    let db = DatabaseStore::new(dir.path());
+    let catalog = db.list_projects().unwrap();
+    assert!(catalog.projects.is_empty());
+    assert_eq!(catalog.unreadable, vec!["dir", "secret"]);
+}
+
+#[test]
+fn catalog_rejects_excessive_discovery_without_truncating() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..257 {
+        std::fs::write(dir.path().join(format!("project{i}.json")), b"invalid").unwrap();
+    }
+    assert!(DatabaseStore::new(dir.path()).list_projects().is_err());
+}
+
+#[test]
+fn catalog_capacity_counts_unique_ids_and_blocks_only_new_projects() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = Store::new(dir.path());
+    let db = DatabaseStore::new(dir.path());
+    let old = legacy
+        .save(&Project::new("old", "Old").unwrap(), None)
+        .unwrap();
+    let old2 = legacy
+        .save(&Project::new("old2", "Old 2").unwrap(), None)
+        .unwrap();
+    db.load("old").unwrap();
+    for i in 0..253 {
+        std::fs::write(dir.path().join(format!("bad{i}.json")), b"invalid").unwrap();
+    }
+    let current = db
+        .save(&Project::new("current", "Current").unwrap(), None)
+        .unwrap();
+    let catalog = db.list_projects().unwrap();
+    assert_eq!(catalog.projects.len() + catalog.unreadable.len(), 256);
+    assert!(matches!(
+        db.save(&Project::new("new", "New").unwrap(), None),
+        Err(RescueError::Invalid("project catalog limit"))
+    ));
+    assert!(
+        matches!(db.load("new"), Err(RescueError::Io(e)) if e.kind()==std::io::ErrorKind::NotFound)
+    );
+    let mut edit = current;
+    edit.add_task("task", "Task").unwrap();
+    assert!(db.save(&edit, Some(edit.revision())).is_ok());
+    assert_eq!(db.load("old2").unwrap(), old2);
+    assert_eq!(db.load("old").unwrap(), old);
+    assert_eq!(legacy.load("old2").unwrap(), old2);
+    assert_eq!(db.list_projects().unwrap().projects.len(), 3);
+    // If an old installation already had too many projects, don't prevent
+    // existing data from being read/migrated/updated via its known ID.
+    let _extra = legacy
+        .save(&Project::new("extra", "Extra").unwrap(), None)
+        .unwrap();
+    assert!(db.list_projects().is_err());
+    let mut extra = db.load("extra").unwrap();
+    assert_eq!(extra.revision(), 1);
+    extra.add_task("task", "Task").unwrap();
+    assert!(db.save(&extra, Some(extra.revision())).is_ok());
+}
+
+#[test]
+fn creation_rejects_directory_bound_without_stranding_existing_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = DatabaseStore::new(dir.path());
+    let p = db
+        .save(&Project::new("existing", "Existing").unwrap(), None)
+        .unwrap();
+    for i in 0..4097 {
+        std::fs::write(dir.path().join(format!("irrelevant-{i}")), b"").unwrap();
+    }
+    assert!(matches!(
+        db.list_projects(),
+        Err(RescueError::Invalid("project directory entry limit"))
+    ));
+    assert!(matches!(
+        db.save(&Project::new("new", "New").unwrap(), None),
+        Err(RescueError::Invalid("project directory entry limit"))
+    ));
+    assert_eq!(db.load("existing").unwrap(), p);
+    assert!(db.save(&p, Some(p.revision())).is_ok());
+}
+
+#[test]
+fn concurrent_new_projects_cannot_exceed_catalog_capacity() {
+    use std::sync::{Arc, Barrier};
+    let dir = tempfile::tempdir().unwrap();
+    let db = DatabaseStore::new(dir.path());
+    // Legacy unreadable candidates still consume slots so the catalog can
+    // never disappear after creating a new valid project.
+    for i in 0..255 {
+        std::fs::write(dir.path().join(format!("bad{i}.json")), b"invalid").unwrap();
+    }
+    let gate = Arc::new(Barrier::new(2));
+    let results = std::thread::scope(|scope| {
+        let spawn = |id: &'static str| {
+            let gate = gate.clone();
+            let path = dir.path().to_owned();
+            scope.spawn(move || {
+                gate.wait();
+                DatabaseStore::new(path).save(&Project::new(id, id).unwrap(), None)
+            })
+        };
+        let a = spawn("first");
+        let b = spawn("second");
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| matches!(r, Err(RescueError::Invalid("project catalog limit"))))
+            .count(),
+        1
+    );
+    let catalog = db.list_projects().unwrap();
+    assert_eq!(catalog.projects.len(), 1);
+    assert_eq!(catalog.unreadable.len(), 255);
+}

@@ -11,3 +11,12 @@ build artifacts and credentials must remain outside the public vault. Rust works
 rescue-core, rescue-cli, rescue-android. NativeActivity software-rendered bootstrap;
 eframe/winit/GLES is the research recommendation for the richer UI. SQLite and
 actual production UI compatibility remain to be validated. More: `app/docs/ARCHITECTURE.md`.
+
+## Native Android foundation (QA6)
+Use Android standard widgets through a thin Java lifecycle/widget/callback adapter
+and Rust JNI 0.22.5 for the launcher. All project/agent/task state, navigation,
+presentation decisions, storage and validation are Rust. This avoids adopting a
+heavy graphics stack just to support native keyboard and accessibility semantics.
+The older NativeActivity is unexported, retained for regression coverage. Actual
+TalkBack, IME and phone performance are still pending. The app-private theme
+preference and bounded catalog never publish personal data to the vault.

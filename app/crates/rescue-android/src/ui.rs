@@ -7,6 +7,9 @@ use rescue_core::{
 };
 use std::path::Path;
 
+#[cfg(any(test, target_os = "android"))]
+mod accessible;
+
 const BG: Color = [13, 20, 32, 255];
 const PANEL: Color = [25, 36, 54, 255];
 const BORDER: Color = [43, 60, 82, 255];
@@ -85,6 +88,7 @@ pub(crate) struct Ui {
     page: usize,
     selected_task: Option<String>,
     project: Option<Project>,
+    project_id: String,
     store: Option<Store>,
     status: &'static str,
     title_draft: Option<(u64, String)>,
@@ -97,6 +101,7 @@ impl Ui {
             page: 0,
             selected_task: None,
             project: None,
+            project_id: "local".into(),
             store: root.map(Store::new),
             status: "STORAGE UNAVAILABLE",
             title_draft: None,
@@ -108,7 +113,7 @@ impl Ui {
     pub(crate) fn refresh(&mut self) {
         self.last_handoff = None;
         if let Some(store) = &self.store {
-            match store.load("local") {
+            match store.load(&self.project_id) {
                 Ok(project) => {
                     self.status = "LOCAL CHECKPOINT LOADED";
                     self.project = Some(project);

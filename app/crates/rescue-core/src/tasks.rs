@@ -30,6 +30,7 @@ pub enum ActivityKind {
     DependenciesChanged,
     Renamed,
     ProgressReported { percent: u8 },
+    ProgressReset,
 }
 
 impl TaskWorkflow {
@@ -139,6 +140,10 @@ impl TaskWorkflow {
 
     pub(crate) fn record_progress(&mut self, id: &str, percent: u8) -> Result<()> {
         self.record(id, ActivityKind::ProgressReported { percent })
+    }
+
+    pub(crate) fn record_progress_reset(&mut self, id: &str) -> Result<()> {
+        self.record(id, ActivityKind::ProgressReset)
     }
 
     pub fn record_transition(&mut self, id: &str, from: TaskState, to: TaskState) -> Result<()> {
@@ -271,7 +276,16 @@ impl TaskWorkflow {
                     {
                         return Err(RescueError::Invalid("progress activity"));
                     }
-                    progress.insert(id, percent);
+                    progress.insert(id, Some(percent));
+                }
+                ActivityKind::ProgressReset => {
+                    if historical_states
+                        .get(id)
+                        .is_some_and(|state| *state != TaskState::Pending)
+                    {
+                        return Err(RescueError::Invalid("progress reset outside pending task"));
+                    }
+                    progress.insert(id, None);
                 }
                 ActivityKind::DependenciesChanged | ActivityKind::Renamed => {
                     if historical_states
@@ -291,7 +305,7 @@ impl TaskWorkflow {
                 .iter()
                 .find(|t| t.id() == id)
                 .and_then(Task::reported_progress)
-                != Some(percent)
+                != percent
             {
                 return Err(RescueError::Invalid(
                     "progress activity does not match task",

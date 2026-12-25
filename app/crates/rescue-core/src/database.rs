@@ -8,6 +8,7 @@ use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 use std::{
+    collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
     time::Duration,
@@ -17,6 +18,48 @@ const DB_NAME: &str = "agent-rescue.sqlite3";
 const SCHEMA: i64 = 2;
 const HANDOFF_TABLE: &str = "CREATE TABLE handoffs (project_id TEXT NOT NULL REFERENCES projects(id), task_id TEXT NOT NULL, source_revision INTEGER NOT NULL CHECK(source_revision>0), result_revision INTEGER NOT NULL CHECK(result_revision=source_revision+1), to_agent TEXT NOT NULL, payload BLOB NOT NULL CHECK(length(payload)<=131072), snapshot BLOB NOT NULL CHECK(length(snapshot)<=4194304), PRIMARY KEY(project_id,task_id,source_revision));";
 const APP_ID: i64 = 0x4152_4553;
+pub const MAX_CATALOG_PROJECTS: usize = 256;
+const MAX_CATALOG_ENTRIES: usize = 4096;
+
+/// The authoritative storage source observed during catalog discovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectSource {
+    Database,
+    Legacy,
+}
+
+/// Bounded metadata only. Load the project again to operate on its latest
+/// revision; this list is not a lease or permission to modify a project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectSummary {
+    pub id: String,
+    pub title: String,
+    pub revision: u64,
+    pub task_count: usize,
+    pub agent_count: usize,
+    pub source: ProjectSource,
+}
+
+impl ProjectSummary {
+    fn from_project(p: &Project, source: ProjectSource) -> Self {
+        Self {
+            id: p.id().into(),
+            title: p.title().into(),
+            revision: p.revision(),
+            task_count: p.tasks().len(),
+            agent_count: p.agents().agents().len(),
+            source,
+        }
+    }
+}
+
+/// Validated projects and unreadable checkpoint IDs, sorted independently by ID.
+/// Unreadable entries are not selectable as valid projects.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ProjectCatalog {
+    pub projects: Vec<ProjectSummary>,
+    pub unreadable: Vec<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandoffReceipt {
@@ -24,6 +67,17 @@ pub struct HandoffReceipt {
     pub to_agent: String,
     pub result_revision: u64,
 }
+struct CatalogCandidates {
+    database: BTreeSet<String>,
+    legacy: BTreeSet<String>,
+    nonregular: BTreeSet<String>,
+}
+impl CatalogCandidates {
+    fn count(&self) -> usize {
+        self.database.len() + self.legacy.len()
+    }
+}
+
 pub struct DatabaseStore {
     root: PathBuf,
 }
@@ -153,6 +207,94 @@ impl DatabaseStore {
         }
         Ok(Some(p))
     }
+    // Caller must hold the SQLite transaction and the legacy store lock,
+    // in that order, throughout discovery and any subsequent insertion.
+    fn catalog_candidates(&self, tx: &Transaction<'_>) -> Result<CatalogCandidates> {
+        let mut ids = BTreeSet::new();
+        {
+            // Keep malformed or hostile oversized IDs out of memory and the UI.
+            let mut stmt = tx.prepare(
+                "SELECT CASE WHEN length(CAST(id AS BLOB)) BETWEEN 1 AND 64 THEN id ELSE NULL END FROM projects ORDER BY id LIMIT ?1",
+            )?;
+            let mut rows = stmt.query([MAX_CATALOG_PROJECTS as i64 + 1])?;
+            while let Some(row) = rows.next()? {
+                let id: Option<String> = row.get(0)?;
+                let id = id.ok_or(RescueError::Invalid("catalog project identifier"))?;
+                validate_id(&id)?;
+                ids.insert(id);
+                if ids.len() > MAX_CATALOG_PROJECTS {
+                    return Err(RescueError::Invalid("project catalog limit"));
+                }
+            }
+        }
+        let mut legacy_ids = BTreeSet::new();
+        let mut nonregular = BTreeSet::new();
+        for (index, entry) in fs::read_dir(&self.root)?.enumerate() {
+            if index >= MAX_CATALOG_ENTRIES {
+                return Err(RescueError::Invalid("project directory entry limit"));
+            }
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".json")) else {
+                continue;
+            };
+            if validate_id(id).is_err() || ids.contains(id) {
+                continue;
+            }
+            legacy_ids.insert(id.to_owned());
+            if ids.len() + legacy_ids.len() > MAX_CATALOG_PROJECTS {
+                return Err(RescueError::Invalid("project catalog limit"));
+            }
+            if !entry.file_type()?.is_file() {
+                // Do not follow symlinks, directories, sockets, or other leaves.
+                nonregular.insert(id.to_owned());
+            }
+        }
+        Ok(CatalogCandidates {
+            database: ids,
+            legacy: legacy_ids,
+            nonregular,
+        })
+    }
+
+    /// Discover saved projects without migrating legacy JSON checkpoints.
+    /// SQLite always wins over an older JSON copy, even if its row is damaged.
+    /// Bounds apply to the complete catalog; oversized catalogs fail explicitly
+    /// rather than presenting a misleading truncated list. A discovered legacy
+    /// checkpoint is imported transactionally only when it is loaded or saved.
+    pub fn list_projects(&self) -> Result<ProjectCatalog> {
+        let mut c = self.connect()?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Lock in the same order as import to keep both sources consistent.
+        let legacy = Store::new(&self.root);
+        let _lock = legacy.lock()?;
+        let candidates = self.catalog_candidates(&tx)?;
+        let mut catalog = ProjectCatalog::default();
+        for id in candidates.database {
+            match Self::read(&tx, &id) {
+                Ok(Some(p)) => catalog
+                    .projects
+                    .push(ProjectSummary::from_project(&p, ProjectSource::Database)),
+                _ => catalog.unreadable.push(id),
+            }
+        }
+        for id in candidates.legacy {
+            if candidates.nonregular.contains(&id) {
+                catalog.unreadable.push(id);
+                continue;
+            }
+            match legacy.load_unlocked(&id) {
+                Ok(p) => catalog
+                    .projects
+                    .push(ProjectSummary::from_project(&p, ProjectSource::Legacy)),
+                Err(_) => catalog.unreadable.push(id),
+            }
+        }
+        catalog.projects.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        catalog.unreadable.sort_unstable();
+        tx.commit()?;
+        Ok(catalog)
+    }
     pub fn load(&self, id: &str) -> Result<Project> {
         validate_id(id)?;
         let mut c = self.connect()?;
@@ -181,6 +323,24 @@ impl DatabaseStore {
             .map_err(|_| RescueError::Invalid("revision overflow"))?;
         let bytes = encode_project(&next)?;
         if old.is_none() {
+            // Existing rows and legacy imports do not expand the catalog;
+            // new IDs must fit the same bounds used by discovery. The SQLite
+            // transaction serializes concurrent admissions, and the legacy
+            // lock prevents a cooperating migration source from changing
+            // between the capacity check and insertion.
+            let legacy = Store::new(&self.root);
+            let _lock = legacy.lock()?;
+            let candidates = self.catalog_candidates(tx)?;
+            if candidates.legacy.contains(next.id()) {
+                // A legacy checkpoint appeared since import: don't shadow
+                // it, and don't report success for a conflicting creation.
+                return Err(RescueError::Invalid(
+                    "legacy project appeared during creation",
+                ));
+            }
+            if candidates.count() >= MAX_CATALOG_PROJECTS {
+                return Err(RescueError::Invalid("project catalog limit"));
+            }
             tx.execute(
                 "INSERT INTO projects(id,revision,payload)VALUES(?1,?2,?3)",
                 params![next.id(), revision, bytes],

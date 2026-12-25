@@ -20,3 +20,10 @@
 - QA3 signed, aligned, ZIP CRC checked. VersionCode 3, same debug key from this session.
 - SHA256 7b00b3dff84c1efb047541ce586e990fd99d4e84587ca3d911b821444efeaa7c.
 - Not real-device tested.
+
+## Phase 1 focused QA6 swarm
+- Rust 1.101.0, fresh environment, `cargo fmt --all -- --check`, `cargo test --locked --workspace`, `cargo clippy --locked --workspace --all-targets -- -D warnings`: pass, 114 entries, zero failures/skips.
+- Independent host QA confirms 4096-task fixtures, UTF-8 title bounds, saved revision protection, catalog capacity/concurrent admission, preference atomicity and isolation, historical progress compatibility and new retry progress resets.
+- Android controller host tests 11/11 including native presentation plus bitmap fallback; Android NDK r27d cross-build/Clippy passed. JNI ABI/launcher checks do not substitute for device runtime.
+- Device acceptance steps: [PHASE1-QA.md](PHASE1-QA.md).
+- QA6 build script compiled Java/D8 and rebuilt ARM64 with 16 KiB load-segment alignment; 2,286,099 bytes, SHA256 ca77b08454c83508ea525dd263f84d12291f4b3ec2d58a17dbb3f7e3f6a44d28. Exact DEX and stripped ELF payloads, CRC, APK signatures v2/v3, alignment, package, version and launcher verified.
