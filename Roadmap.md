@@ -19,8 +19,9 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [x] Rust workspace, offline state, validated task and agent models
 - [x] Minimal native dashboard and navigation; ARM64 cross-build and signed debug APK
 - [x] Host regression and security tests
-- [ ] Local database beyond the initial JSON checkpoint
-- [ ] Complete accessible dashboard and task-entry interaction
+- [x] SQLite database, transactional migration, revision-safe writes
+- [x] Offline touch-driven task/agent simulation and recovery handoff workflow
+- [ ] Complete accessible dashboard, custom text/IME task editing and themes
 - [ ] First physical Android launch and workflow verification
 
 See [[Master Development Prompt]], [[Project Status]], [[Architecture]].

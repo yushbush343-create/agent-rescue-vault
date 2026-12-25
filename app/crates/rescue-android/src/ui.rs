@@ -1,6 +1,10 @@
 //! Small, CPU-only startup surface shared by the Android host and host-side tests.
 //! Navigation uses the same rectangles for drawing and input.
-use rescue_core::{Project, Store, TaskState};
+use rescue_core::{
+    Project, TaskState,
+    agents::{AgentKind, AgentRole, AgentStatus},
+    database::DatabaseStore as Store,
+};
 use std::path::Path;
 
 const BG: Color = [13, 20, 32, 255];
@@ -18,12 +22,15 @@ pub(crate) enum Route {
     Dashboard,
     Tasks,
     About,
+    Agents,
+    Detail,
 }
 impl Route {
     pub(crate) fn from_byte(n: u8) -> Self {
         match n {
             1 => Self::Tasks,
             2 => Self::About,
+            3 => Self::Agents,
             _ => Self::Dashboard,
         }
     }
@@ -32,6 +39,8 @@ impl Route {
             Self::Dashboard => 0,
             Self::Tasks => 1,
             Self::About => 2,
+            Self::Agents => 3,
+            Self::Detail => 1,
         }
     }
 }
@@ -41,6 +50,15 @@ pub(crate) enum Action {
     CreateProject,
     PreviousPage,
     NextPage,
+    AddTask,
+    AddAgent,
+    SelectTask(usize),
+    Assign,
+    Start,
+    Interrupt,
+    Handoff,
+    Complete,
+    Checkpoint,
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Rect {
@@ -58,6 +76,7 @@ impl Rect {
 pub(crate) struct Ui {
     pub(crate) route: Route,
     page: usize,
+    selected_task: Option<String>,
     project: Option<Project>,
     store: Option<Store>,
     status: &'static str,
@@ -67,6 +86,7 @@ impl Ui {
         let mut ui = Self {
             route: Route::Dashboard,
             page: 0,
+            selected_task: None,
             project: None,
             store: root.map(Store::new),
             status: "STORAGE UNAVAILABLE",
@@ -97,6 +117,7 @@ impl Ui {
     pub(crate) fn navigate(&mut self, route: Route) {
         self.route = route;
         self.page = 0;
+        self.selected_task = None;
         self.refresh();
     }
     pub(crate) fn activate(&mut self, action: Action, layout: Layout) {
@@ -125,12 +146,220 @@ impl Ui {
                     self.page += 1
                 }
             }
+            Action::SelectTask(index) => {
+                if let Some(task) = self.project.as_ref().and_then(|p| p.tasks().get(index)) {
+                    self.selected_task = Some(task.id().to_owned());
+                    self.route = Route::Detail;
+                }
+            }
+            Action::AddTask
+            | Action::AddAgent
+            | Action::Assign
+            | Action::Start
+            | Action::Interrupt
+            | Action::Handoff
+            | Action::Complete
+            | Action::Checkpoint => {
+                self.mutate(action);
+            }
         }
     }
     fn pages(&self, layout: Layout) -> usize {
+        self.project.as_ref().map_or(1, |p| {
+            let count = if self.route == Route::Agents {
+                p.agents().agents().len()
+            } else {
+                p.tasks().len()
+            };
+            count.div_ceil(layout.rows).max(1)
+        })
+    }
+    fn current_task(&self) -> Option<&rescue_core::Task> {
+        let id = self.selected_task.as_deref()?;
         self.project
-            .as_ref()
-            .map_or(1, |p| p.tasks().len().div_ceil(layout.rows).max(1))
+            .as_ref()?
+            .tasks()
+            .iter()
+            .find(|task| task.id() == id)
+    }
+    fn idle_agent(p: &Project) -> Option<&str> {
+        p.agents()
+            .agents()
+            .iter()
+            .find(|a| {
+                matches!(a.kind(), AgentKind::Simulated)
+                    && matches!(a.status(), AgentStatus::Idle | AgentStatus::Completed)
+                    && !p
+                        .agents()
+                        .assignments()
+                        .iter()
+                        .any(|assignment| assignment.agent() == a.id())
+            })
+            .map(|a| a.id())
+    }
+    fn details_actions(&self) -> [Option<(Action, &'static str)>; 2] {
+        let (Some(p), Some(task)) = (&self.project, self.current_task()) else {
+            return [None, None];
+        };
+        let assignee = p
+            .agents()
+            .assignee(task.id())
+            .and_then(|id| p.agents().agent(id));
+        if assignee.is_some_and(|a| !matches!(a.kind(), AgentKind::Simulated)) {
+            return [None, None]; // this offline UI never controls real providers
+        }
+        let available = Self::idle_agent(p).is_some();
+        let primary = match (task.state(), assignee) {
+            (TaskState::Pending | TaskState::Interrupted, None) if available => {
+                Some((Action::Assign, "ASSIGN SIM AGENT"))
+            }
+            (TaskState::Pending, Some(a)) if a.status() == AgentStatus::Idle => {
+                Some((Action::Start, "START SIMULATION"))
+            }
+            (TaskState::Interrupted, Some(a))
+                if a.status() == AgentStatus::Idle || a.status() == AgentStatus::Recovering =>
+            {
+                Some((Action::Start, "RESUME SIMULATION"))
+            }
+            (TaskState::Running, Some(a)) if a.status() == AgentStatus::Working => {
+                Some((Action::Interrupt, "SIMULATE INTERRUPT"))
+            }
+            _ => None,
+        };
+        let secondary = match (task.state(), assignee) {
+            (TaskState::Interrupted, Some(a))
+                if available && a.status() == AgentStatus::Recovering =>
+            {
+                Some((Action::Handoff, "HANDOFF TO IDLE SIM"))
+            }
+            (TaskState::Running, Some(a)) if a.status() == AgentStatus::Working => {
+                Some((Action::Complete, "MARK SIM COMPLETE"))
+            }
+            _ => None,
+        };
+        [primary, secondary]
+    }
+    fn recovery_package(
+        project: &Project,
+        task_id: &str,
+    ) -> rescue_core::Result<rescue_core::recovery::RecoveryPackage> {
+        rescue_core::recovery::RecoveryPackage::create(
+            project,
+            task_id,
+            rescue_core::recovery::RecoveryContext {
+                summary: "Local simulated task interrupted; no external execution or files.".into(),
+                next_action: "Review current task state and explicitly resume the simulation."
+                    .into(),
+                remaining_work: vec!["Finish simulated task lifecycle.".into()],
+                attempted_solutions: vec![],
+                evidence: vec![],
+                artifacts: vec![],
+            },
+        )
+    }
+    fn mutate(&mut self, action: Action) {
+        let (Some(store), Some(existing)) = (&self.store, &self.project) else {
+            return;
+        };
+        let mut candidate = existing.clone();
+        let selected = self.selected_task.as_deref();
+        let result: rescue_core::Result<()> = (|| {
+            match action {
+                Action::AddTask => {
+                    let id = (1..=4096)
+                        .map(|n| format!("task-{n}"))
+                        .find(|id| !candidate.tasks().iter().any(|t| t.id() == id))
+                        .ok_or(rescue_core::RescueError::Invalid("task limit"))?;
+                    candidate.add_task(&id, &format!("Local {id}"))?;
+                }
+                Action::AddAgent => {
+                    let id = (1..=256)
+                        .map(|n| format!("sim-{n}"))
+                        .find(|id| candidate.agents().agent(id).is_none())
+                        .ok_or(rescue_core::RescueError::Invalid("agent limit"))?;
+                    candidate.register_agent(
+                        &id,
+                        &format!("Simulated agent {}", id.trim_start_matches("sim-")),
+                        AgentRole::Developer,
+                        AgentKind::Simulated,
+                    )?;
+                }
+                Action::Checkpoint => {}
+                Action::Assign
+                | Action::Start
+                | Action::Interrupt
+                | Action::Handoff
+                | Action::Complete => {
+                    if !self
+                        .details_actions()
+                        .iter()
+                        .flatten()
+                        .any(|(a, _)| *a == action)
+                    {
+                        return Err(rescue_core::RescueError::Invalid("operation unavailable"));
+                    }
+                    let id =
+                        selected.ok_or(rescue_core::RescueError::Invalid("no selected task"))?;
+                    let owner = candidate.agents().assignee(id).map(str::to_owned);
+                    match action {
+                        Action::Assign => {
+                            let idle = Self::idle_agent(&candidate)
+                                .ok_or(rescue_core::RescueError::Invalid("no idle simulation"))?
+                                .to_owned();
+                            if candidate
+                                .agents()
+                                .agent(&idle)
+                                .is_some_and(|a| a.status() == AgentStatus::Completed)
+                            {
+                                candidate.record_simulated_status(&idle, AgentStatus::Idle)?;
+                            }
+                            candidate.assign(id, &idle)?;
+                        }
+                        Action::Start => {
+                            let owner =
+                                owner.ok_or(rescue_core::RescueError::Invalid("no owner"))?;
+                            rescue_core::simulation::start(&mut candidate, id, &owner)?;
+                        }
+                        Action::Interrupt => {
+                            let owner =
+                                owner.ok_or(rescue_core::RescueError::Invalid("no owner"))?;
+                            rescue_core::simulation::interrupt(&mut candidate, id, &owner)?;
+                        }
+                        Action::Handoff => {
+                            let owner =
+                                owner.ok_or(rescue_core::RescueError::Invalid("no owner"))?;
+                            let idle = Self::idle_agent(&candidate)
+                                .ok_or(rescue_core::RescueError::Invalid("no idle simulation"))?
+                                .to_owned();
+                            let package = Self::recovery_package(existing, id)?;
+                            let restored = rescue_core::recovery::RecoveryPackage::from_json(
+                                &package.to_json()?,
+                            )?;
+                            restored.validate_against(existing)?;
+                            rescue_core::simulation::reassign(&mut candidate, id, &owner, &idle)?;
+                        }
+                        Action::Complete => {
+                            let owner =
+                                owner.ok_or(rescue_core::RescueError::Invalid("no owner"))?;
+                            rescue_core::simulation::complete(&mut candidate, id, &owner)?;
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                _ => return Err(rescue_core::RescueError::Invalid("unsupported action")),
+            }
+            Ok(())
+        })();
+        match result.and_then(|_| store.save(&candidate, Some(existing.revision()))) {
+            Ok(p) => {
+                self.project = Some(p);
+                self.status = "LOCAL CHECKPOINT SAVED";
+            }
+            Err(_) => {
+                self.refresh();
+                self.status = "OPERATION FAILED - NO OVERWRITE";
+            }
+        }
     }
     fn task_count(&self) -> usize {
         self.project.as_ref().map_or(0, |p| p.tasks().len())
@@ -160,15 +389,49 @@ impl Ui {
                     .contains(x, y)
                     .then_some(Action::CreateProject)
             }
-            Route::Tasks => {
+            Route::Tasks | Route::Agents if self.project.is_some() => {
                 let page = self.page.min(self.pages(layout) - 1);
-                if page > 0 && layout.previous().contains(x, y) {
+                if layout.add().contains(x, y) {
+                    Some(if self.route == Route::Tasks {
+                        Action::AddTask
+                    } else {
+                        Action::AddAgent
+                    })
+                } else if page > 0 && layout.previous().contains(x, y) {
                     Some(Action::PreviousPage)
                 } else if page + 1 < self.pages(layout) && layout.next().contains(x, y) {
                     Some(Action::NextPage)
+                } else if self.route == Route::Tasks {
+                    let start = page * layout.rows;
+                    self.project
+                        .as_ref()?
+                        .tasks()
+                        .iter()
+                        .enumerate()
+                        .skip(start)
+                        .take(layout.rows)
+                        .find_map(|(idx, _)| {
+                            layout
+                                .task_row(idx - start)
+                                .contains(x, y)
+                                .then_some(Action::SelectTask(idx))
+                        })
                 } else {
                     None
                 }
+            }
+            Route::Detail => {
+                if self.current_task().is_some() && layout.checkpoint().contains(x, y) {
+                    return Some(Action::Checkpoint);
+                }
+                self.details_actions()
+                    .into_iter()
+                    .enumerate()
+                    .find_map(|(i, action)| {
+                        action
+                            .filter(|_| layout.detail_button(i).contains(x, y))
+                            .map(|(action, _)| action)
+                    })
             }
             _ => None,
         }
@@ -187,19 +450,19 @@ impl Layout {
             Self {
                 w: 640,
                 h: 360,
-                rows: 3,
+                rows: 1,
             }
         } else {
             Self {
                 w: 360,
                 h: 640,
-                rows: 8,
+                rows: 6,
             }
         }
     }
-    fn nav(self) -> [(Route, Rect); 3] {
-        let width = (self.w - 32 - 16) / 3;
-        [Route::Dashboard, Route::Tasks, Route::About].map_with_index(|i, route| {
+    fn nav(self) -> [(Route, Rect); 4] {
+        let width = (self.w - 32 - 24) / 4;
+        [Route::Dashboard, Route::Tasks, Route::Agents, Route::About].map_with_index(|i, route| {
             (
                 route,
                 Rect {
@@ -210,6 +473,39 @@ impl Layout {
                 },
             )
         })
+    }
+    fn add(self) -> Rect {
+        Rect {
+            x: 24,
+            y: 102,
+            w: self.w - 48,
+            h: 42,
+        }
+    }
+    fn task_row(self, i: usize) -> Rect {
+        Rect {
+            x: 24,
+            y: 154 + i * 48,
+            w: self.w - 48,
+            h: 44,
+        }
+    }
+    fn detail_button(self, i: usize) -> Rect {
+        let width = (self.w - 56) / 2;
+        Rect {
+            x: 24 + i * (width + 8),
+            y: 198,
+            w: width,
+            h: 46,
+        }
+    }
+    fn checkpoint(self) -> Rect {
+        Rect {
+            x: 24,
+            y: self.h - 112,
+            w: self.w - 48,
+            h: 40,
+        }
     }
     fn create(self) -> Rect {
         Rect {
@@ -391,6 +687,8 @@ pub(crate) fn render(ui: &Ui, layout: Layout) -> Canvas {
         Route::Dashboard => "DASHBOARD",
         Route::Tasks => "TASKS",
         Route::About => "ABOUT",
+        Route::Agents => "AGENTS",
+        Route::Detail => "TASK DETAILS",
     };
     c.text(24, 82, title, 2, ACCENT, 32);
     match ui.route {
@@ -447,54 +745,83 @@ pub(crate) fn render(ui: &Ui, layout: Layout) -> Canvas {
             } else if ui.store.is_some() && ui.status == "NO LOCAL PROJECT" {
                 c.button(layout.create(), "CREATE LOCAL PROJECT", true);
             }
-            if !wide {
+            if !wide || ui.project.is_some() {
+                c.text(
+                    24,
+                    250,
+                    &format!(
+                        "REGISTERED AGENTS {}",
+                        ui.project.as_ref().map_or(0, |p| p.agents().agents().len())
+                    ),
+                    1,
+                    SECONDARY,
+                    50,
+                );
                 c.text(24, 266, "PROVIDERS NOT CONNECTED", 2, INK, 26);
-                c.text(24, 292, "LOCAL STATE ONLY", 1, SECONDARY, 42);
-                c.text(24, 310, "NO BACKGROUND AGENTS RUNNING", 1, SECONDARY, 46);
+                if !wide {
+                    c.text(24, 292, "LOCAL STATE ONLY", 1, SECONDARY, 42);
+                    c.text(24, 310, "NO BACKGROUND AGENTS RUNNING", 1, SECONDARY, 46);
+                }
             }
         }
-        Route::Tasks => {
+        Route::Tasks | Route::Agents => {
             let page = ui.page.min(ui.pages(layout) - 1);
             if let Some(p) = &ui.project {
-                if p.tasks().is_empty() {
-                    c.text(24, 112, "NO TASKS RECORDED", 2, INK, 26);
-                    c.text(24, 140, "TASK EDITOR NOT IMPLEMENTED YET", 1, SECONDARY, 46);
-                } else {
-                    let start = page * layout.rows;
-                    for (i, t) in p.tasks().iter().skip(start).take(layout.rows).enumerate() {
-                        let y = 104 + i * 43;
-                        c.box_(
-                            Rect {
-                                x: 24,
-                                y,
-                                w: layout.w - 48,
-                                h: 36,
-                            },
-                            PANEL,
-                        );
-                        c.text(32, y + 5, t.title(), 1, INK, (layout.w - 64) / 6);
-                        let label = format!("{:?}", t.state());
-                        c.text(
-                            32,
-                            y + 20,
-                            &label,
-                            1,
-                            if t.state() == TaskState::Completed {
-                                ACCENT
+                let agents = ui.route == Route::Agents;
+                c.button(
+                    layout.add(),
+                    if agents {
+                        "REGISTER SIM AGENT"
+                    } else {
+                        "ADD LOCAL TASK"
+                    },
+                    true,
+                );
+                let start = page * layout.rows;
+                if agents {
+                    for (i, a) in p
+                        .agents()
+                        .agents()
+                        .iter()
+                        .skip(start)
+                        .take(layout.rows)
+                        .enumerate()
+                    {
+                        let row = layout.task_row(i);
+                        c.box_(row, PANEL);
+                        c.text(32, row.y + 5, a.name(), 1, INK, (layout.w - 64) / 6);
+                        let label = format!(
+                            "{:?} / {}",
+                            a.status(),
+                            if matches!(a.kind(), AgentKind::Simulated) {
+                                "SIMULATED"
                             } else {
-                                SECONDARY
-                            },
-                            32,
+                                "PROVIDER RECORD"
+                            }
                         );
+                        c.text(32, row.y + 23, &label, 1, SECONDARY, (layout.w - 64) / 6);
+                    }
+                } else {
+                    for (i, t) in p.tasks().iter().skip(start).take(layout.rows).enumerate() {
+                        let row = layout.task_row(i);
+                        c.box_(row, PANEL);
+                        c.text(32, row.y + 5, t.title(), 1, INK, (layout.w - 64) / 6);
+                        let label = format!(
+                            "{:?} / {}",
+                            t.state(),
+                            p.agents().assignee(t.id()).unwrap_or("UNASSIGNED")
+                        );
+                        c.text(32, row.y + 23, &label, 1, SECONDARY, (layout.w - 64) / 6);
+                        c.text(layout.w - 62, row.y + 5, "OPEN", 1, ACCENT, 4);
                     }
                 }
                 c.text(
-                    layout.w / 2 - 32,
+                    layout.w / 2 - 24,
                     layout.h - 100,
                     &format!("{}/{}", page + 1, ui.pages(layout)),
                     1,
                     SECONDARY,
-                    12,
+                    8,
                 );
                 if page > 0 {
                     c.button(layout.previous(), "PREVIOUS", false);
@@ -502,9 +829,110 @@ pub(crate) fn render(ui: &Ui, layout: Layout) -> Canvas {
                 if page + 1 < ui.pages(layout) {
                     c.button(layout.next(), "NEXT", false);
                 }
+                c.text(
+                    24,
+                    layout.h - 146,
+                    ui.status,
+                    1,
+                    SECONDARY,
+                    (layout.w - 48) / 6,
+                );
             } else {
                 c.text(24, 114, "NO LOCAL PROJECT", 2, INK, 26);
                 c.text(24, 142, "CREATE ONE ON THE DASHBOARD.", 1, SECONDARY, 46);
+            }
+        }
+        Route::Detail => {
+            if let (Some(p), Some(t)) = (&ui.project, ui.current_task()) {
+                c.text(24, 110, t.title(), 2, INK, (layout.w - 48) / 12);
+                c.text(24, 136, &format!("STATE: {:?}", t.state()), 1, ACCENT, 50);
+                c.text(
+                    24,
+                    153,
+                    &format!(
+                        "OWNER: {}",
+                        p.agents().assignee(t.id()).unwrap_or("UNASSIGNED")
+                    ),
+                    1,
+                    SECONDARY,
+                    (layout.w - 48) / 6,
+                );
+                c.text(
+                    24,
+                    170,
+                    "LOCAL SIMULATION ONLY - NO AI CALL",
+                    1,
+                    WARN,
+                    (layout.w - 48) / 6,
+                );
+                for (i, control) in ui.details_actions().iter().enumerate() {
+                    if let Some((_, label)) = control {
+                        c.button(layout.detail_button(i), label, true);
+                    }
+                }
+                c.button(layout.checkpoint(), "SAVE CHECKPOINT", false);
+                if wide {
+                    c.text(24, 184, ui.status, 1, SECONDARY, (layout.w - 48) / 6);
+                }
+                if !wide {
+                    c.text(24, 265, ui.status, 1, SECONDARY, (layout.w - 48) / 6);
+                    c.text(
+                        24,
+                        285,
+                        &format!("CHECKPOINT REVISION {}", p.revision()),
+                        1,
+                        SECONDARY,
+                        48,
+                    );
+                    c.text(
+                        24,
+                        305,
+                        &format!("TASK HISTORY EVENTS {}", p.workflow().events().len()),
+                        1,
+                        SECONDARY,
+                        48,
+                    );
+                    c.text(
+                        24,
+                        325,
+                        "REGISTER SIM AGENTS ON AGENTS TAB",
+                        1,
+                        SECONDARY,
+                        50,
+                    );
+                    if let Some(package) = (t.state() == TaskState::Interrupted)
+                        .then(|| Ui::recovery_package(p, t.id()).ok())
+                        .flatten()
+                    {
+                        c.text(24, 352, "RECOVERY CONTEXT AVAILABLE", 2, ACCENT, 26);
+                        c.text(
+                            24,
+                            380,
+                            &format!("SOURCE REVISION {}", package.project_revision()),
+                            1,
+                            SECONDARY,
+                            50,
+                        );
+                        c.text(
+                            24,
+                            398,
+                            "NEXT: REVIEW AND RESUME SIMULATION",
+                            1,
+                            SECONDARY,
+                            50,
+                        );
+                        c.text(
+                            24,
+                            416,
+                            "PACKAGE VALIDATED BEFORE HANDOFF",
+                            1,
+                            SECONDARY,
+                            50,
+                        );
+                    }
+                }
+            } else {
+                c.text(24, 114, "TASK UNAVAILABLE", 2, WARN, 26);
             }
         }
         Route::About => {
@@ -529,8 +957,14 @@ pub(crate) fn render(ui: &Ui, layout: Layout) -> Canvas {
             Route::Dashboard => "HOME",
             Route::Tasks => "TASKS",
             Route::About => "ABOUT",
+            Route::Agents => "AGENTS",
+            Route::Detail => "TASKS",
         };
-        c.button(rect, label, ui.route == r);
+        c.button(
+            rect,
+            label,
+            ui.route == r || (ui.route == Route::Detail && r == Route::Tasks),
+        );
     }
     c
 }
@@ -615,6 +1049,74 @@ mod tests {
         assert!(frame.pixels.contains(&INK));
     }
     #[test]
+    fn touch_simulation_workflow_recovers_and_hands_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = Layout::for_view(360, 640);
+        let mut ui = Ui::new(Some(dir.path()));
+        fn tap(ui: &mut Ui, l: Layout, r: Rect, expected: Action) {
+            let action = ui.hit(l, r.x + r.w / 2, r.y + r.h / 2);
+            assert_eq!(action, Some(expected));
+            ui.activate(action.unwrap(), l);
+        }
+        tap(&mut ui, l, l.create(), Action::CreateProject);
+        let agent_nav = l.nav()[2].1;
+        tap(&mut ui, l, agent_nav, Action::Navigate(Route::Agents));
+        for _ in 0..2 {
+            tap(&mut ui, l, l.add(), Action::AddAgent);
+        }
+        let tasks_nav = l.nav()[1].1;
+        tap(&mut ui, l, tasks_nav, Action::Navigate(Route::Tasks));
+        tap(&mut ui, l, l.add(), Action::AddTask);
+        tap(&mut ui, l, l.task_row(0), Action::SelectTask(0));
+        tap(&mut ui, l, l.detail_button(0), Action::Assign);
+        tap(&mut ui, l, l.detail_button(0), Action::Start);
+        let revision = ui.project.as_ref().unwrap().revision();
+        tap(&mut ui, l, l.checkpoint(), Action::Checkpoint);
+        assert_eq!(ui.project.as_ref().unwrap().revision(), revision + 1);
+        tap(&mut ui, l, l.detail_button(0), Action::Interrupt);
+        assert_eq!(ui.current_task().unwrap().state(), TaskState::Interrupted);
+        let package = Ui::recovery_package(ui.project.as_ref().unwrap(), "task-1").unwrap();
+        assert_eq!(package.assignee(), Some("sim-1"));
+        tap(&mut ui, l, l.detail_button(1), Action::Handoff);
+        assert_eq!(
+            ui.project.as_ref().unwrap().agents().assignee("task-1"),
+            Some("sim-2")
+        );
+        // Reopen and restore the task context from persistent storage.
+        let mut ui = Ui::new(Some(dir.path()));
+        tap(&mut ui, l, tasks_nav, Action::Navigate(Route::Tasks));
+        tap(&mut ui, l, l.task_row(0), Action::SelectTask(0));
+        assert_eq!(ui.current_task().unwrap().state(), TaskState::Interrupted);
+        tap(&mut ui, l, l.detail_button(0), Action::Start);
+        tap(&mut ui, l, l.detail_button(1), Action::Complete);
+        assert_eq!(ui.completed(), 1);
+        let reopened = Ui::new(Some(dir.path()));
+        assert_eq!(reopened.completed(), 1);
+        assert_eq!(
+            reopened
+                .project
+                .as_ref()
+                .unwrap()
+                .agents()
+                .assignee("task-1"),
+            None
+        );
+        assert!(reopened.project.as_ref().unwrap().workflow().events().len() >= 5);
+    }
+    #[test]
+    fn stale_screen_cannot_overwrite_new_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = Layout::for_view(360, 640);
+        let mut first = Ui::new(Some(dir.path()));
+        first.activate(Action::CreateProject, l);
+        let mut stale = Ui::new(Some(dir.path()));
+        first.activate(Action::AddTask, l);
+        stale.activate(Action::AddAgent, l);
+        assert_eq!(stale.status, "OPERATION FAILED - NO OVERWRITE");
+        assert_eq!(stale.task_count(), 1);
+        assert_eq!(stale.project.as_ref().unwrap().agents().agents().len(), 0);
+    }
+    #[test]
     fn create_local_project_and_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let layout = Layout::for_view(360, 640);
@@ -631,7 +1133,7 @@ mod tests {
     }
     #[test]
     fn route_state_serializes() {
-        for r in [Route::Dashboard, Route::Tasks, Route::About] {
+        for r in [Route::Dashboard, Route::Tasks, Route::About, Route::Agents] {
             assert_eq!(Route::from_byte(r.to_byte()), r);
         }
         assert_eq!(Route::from_byte(255), Route::Dashboard);
@@ -641,7 +1143,7 @@ mod tests {
         let mut ui = Ui::new(None);
         for (w, h) in [(360, 640), (640, 360)] {
             let l = Layout::for_view(w, h);
-            for r in [Route::Dashboard, Route::Tasks, Route::About] {
+            for r in [Route::Dashboard, Route::Tasks, Route::About, Route::Agents] {
                 ui.activate(Action::Navigate(r), l);
                 let c = render(&ui, l);
                 assert_eq!(c.pixels.len(), w * h);

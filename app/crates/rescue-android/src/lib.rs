@@ -35,14 +35,14 @@ fn android_main(app: android_activity::AndroidApp) {
                     false
                 }
                 PollEvent::Main(MainEvent::InitWindow { .. }) => {
-                    if let Some(window) = app.native_window() {
-                        if let Err(e) = window.set_buffers_geometry(
+                    if let Some(window) = app.native_window()
+                        && let Err(e) = window.set_buffers_geometry(
                             0,
                             0,
                             Some(HardwareBufferFormat::R8G8B8A8_UNORM),
-                        ) {
-                            log::warn!("Could not set window format: {e}");
-                        }
+                        )
+                    {
+                        log::warn!("Could not set window format: {e}");
                     }
                     true
                 }
@@ -52,10 +52,10 @@ fn android_main(app: android_activity::AndroidApp) {
                     false
                 }
                 PollEvent::Main(MainEvent::Resume { loader, .. }) => {
-                    if let Some(state) = loader.load() {
-                        if let Some(&byte) = state.first() {
-                            ui.navigate(ui::Route::from_byte(byte));
-                        }
+                    if let Some(state) = loader.load()
+                        && let Some(&byte) = state.first()
+                    {
+                        ui.navigate(ui::Route::from_byte(byte));
                     }
                     ui.refresh();
                     true
@@ -64,6 +64,7 @@ fn android_main(app: android_activity::AndroidApp) {
                     let data: &'static [u8] = match ui.route.to_byte() {
                         1 => &[1],
                         2 => &[2],
+                        3 => &[3],
                         _ => &[0],
                     };
                     saver.store(data);
@@ -86,12 +87,11 @@ fn android_main(app: android_activity::AndroidApp) {
                                 match m.action() {
                                     MotionAction::Down => pressed = action,
                                     MotionAction::Up => {
-                                        if let Some(v) = viewport {
-                                            if let Some(a) = action.filter(|a| Some(*a) == pressed)
-                                            {
-                                                ui.activate(a, v.layout);
-                                                repaint = true;
-                                            }
+                                        if let Some(v) = viewport
+                                            && let Some(a) = action.filter(|a| Some(*a) == pressed)
+                                        {
+                                            ui.activate(a, v.layout);
+                                            repaint = true;
                                         }
                                         pressed = None;
                                     }
@@ -178,7 +178,7 @@ fn draw(app: &android_activity::AndroidApp, ui: &ui::Ui) -> Option<ui::Viewport>
         } else {
             None
         };
-        for (x, pixel) in line.chunks_exact_mut(4).enumerate().take(w) {
+        for (x, pixel) in line.as_chunks_mut::<4>().0.iter_mut().enumerate().take(w) {
             let color = match (xs[x], cy) {
                 (Some(cx), Some(cy)) => canvas.pixels[cy * canvas.w + cx],
                 _ => [13, 20, 32, 255],

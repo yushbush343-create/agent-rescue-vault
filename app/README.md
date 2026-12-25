@@ -22,10 +22,7 @@ uses a debug key; do not reuse credentials or commit a key. No Java application 
 network permission, AI-provider connection, or background execution is present.
 
 ## Honest limits
-The app is a bootstrap dashboard, not the whole MVP. Local state is a bounded versioned
-JSON checkpoint in app-private storage (not yet a SQLite database); the CLI can exercise
-task creation and transitions. The basic Android UI can create a local demo project and
-navigate Dashboard, Tasks, About, but not yet edit arbitrary tasks or register agents.
+The app is a bootstrap dashboard, not the whole MVP. SQLite stores checksummed, bounded project snapshots and migrates legacy JSON without deleting it. Both CLI and Android use SQLite now; do not run the legacy Store as a concurrent writer. The native Android UI creates numbered tasks and explicitly simulated agents, assigns, starts, interrupts, validates a handoff, resumes and completes. Arbitrary text editing, durable recovery-package storage and Android Git sync are still open.
 No emulator or physical phone run has occurred. Native bitmap text is temporary and
 not a claim of accessibility. The checksum detects corruption, not adversarial modification.
 Caller must establish that execution is stopped before recovery/handoff; ownership is
