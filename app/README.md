@@ -42,3 +42,9 @@ This is a local file write, not automatic Git synchronization or proof of human 
 Task editing: `rescue-cli STORE rename PROJECT TASK "New title"` updates a pending
 task and records a metadata-only rename event. Running and completed task titles
 are intentionally immutable in this version. Android text editing remains open.
+
+QA4 adds a deliberately limited on-screen task-title editor for pending tasks.
+Tap a task in Tasks, then Edit Title. Save uses an optimistic revision check;
+Cancel discards the draft. Latin capital letters, digits, space, hyphen and
+underscore are supported. Full system keyboard, Unicode entry, assistive
+technology, and actual Android runtime QA are still pending.

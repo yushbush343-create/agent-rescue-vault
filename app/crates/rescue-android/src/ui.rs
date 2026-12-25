@@ -24,6 +24,7 @@ pub(crate) enum Route {
     About,
     Agents,
     Detail,
+    EditTitle,
 }
 impl Route {
     pub(crate) fn from_byte(n: u8) -> Self {
@@ -40,7 +41,7 @@ impl Route {
             Self::Tasks => 1,
             Self::About => 2,
             Self::Agents => 3,
-            Self::Detail => 1,
+            Self::Detail | Self::EditTitle => 1,
         }
     }
 }
@@ -59,6 +60,11 @@ pub(crate) enum Action {
     Handoff,
     Complete,
     Checkpoint,
+    EditTitle,
+    TitleChar(char),
+    TitleDelete,
+    TitleCancel,
+    TitleSave,
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Rect {
@@ -80,6 +86,7 @@ pub(crate) struct Ui {
     project: Option<Project>,
     store: Option<Store>,
     status: &'static str,
+    title_draft: Option<(u64, String)>,
 }
 impl Ui {
     pub(crate) fn new(root: Option<&Path>) -> Self {
@@ -90,6 +97,7 @@ impl Ui {
             project: None,
             store: root.map(Store::new),
             status: "STORAGE UNAVAILABLE",
+            title_draft: None,
         };
         ui.refresh();
         ui
@@ -118,6 +126,7 @@ impl Ui {
         self.route = route;
         self.page = 0;
         self.selected_task = None;
+        self.title_draft = None;
         self.refresh();
     }
     pub(crate) fn activate(&mut self, action: Action, layout: Layout) {
@@ -152,6 +161,38 @@ impl Ui {
                     self.route = Route::Detail;
                 }
             }
+            Action::EditTitle if self.route == Route::Detail => {
+                if let (Some(p), Some(t)) = (&self.project, self.current_task())
+                    && t.state() == TaskState::Pending
+                {
+                    self.title_draft = Some((p.revision(), t.title().to_owned()));
+                    self.status = "EDIT TITLE - SAVE OR CANCEL";
+                    self.route = Route::EditTitle;
+                }
+            }
+            Action::TitleChar(ch) if self.route == Route::EditTitle => {
+                if let Some((_, draft)) = &mut self.title_draft
+                    && EDITOR_KEYS.contains(ch)
+                    && draft.len() + ch.len_utf8() <= 512
+                {
+                    draft.push(ch);
+                }
+            }
+            Action::TitleDelete if self.route == Route::EditTitle => {
+                if let Some((_, draft)) = &mut self.title_draft {
+                    draft.pop();
+                }
+            }
+            Action::TitleCancel if self.route == Route::EditTitle => {
+                self.title_draft = None;
+                self.route = Route::Detail;
+            }
+            Action::TitleSave if self.route == Route::EditTitle => self.save_title(),
+            Action::EditTitle
+            | Action::TitleChar(_)
+            | Action::TitleDelete
+            | Action::TitleCancel
+            | Action::TitleSave => {}
             Action::AddTask
             | Action::AddAgent
             | Action::Assign
@@ -162,6 +203,46 @@ impl Ui {
             | Action::Checkpoint => {
                 self.mutate(action);
             }
+        }
+    }
+    fn save_title(&mut self) {
+        let (Some(store), Some(existing), Some((revision, draft)), Some(id)) = (
+            &self.store,
+            &self.project,
+            &self.title_draft,
+            &self.selected_task,
+        ) else {
+            return;
+        };
+        if existing.revision() != *revision {
+            self.title_draft = None;
+            self.route = Route::Detail;
+            self.status = "TITLE EDIT STALE - REOPEN";
+            return;
+        }
+        let mut candidate = existing.clone();
+        match candidate.rename_task(id, draft) {
+            Err(_) => {
+                self.status = "INVALID TITLE";
+            }
+            Ok(()) if candidate == *existing => {
+                self.title_draft = None;
+                self.route = Route::Detail;
+            }
+            Ok(()) => match store.save(&candidate, Some(*revision)) {
+                Ok(p) => {
+                    self.project = Some(p);
+                    self.title_draft = None;
+                    self.route = Route::Detail;
+                    self.status = "TASK TITLE SAVED";
+                }
+                Err(_) => {
+                    self.title_draft = None;
+                    self.route = Route::Detail;
+                    self.refresh();
+                    self.status = "TITLE EDIT STALE - REOPEN";
+                }
+            },
         }
     }
     fn pages(&self, layout: Layout) -> usize {
@@ -445,7 +526,31 @@ impl Ui {
                     None
                 }
             }
+            Route::EditTitle => {
+                if layout.editor_cancel().contains(x, y) {
+                    return Some(Action::TitleCancel);
+                }
+                if layout.editor_save().contains(x, y) {
+                    return Some(Action::TitleSave);
+                }
+                if layout.editor_delete().contains(x, y) {
+                    return Some(Action::TitleDelete);
+                }
+                EDITOR_KEYS.chars().enumerate().find_map(|(i, ch)| {
+                    layout
+                        .editor_key(i)
+                        .contains(x, y)
+                        .then_some(Action::TitleChar(ch))
+                })
+            }
             Route::Detail => {
+                if self
+                    .current_task()
+                    .is_some_and(|t| t.state() == TaskState::Pending)
+                    && layout.edit_title().contains(x, y)
+                {
+                    return Some(Action::EditTitle);
+                }
                 if self.current_task().is_some() && layout.checkpoint().contains(x, y) {
                     return Some(Action::Checkpoint);
                 }
@@ -469,6 +574,7 @@ pub(crate) struct Layout {
     pub(crate) h: usize,
     rows: usize,
 }
+const EDITOR_KEYS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -_";
 impl Layout {
     pub(crate) fn for_view(w: usize, h: usize) -> Self {
         if w > h {
@@ -523,6 +629,44 @@ impl Layout {
             w: width,
             h: 46,
         }
+    }
+    fn edit_title(self) -> Rect {
+        Rect {
+            x: self.w - 120,
+            y: 72,
+            w: 96,
+            h: 28,
+        }
+    }
+    fn editor_key(self, i: usize) -> Rect {
+        let wide = self.w > self.h;
+        let columns = 10;
+        let width = (self.w - 48) / columns;
+        let height = if wide { 29 } else { 48 };
+        Rect {
+            x: 24 + (i % columns) * width,
+            y: (if wide { 145 } else { 180 }) + (i / columns) * height,
+            w: width - 2,
+            h: height - 3,
+        }
+    }
+    fn editor_control(self, i: usize) -> Rect {
+        let width = (self.w - 56) / 3;
+        Rect {
+            x: 24 + i * (width + 4),
+            y: if self.w > self.h { 265 } else { 392 },
+            w: width,
+            h: if self.w > self.h { 28 } else { 48 },
+        }
+    }
+    fn editor_delete(self) -> Rect {
+        self.editor_control(0)
+    }
+    fn editor_cancel(self) -> Rect {
+        self.editor_control(1)
+    }
+    fn editor_save(self) -> Rect {
+        self.editor_control(2)
     }
     fn checkpoint(self) -> Rect {
         Rect {
@@ -714,6 +858,7 @@ pub(crate) fn render(ui: &Ui, layout: Layout) -> Canvas {
         Route::About => "ABOUT",
         Route::Agents => "AGENTS",
         Route::Detail => "TASK DETAILS",
+        Route::EditTitle => "EDIT TASK TITLE",
     };
     c.text(24, 82, title, 2, ACCENT, 32);
     match ui.route {
@@ -867,6 +1012,44 @@ pub(crate) fn render(ui: &Ui, layout: Layout) -> Canvas {
                 c.text(24, 142, "CREATE ONE ON THE DASHBOARD.", 1, SECONDARY, 46);
             }
         }
+        Route::EditTitle => {
+            if let Some((_, draft)) = &ui.title_draft {
+                let limit = (layout.w - 48) / 12;
+                let tail: String = draft
+                    .chars()
+                    .rev()
+                    .take(limit)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                c.text(24, 106, &tail, 2, INK, limit);
+                c.text(
+                    24,
+                    128,
+                    &format!("{} BYTES / 512", draft.len()),
+                    1,
+                    SECONDARY,
+                    50,
+                );
+                for (i, ch) in EDITOR_KEYS.chars().enumerate() {
+                    let label = if ch == ' ' {
+                        "SP".to_owned()
+                    } else {
+                        ch.to_string()
+                    };
+                    c.button(layout.editor_key(i), &label, false);
+                }
+                c.button(layout.editor_delete(), "DELETE", false);
+                c.button(layout.editor_cancel(), "CANCEL", false);
+                c.button(layout.editor_save(), "SAVE", true);
+                if wide {
+                    c.text(220, 128, ui.status, 1, WARN, (layout.w - 244) / 6);
+                } else {
+                    c.text(24, 460, ui.status, 1, WARN, 50);
+                }
+            }
+        }
         Route::Detail => {
             if let (Some(p), Some(t)) = (&ui.project, ui.current_task()) {
                 c.text(24, 110, t.title(), 2, INK, (layout.w - 48) / 12);
@@ -896,6 +1079,9 @@ pub(crate) fn render(ui: &Ui, layout: Layout) -> Canvas {
                     }
                 }
                 c.button(layout.checkpoint(), "SAVE CHECKPOINT", false);
+                if t.state() == TaskState::Pending {
+                    c.button(layout.edit_title(), "EDIT TITLE", false);
+                }
                 if wide {
                     c.text(24, 184, ui.status, 1, SECONDARY, (layout.w - 48) / 6);
                 }
@@ -983,12 +1169,13 @@ pub(crate) fn render(ui: &Ui, layout: Layout) -> Canvas {
             Route::Tasks => "TASKS",
             Route::About => "ABOUT",
             Route::Agents => "AGENTS",
-            Route::Detail => "TASKS",
+            Route::Detail | Route::EditTitle => "TASKS",
         };
         c.button(
             rect,
             label,
-            ui.route == r || (ui.route == Route::Detail && r == Route::Tasks),
+            ui.route == r
+                || (matches!(ui.route, Route::Detail | Route::EditTitle) && r == Route::Tasks),
         );
     }
     c
@@ -1133,6 +1320,57 @@ mod tests {
             None
         );
         assert!(reopened.project.as_ref().unwrap().workflow().events().len() >= 5);
+    }
+    #[test]
+    fn touch_title_editor_persists_and_cancels_in_both_layouts() {
+        for (w, h) in [(360, 640), (640, 360)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut ui = Ui::new(Some(dir.path()));
+            let l = Layout::for_view(w, h);
+            let tap = |ui: &mut Ui, r: Rect, action: Action| {
+                assert_eq!(ui.hit(l, r.x + r.w / 2, r.y + r.h / 2), Some(action));
+                ui.activate(action, l);
+            };
+            ui.activate(Action::CreateProject, l);
+            ui.activate(Action::Navigate(Route::Tasks), l);
+            ui.activate(Action::AddTask, l);
+            ui.activate(Action::SelectTask(0), l);
+            tap(&mut ui, l.edit_title(), Action::EditTitle);
+            assert_eq!(ui.route, Route::EditTitle);
+            tap(&mut ui, l.editor_key(0), Action::TitleChar('A'));
+            tap(&mut ui, l.editor_delete(), Action::TitleDelete);
+            tap(&mut ui, l.editor_key(1), Action::TitleChar('B'));
+            tap(&mut ui, l.editor_cancel(), Action::TitleCancel);
+            assert_eq!(ui.current_task().unwrap().title(), "Local task-1");
+            tap(&mut ui, l.edit_title(), Action::EditTitle);
+            tap(&mut ui, l.editor_key(0), Action::TitleChar('A'));
+            tap(&mut ui, l.editor_save(), Action::TitleSave);
+            assert_eq!(ui.current_task().unwrap().title(), "Local task-1A");
+            assert_eq!(
+                Store::new(dir.path()).load("local").unwrap().tasks()[0].title(),
+                "Local task-1A"
+            );
+            let _ = render(&ui, l);
+        }
+    }
+    #[test]
+    fn title_editor_never_overwrites_concurrent_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = Layout::for_view(360, 640);
+        let mut ui = Ui::new(Some(dir.path()));
+        ui.activate(Action::CreateProject, l);
+        ui.activate(Action::AddTask, l);
+        ui.activate(Action::SelectTask(0), l);
+        ui.activate(Action::EditTitle, l);
+        ui.activate(Action::TitleChar('A'), l);
+        let db = Store::new(dir.path());
+        let mut latest = db.load("local").unwrap();
+        latest.rename_task("task-1", "External update").unwrap();
+        db.save(&latest, Some(latest.revision())).unwrap();
+        ui.activate(Action::TitleSave, l);
+        assert_eq!(ui.route, Route::Detail);
+        assert_eq!(ui.current_task().unwrap().title(), "External update");
+        assert_eq!(ui.status, "TITLE EDIT STALE - REOPEN");
     }
     #[test]
     fn stale_screen_cannot_overwrite_new_checkpoint() {

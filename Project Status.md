@@ -35,3 +35,6 @@ The CLI now previews metadata-only task history and requires the exact BLAKE3 di
 
 ## Task editing foundation
 Pending tasks can now be renamed through the Rust API and desktop CLI without changing IDs, assignment or prerequisite links. Invalid and non-pending edits fail; identical names do not add a duplicate activity entry. The persisted rename event exports only its type, never the title. Host regression: 79 passing entries, zero failures; host Clippy passes. Android text input is not yet wired.
+
+## QA4 — touch task title editing
+The native task detail screen now opens a simple touch keyboard for pending-task titles (Latin capital letters, digits, space, hyphen and underscore; deletion and save/cancel). It preserves the prior title unless saved and rejects stale edits from concurrent writers. Both portrait and landscape view models exercise the actual shared hitboxes, and the persisted SQLite record is verified after reopening. 81 host test entries passed, zero failures; host and ARM64 Clippy and native build passed. QA4 SDK-35 debug APK signed v2/v3 and aligned, 2,052,546 bytes, SHA256 0d6d2c6ff95a0d86b9f34df96c5132a1146453a8286de7716adaccc28eb57b8b. This is not the final accessible Unicode/IME editor, and a physical run remains unverified.
