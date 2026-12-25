@@ -445,3 +445,51 @@ fn concurrent_new_projects_cannot_exceed_catalog_capacity() {
     assert_eq!(catalog.projects.len(), 1);
     assert_eq!(catalog.unreadable.len(), 255);
 }
+
+#[cfg(unix)]
+#[test]
+fn android_style_symlinked_ancestor_allows_private_database_creation_and_reopen() {
+    use std::{fs, os::unix::fs::symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let physical = dir.path().join("data");
+    fs::create_dir_all(physical.join("app/files")).unwrap();
+    let user = dir.path().join("user");
+    fs::create_dir(&user).unwrap();
+    symlink(&physical, user.join("0")).unwrap();
+    let logical = user.join("0/app/files/state");
+    let store = DatabaseStore::new(&logical);
+    assert!(store.list_projects().unwrap().projects.is_empty());
+    let p = store
+        .save(&Project::new("demo", "Android storage").unwrap(), None)
+        .unwrap();
+    assert_eq!(DatabaseStore::new(&logical).load("demo").unwrap(), p);
+    assert_eq!(
+        DatabaseStore::new(physical.join("app/files/state"))
+            .load("demo")
+            .unwrap(),
+        p
+    );
+    assert!(
+        physical
+            .join("app/files/state/agent-rescue.sqlite3")
+            .is_file()
+    );
+    // Canonicalization must not make a database-leaf symlink acceptable.
+    let escaped = dir.path().join("unrelated");
+    fs::write(&escaped, b"unchanged").unwrap();
+    symlink(&escaped, logical.join("agent-rescue.sqlite3-journal")).unwrap();
+    assert!(store.list_projects().is_err());
+    assert_eq!(fs::read(escaped).unwrap(), b"unchanged");
+}
+
+#[cfg(unix)]
+#[test]
+fn database_state_directory_itself_must_not_be_symlinked() {
+    use std::{fs, os::unix::fs::symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let logical = dir.path().join("state");
+    symlink(other.path(), &logical).unwrap();
+    assert!(DatabaseStore::new(logical).list_projects().is_err());
+    assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
+}

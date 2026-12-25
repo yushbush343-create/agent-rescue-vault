@@ -27,3 +27,8 @@
 - Android controller host tests 11/11 including native presentation plus bitmap fallback; Android NDK r27d cross-build/Clippy passed. JNI ABI/launcher checks do not substitute for device runtime.
 - Device acceptance steps: [PHASE1-QA.md](PHASE1-QA.md).
 - QA6 build script compiled Java/D8 and rebuilt ARM64 with 16 KiB load-segment alignment; 2,286,099 bytes, SHA256 ca77b08454c83508ea525dd263f84d12291f4b3ec2d58a17dbb3f7e3f6a44d28. Exact DEX and stripped ELF payloads, CRC, APK signatures v2/v3, alignment, package, version and launcher verified.
+
+## QA7 corrective regression
+- Actual QA6 device launch reached Projects but failed to open SQLite; owner screenshot.
+- RED: Android-style ancestor symlink fixture reproduced SQLite CannotOpen extended 1550.
+- GREEN: 117 host test entries including catalog creation/reopen through system alias, native first-launch controller, and state-root/database/sidecar symlink rejection; 0 failures/skips. No on-device QA7 run yet.

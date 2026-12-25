@@ -89,7 +89,17 @@ impl DatabaseStore {
     }
     fn connect(&self) -> Result<Connection> {
         fs::create_dir_all(&self.root)?;
-        let path = self.root.join(DB_NAME);
+        // Android may expose its trusted internal storage through /data/user/0,
+        // a system-controlled ancestor symlink. SQLite NOFOLLOW rejects *any*
+        // symlink in the pathname, even when the database leaf is regular.
+        // Resolve only the parent directory, never the database or sidecar leaf.
+        // Keep the actual state directory non-symlinked; callers must supply a
+        // trusted app-private root rather than a shared or attacker-controlled path.
+        if !fs::symlink_metadata(&self.root)?.is_dir() {
+            return Err(RescueError::Invalid("database root must be a directory"));
+        }
+        let root = fs::canonicalize(&self.root)?;
+        let path = root.join(DB_NAME);
         // App-private dir is the security boundary. Refuse non-regular leaf files as defense in depth.
         for name in [
             DB_NAME,
@@ -97,7 +107,7 @@ impl DatabaseStore {
             "agent-rescue.sqlite3-wal",
             "agent-rescue.sqlite3-shm",
         ] {
-            match fs::symlink_metadata(self.root.join(name)) {
+            match fs::symlink_metadata(root.join(name)) {
                 Ok(m) if !m.is_file() => {
                     return Err(RescueError::Invalid("nonregular database file"));
                 }

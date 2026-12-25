@@ -31,7 +31,7 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [x] Bounded local project catalog, multi-project selection, truthful metrics and revision-safe editing
 - [x] Regression repairs: project-limit concurrency, stale retry estimates, assigned CLI lifecycle guard
 - [ ] Physical verification of keyboard, TalkBack, themes, rotation and app lifecycle
-- [ ] First physical Android launch and workflow verification
+- [ ] Physical Android workflow verification (QA6 launch succeeded, storage failed; QA7 corrective retest pending)
 
 See [[Master Development Prompt]], [[Project Status]], [[Architecture]].
 

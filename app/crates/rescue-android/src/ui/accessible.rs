@@ -809,6 +809,32 @@ mod tests {
         c.execute(cmd, value.into());
         assert!(c.error.is_empty(), "{}", c.error);
     }
+    #[cfg(unix)]
+    #[test]
+    fn native_first_launch_through_android_style_private_path() {
+        use std::{fs, os::unix::fs::symlink};
+        let root = tempfile::tempdir().unwrap();
+        let physical = root.path().join("data");
+        fs::create_dir_all(physical.join("application/files")).unwrap();
+        let user = root.path().join("user");
+        fs::create_dir(&user).unwrap();
+        symlink(&physical, user.join("0")).unwrap();
+        let files = user.join("0/application/files");
+        let mut controller = Controller::new(&files, false);
+        assert!(
+            controller
+                .presentation()
+                .widgets
+                .iter()
+                .any(|w| matches!(w, Widget::Button(_, Command::Screen(Screen::NewProject))))
+        );
+        command(&mut controller, Command::Screen(Screen::NewProject), "");
+        command(&mut controller, Command::CreateProject, "Phone workspace");
+        let id = controller.project().unwrap().id().to_owned();
+        let mut reopened = Controller::new(&files, false);
+        command(&mut reopened, Command::OpenProject(id), "");
+        assert_eq!(reopened.project().unwrap().title(), "Phone workspace");
+    }
     #[test]
     fn native_workflow_custom_names_progress_handoff() {
         let root = tempfile::tempdir().unwrap();
