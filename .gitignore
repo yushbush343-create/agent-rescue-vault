@@ -8,3 +8,5 @@ app/target/
 *.keystore
 .env
 .env.*
+
+/app/target

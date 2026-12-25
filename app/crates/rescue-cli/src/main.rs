@@ -1,4 +1,4 @@
-use rescue_core::{Project, Store, TaskState};
+use rescue_core::{Project, TaskState, database::DatabaseStore as Store};
 use std::path::PathBuf;
 fn usage() -> &'static str {
     "usage: rescue-cli <store-dir> <new ID TITLE | add ID TASK TITLE | transition ID TASK STATE | show ID | recover-stopped ID>"

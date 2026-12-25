@@ -13,3 +13,15 @@
 - Limits: no remote agents, no automated execution, no distributed leases. JSON checksum detects corruption, not authentication. Real phone testing pending. Local database and richer UI pending.
 
 Next: implement local database and real editable task/agent workflows, then checkpoint/handoff UI. See [[Roadmap]] and [[Master Development Prompt]].
+
+## Wave 2 — Phase 1 and early MVP integration
+**0/10 phases accepted.** Six agents worked on SQLite research, native workflow, simulation, recovery package, safe memory export, and independent QA.
+- Bundled SQLite via rusqlite 0.44; transactional schema and legacy migration; private storage, corruption checks and stale revision protection.
+- Android can create numbered local tasks and simulated agents, assign, start, interrupt, validate a recovery package, handoff, resume, complete and reload persistent state.
+- Recovery package bound to exact snapshot/revision, bounded context, explicit validation; UI creates it in memory, durable package storage and custom context not yet implemented.
+- Metadata-only Markdown preview/export excludes titles, logs and recovery payload; no automatic sync or publication.
+- Tested 74 passing entries (one FIFO helper and compile-fail guard included); zero failures; formatting and host/ARM64 Clippy pass; signed QA2 debug APK.
+- QA2 SHA256 d40c50f78022e4452e97341917a27ab4b3f779eab18b3a4bb3838b9c916846d2.
+- Remaining: real phone run, custom input and accessible UI, durable recovery context, explicit reviewed export from Android, Git integration.
+
+Next: test physical QA2, add durable handoff artifact and text input access. Preserve the user's mobile sync edits.

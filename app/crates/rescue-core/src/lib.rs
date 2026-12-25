@@ -1,5 +1,9 @@
 pub mod agents;
+pub mod database;
 pub mod memory;
+pub mod memory_export;
+pub mod recovery;
+pub mod simulation;
 pub mod tasks;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -28,6 +32,8 @@ pub enum RescueError {
     Integrity,
     #[error("I/O: {0}")]
     Io(#[from] std::io::Error),
+    #[error("database: {0}")]
+    Database(#[from] rusqlite::Error),
     #[error("JSON: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -293,17 +299,7 @@ impl Store {
         if bytes.len() as u64 > MAX_BYTES {
             return Err(RescueError::Invalid("checkpoint exceeds limit"));
         }
-        let e: RawEnvelope = serde_json::from_slice(&bytes)?;
-        let project: Project = e.project.into();
-        let raw = serde_json::to_vec(&project)?;
-        if blake3::hash(&raw).to_hex().as_str() != e.checksum {
-            return Err(RescueError::Integrity);
-        }
-        project.validate()?;
-        if project.id != id || project.revision == 0 {
-            return Err(RescueError::Invalid("checkpoint identity"));
-        }
-        Ok(project)
+        decode_project(id, &bytes)
     }
     pub fn load(&self, id: &str) -> Result<Project> {
         let _lock = self.lock()?;
@@ -353,16 +349,7 @@ impl Store {
     pub fn recover(&self, id: &str) -> Result<Project> {
         let _lock = self.lock()?;
         let mut p = self.load_unlocked(id)?;
-        let mut changed = false;
-        for t in &mut p.tasks {
-            if t.state == TaskState::Running {
-                p.workflow
-                    .record_transition(&t.id, t.state, TaskState::Interrupted)?;
-                t.state = TaskState::Interrupted;
-                changed = true;
-            }
-        }
-        changed |= p.agents.mark_interrupted();
+        let changed = interrupt_stopped(&mut p)?;
         if changed {
             self.save_unlocked(&p, Some(p.revision))
         } else {
@@ -383,4 +370,46 @@ fn open_regular(opts: &mut OpenOptions, path: &Path) -> Result<File> {
         return Err(RescueError::Invalid("expected regular file"));
     }
     Ok(f)
+}
+
+fn decode_project(id: &str, bytes: &[u8]) -> Result<Project> {
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(RescueError::Invalid("checkpoint exceeds limit"));
+    }
+    let e: RawEnvelope = serde_json::from_slice(bytes)?;
+    let p: Project = e.project.into();
+    let raw = serde_json::to_vec(&p)?;
+    if blake3::hash(&raw).to_hex().as_str() != e.checksum {
+        return Err(RescueError::Integrity);
+    }
+    p.validate()?;
+    if p.id != id || p.revision == 0 {
+        return Err(RescueError::Invalid("checkpoint identity"));
+    }
+    Ok(p)
+}
+fn interrupt_stopped(p: &mut Project) -> Result<bool> {
+    let mut changed = false;
+    for t in &mut p.tasks {
+        if t.state == TaskState::Running {
+            p.workflow
+                .record_transition(&t.id, t.state, TaskState::Interrupted)?;
+            t.state = TaskState::Interrupted;
+            changed = true;
+        }
+    }
+    changed |= p.agents.mark_interrupted();
+    Ok(changed)
+}
+fn encode_project(p: &Project) -> Result<Vec<u8>> {
+    p.validate()?;
+    let checksum = blake3::hash(&serde_json::to_vec(p)?).to_hex().to_string();
+    let raw = serde_json::to_vec(&Envelope {
+        checksum,
+        project: p.clone(),
+    })?;
+    if raw.len() as u64 > MAX_BYTES {
+        return Err(RescueError::Invalid("checkpoint exceeds limit"));
+    }
+    Ok(raw)
 }
