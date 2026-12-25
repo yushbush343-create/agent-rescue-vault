@@ -78,3 +78,16 @@ Owner requested a less generic interface. New graphite/mint design, compact bran
 ## QA9 — researched mission-control design
 Owner asked for a more unique modern UI. Reviewed current Linear mobile redesign, Material navigation and app-bar guidance, Android native Views accessibility. Refined the native visual identity with an original connected-node icon (including launcher), labeled vector nav, contextual settings action, factual task-state workload visualization, interrupted-task recovery priority links, and activity journal. Existing native forms and QA7 database-path fix retained. All 119 host entries pass with no failures/skips; host/ARM64 Clippy, native/DEX and APK verification pass. The preview mockup uses illustrative example data, not a device screenshot. Actual phone visual and workflow acceptance remain pending.
 - QA9: package dev.agentrescue.mobile.qa9; 9/0.1.8; 2,306,651 bytes; SHA256 627b3198087deb1075eef7769811d43952dbb9f979ca328cea9609467ee45d03. Separate signing track after environment reset preserves prior apps and data.
+
+## QA10 — Signal Desk responsive layout and motion
+Researched adaptive Android Views, system insets and Material motion. Reworked
+layout spacing, native row typography, small-screen/font-scale reflow, wide/short
+navigation rail, single inset owner, atomic screen rendering and accessible
+180ms destination transitions. Corrected Settings Back route loss with a
+reproduced regression and retained scroll on same-screen updates. Added
+high-contrast validation error styling. 120 Rust entries and 53 host JVM policy
+cases pass; host/Android Clippy and signed APK packaging pass.
+- QA10: dev.agentrescue.mobile.qa10, 10/0.1.9, 2,310,741 bytes;
+  SHA256 4bc4619914586dcd704a38025548285fab252fadc4a43d528167c645092fbb30.
+- Actual phone layout and motion verification still pending. 0/10 phases accepted;
+  no real provider integration. Separate package keeps prior installation intact.

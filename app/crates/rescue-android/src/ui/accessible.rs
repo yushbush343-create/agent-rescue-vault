@@ -79,6 +79,9 @@ impl Presentation {
     fn text(&mut self, text: impl Into<String>) {
         self.widgets.push(Widget::Text(text.into(), 0));
     }
+    fn error(&mut self, text: impl Into<String>) {
+        self.widgets.push(Widget::Text(text.into(), 5));
+    }
     fn secondary(&mut self, text: impl Into<String>) {
         self.widgets.push(Widget::Text(text.into(), 1));
     }
@@ -126,6 +129,7 @@ impl Presentation {
 struct Controller {
     ui: Ui,
     screen: Screen,
+    settings_return: Screen,
     root: PathBuf,
     theme: ThemePreference,
     system_dark: bool,
@@ -156,6 +160,7 @@ impl Controller {
             ui,
             root: root.to_owned(),
             screen,
+            settings_return: Screen::Projects,
             theme,
             system_dark,
             error,
@@ -186,7 +191,8 @@ impl Controller {
     fn back(&mut self) -> bool {
         let cmd = match self.screen {
             Screen::Projects => return false,
-            Screen::NewProject | Screen::Settings => Command::Screen(Screen::Projects),
+            Screen::NewProject => Command::Screen(Screen::Projects),
+            Screen::Settings => Command::Screen(self.settings_return),
             Screen::NewTask | Screen::NewAgent | Screen::RenameTask | Screen::Progress => {
                 Command::Screen(Screen::Main)
             }
@@ -221,6 +227,9 @@ impl Controller {
             .ok_or(rescue_core::RescueError::Invalid("no open project"))
     }
     fn choose_screen(&mut self, screen: Screen) {
+        if screen == Screen::Settings && self.screen != Screen::Settings {
+            self.settings_return = self.screen;
+        }
         self.screen = screen;
         if screen == Screen::Projects {
             self.refresh_catalog();
@@ -413,11 +422,11 @@ impl Controller {
             },
         });
         if !self.error.is_empty() {
-            p.text(format!("Error: {}", self.error));
+            p.error(format!("Error: {}", self.error));
         }
         match self.screen {
             Screen::Projects => {
-                p.secondary("WORKSPACES  /  PRIVATE DEVICE STORAGE");
+                p.secondary("Private workspaces on this device");
                 p.toolbar("Settings", Command::Screen(Screen::Settings));
                 match &self.catalog {
                     Some(catalog) => {
@@ -483,6 +492,9 @@ impl Controller {
                 p.text("Projects are stored privately on this device. No provider or background execution is connected.");
                 p.nav("Projects", Command::Screen(Screen::Projects), false);
                 p.nav("Settings", Command::Screen(Screen::Settings), true);
+                if self.settings_return == Screen::Main {
+                    p.button("Return to workspace", Command::Screen(Screen::Main));
+                }
             }
             Screen::NewProject
             | Screen::NewTask
@@ -522,7 +534,7 @@ impl Controller {
                     p.button("Projects", Command::Screen(Screen::Projects));
                     return p;
                 };
-                p.secondary(format!("WORKSPACE  /  {}", project.title()));
+                p.secondary(format!("Workspace / {}", project.title()));
                 p.toolbar("Settings", Command::Screen(Screen::Settings));
                 p.secondary(match self.ui.status {
                     "LOCAL CHECKPOINT SAVED" | "LOCAL CHECKPOINT LOADED" => {
@@ -540,6 +552,7 @@ impl Controller {
                                 p.row(task.title(),"Interrupted · review and resume","Recovery",Command::Action(Action::SelectTask(index)));
                             }
                         }
+                        p.button("New task",Command::Screen(Screen::NewTask));
                         match dashboard::summarize(project) {
                             Ok(s)=>{
                                 p.workload([s.tasks.pending,s.tasks.running,s.tasks.interrupted,s.tasks.completed,s.tasks.failed,s.tasks.cancelled]);
@@ -554,7 +567,6 @@ impl Controller {
                             }
                             Err(e)=>p.text(format!("Dashboard unavailable: {e}")),
                         }
-                        p.button("New task",Command::Screen(Screen::NewTask));
                         p.heading("Environment");
                         p.text("No live providers connected. Agent activity is simulated locally.");
                         p.heading("Recent activity");
@@ -867,6 +879,8 @@ mod jni_bridge {
                 }
             }
         }
+        env.call_method(activity, jni_str!("finishScreen"), jni_sig!("()V"), &[])?
+            .v()?;
         Ok(())
     }
     #[unsafe(no_mangle)]
@@ -1031,6 +1045,20 @@ mod tests {
     fn command(c: &mut Controller, cmd: Command, value: &str) {
         c.execute(cmd, value.into());
         assert!(c.error.is_empty(), "{}", c.error);
+    }
+    #[test]
+    fn settings_back_restores_workspace_and_route() {
+        let root = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(root.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Workshop");
+        command(&mut c, Command::Action(Action::Navigate(Route::Tasks)), "");
+        command(&mut c, Command::Screen(Screen::Settings), "");
+        command(&mut c, Command::Theme(ThemePreference::Light), "");
+        assert!(c.back());
+        assert_eq!(c.screen, Screen::Main);
+        assert_eq!(c.ui.route, Route::Tasks);
+        assert_eq!(c.project().unwrap().title(), "Workshop");
     }
     #[test]
     fn rescue_overview_uses_actual_counters_and_prioritizes_interrupted_tasks() {

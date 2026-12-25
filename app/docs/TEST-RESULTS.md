@@ -38,3 +38,21 @@
 
 ## QA9 mission-control design
 119 host test entries, zero failures/skips; host and Android Clippy and signed native/DEX APK build, CRC, alignment and launcher icon verified. Recovery priority and workload use actual project records; tests cover zero and interrupted states. Calculated main foreground text/color contrast pairs in both themes range 6.92:1 to 16.29:1 (not runtime accessibility certification). Physical Android QA pending. SHA256 627b3198087deb1075eef7769811d43952dbb9f979ca328cea9609467ee45d03.
+
+## QA10 / Signal Desk revision
+- Baseline 119 locked Rust test entries pass. New regression
+  `settings_back_restores_workspace_and_route` reproduced a route-loss failure
+  before the fix; final 120 Rust test entries passed, zero failures/skips.
+- 53 host JVM layout/motion policy cases across widths 280–1024dp, font scales
+  1–2, short orientation and motion enabled/disabled. Run from app:
+  `javac -d /tmp/rescue-layout android/src/dev/agentrescue/mobile/LayoutPolicy.java android/tests/LayoutPolicyTest.java && java -cp /tmp/rescue-layout dev.agentrescue.mobile.LayoutPolicyTest`.
+- `cargo test --locked --workspace`, host Clippy (`--all-targets -- -D warnings`),
+  ARM64 Android Clippy and native/Java/D8 compilation passed. Signed ARM64
+  debug package v2/v3, 16KiB alignment, DEX/native exact payload, launcher, CRC
+  and package metadata checked by `android/build-apk.sh`.
+- QA10 package dev.agentrescue.mobile.qa10, 10/0.1.9, 2,310,741 bytes.
+  SHA256 4bc4619914586dcd704a38025548285fab252fadc4a43d528167c645092fbb30.
+  Separate QA signing track preserves prior installations.
+- No Android emulator or physical device available; native layout and animation
+  appearance/smoothness remain unverified on a phone. JVM cases exercise layout
+  policy only, not actual View measurement.

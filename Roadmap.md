@@ -33,6 +33,7 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [ ] Physical verification of keyboard, TalkBack, themes, rotation and app lifecycle
 - [x] QA8 native command-center redesign, including truthful metrics and bottom navigation (host/build verified)
 - [x] QA9 mission-control design, original vector icon family, workload and priority recovery UI (host/build verified)
+- [x] QA10 adaptive layout policy, inset handling and accessible transitions (host/build verified)
 - [ ] Physical Android workflow verification (QA6 launch succeeded, storage failed; QA7 corrective retest pending)
 
 See [[Master Development Prompt]], [[Project Status]], [[Architecture]].
