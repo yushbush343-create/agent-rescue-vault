@@ -95,7 +95,9 @@ public final class RescueActivity extends Activity {
     private LinearLayout root, nav, metricRow, toolbar, shell;
     private ScrollView scroll;
     private final ArrayList<Button> navItems=new ArrayList<>();
-    private String pendingTitle="", displayedTitle="";
+    private String pendingTitle="", displayedTitle="", pendingKey="", displayedKey="";
+    private long pendingRevision=-1, displayedRevision=-1;
+    private View feedbackTarget;
     private boolean animateNext=false, railMode=false, restoreInputFocus=false;
     private int restoreSelection;
     private int metricCount, restoreY, widthDp, heightDp, bodyWidthDp;
@@ -111,7 +113,7 @@ public final class RescueActivity extends Activity {
         android.graphics.drawable.StateListDrawable states=new android.graphics.drawable.StateListDrawable();
         states.addState(new int[]{android.R.attr.state_focused},surface(fill,accent,radius));
         states.addState(new int[]{},surface(fill,stroke,radius));
-        return new RippleDrawable(ColorStateList.valueOf(dark ? 0x337fffff : 0x22000000),
+        return new RippleDrawable(ColorStateList.valueOf(dark ? 0x33c6ed9c : 0x22000000),
             states,surface(Color.WHITE,0,radius));
     }
     private TextView label(String value,float size,int color,boolean medium) {
@@ -134,9 +136,10 @@ public final class RescueActivity extends Activity {
         line.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
     }
     // Rust decides what is presented; Android handles keyboard, widgets and drawing.
-    private void beginScreen(boolean isDark, String title) {
+    private void beginScreen(boolean isDark, String title, String destinationKey, long revision) {
         dark=isDark;
-        boolean same=title.equals(displayedTitle);
+        boolean same=destinationKey.equals(displayedKey);
+        pendingKey=destinationKey;pendingRevision=revision;feedbackTarget=null;
         restoreY=same&&scroll!=null?scroll.getScrollY():0;
         pendingTitle=title;
         restoreInputFocus=same&&input!=null&&input.hasFocus();
@@ -146,15 +149,15 @@ public final class RescueActivity extends Activity {
         widthDp=config.screenWidthDp;heightDp=config.screenHeightDp;fontScale=config.fontScale;
         railMode=LayoutPolicy.rail(widthDp,heightDp,fontScale);
         bodyWidthDp=Math.min(640,widthDp-(railMode?(fontScale>1.5f?128:108):0));
-        // Signal desk: dark slate + restrained amber, not a generic neon AI dashboard.
-        bg=dark?0xff101416:0xfff4f4ef;
-        panel=dark?0xff1b2124:0xffffffff;
-        mutedPanel=dark?0xff30332a:0xffefead8;
-        border=dark?0xff394246:0xffd5d8d1;
-        foreground=dark?0xffeef1ec:0xff192424;
-        secondary=dark?0xffb4c2c1:0xff52635e;
-        accent=dark?0xffe7c879:0xff765613;
-        onAccent=dark?0xff242013:0xffffffff;
+        // Continuity console: forest surfaces and stitch accent.
+        bg=dark?0xff152725:0xfff0f5ed;
+        panel=dark?0xff213934:0xffe1eae1;
+        mutedPanel=dark?0xff304a40:0xffd6e7d3;
+        border=dark?0xff3e5951:0xffb8cabf;
+        foreground=dark?0xffedf6ed:0xff17372d;
+        secondary=dark?0xffa4b9b1:0xff4d6a5e;
+        accent=dark?0xffc6ed9c:0xff285b39;
+        onAccent=dark?0xff152725:0xffffffff;
         getWindow().setStatusBarColor(Build.VERSION.SDK_INT>=30?Color.TRANSPARENT:bg);getWindow().setNavigationBarColor(Build.VERSION.SDK_INT>=30?Color.TRANSPARENT:bg);
         getWindow().getDecorView().setSystemUiVisibility(dark?0:View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
         root=vertical();root.setBackgroundColor(bg);
@@ -167,26 +170,26 @@ public final class RescueActivity extends Activity {
             }
         });
         int gutter=LayoutPolicy.gutter(bodyWidthDp);
-        toolbar=new LinearLayout(this);toolbar.setGravity(Gravity.CENTER_VERTICAL);toolbar.setPadding(dp(gutter),dp(8),dp(gutter),dp(8));
+        toolbar=new LinearLayout(this);toolbar.setGravity(Gravity.CENTER_VERTICAL);toolbar.setPadding(dp(gutter),dp(12),dp(gutter),dp(12));
         android.widget.ImageView mark=new android.widget.ImageView(this);mark.setImageDrawable(new RescueIcon("brand",accent,28));mark.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         toolbar.addView(mark,new LinearLayout.LayoutParams(dp(32),dp(32)));
         LinearLayout identity=vertical();
-        TextView brand=label("Agent Rescue",16,foreground,true);brand.setSingleLine(true);brand.setEllipsize(TextUtils.TruncateAt.END);
-        TextView local=label("ON THIS DEVICE",10,secondary,true);local.setLetterSpacing(.09f);local.setSingleLine(true);local.setEllipsize(TextUtils.TruncateAt.END);
-        identity.addView(brand);space(identity,3);identity.addView(local);
+        TextView brand=label("Agent Rescue",18,foreground,true);brand.setSingleLine(true);brand.setEllipsize(TextUtils.TruncateAt.END);
+        identity.addView(brand);
         LinearLayout.LayoutParams brandParams=new LinearLayout.LayoutParams(0,-2,1);brandParams.setMarginStart(dp(10));
         toolbar.addView(identity,brandParams);
-        root.addView(toolbar,new LinearLayout.LayoutParams(-1,-2));divider(root);
+        root.addView(toolbar,new LinearLayout.LayoutParams(-1,-2));
         shell=new LinearLayout(this);shell.setOrientation(railMode?LinearLayout.HORIZONTAL:LinearLayout.VERTICAL);
         root.addView(shell,new LinearLayout.LayoutParams(-1,0,1));
         scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setClipToPadding(true);scroll.setVerticalScrollBarEnabled(false);
         // Center wide form bodies while using the actual width for narrow phone content.
         android.widget.FrameLayout bodyFrame=new android.widget.FrameLayout(this);
         content=vertical();content.setPadding(dp(gutter),dp(18),dp(gutter),dp(24));content.setFocusableInTouchMode(true);
-        View titleRule=new View(this);titleRule.setBackgroundColor(accent);titleRule.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        content.addView(titleRule,new LinearLayout.LayoutParams(dp(32),dp(3)));space(content,10);
-        TextView page=label(title,fontScale>1.3f?26:32,foreground,true);if(Build.VERSION.SDK_INT>=28)page.setAccessibilityHeading(true);
-        content.addView(page,new LinearLayout.LayoutParams(-1,-2));space(content,8);
+        if(!title.equals("Overview")){
+            TextView page=label(title,fontScale>1.3f?26:32,foreground,true);
+            if(Build.VERSION.SDK_INT>=28)page.setAccessibilityHeading(true);
+            content.addView(page,new LinearLayout.LayoutParams(-1,-2));space(content,8);
+        }
         android.widget.FrameLayout.LayoutParams bodyParams=new android.widget.FrameLayout.LayoutParams(-1,-2,Gravity.TOP|Gravity.CENTER_HORIZONTAL);
         bodyFrame.addView(content,bodyParams);
         bodyFrame.addOnLayoutChangeListener(new View.OnLayoutChangeListener(){
@@ -198,16 +201,16 @@ public final class RescueActivity extends Activity {
         });
         scroll.addView(bodyFrame,new ScrollView.LayoutParams(-1,-2));
         nav=vertical();nav.setGravity(Gravity.CENTER);nav.setPadding(dp(6),dp(6),dp(6),dp(6));
-        nav.setBackgroundColor(panel);nav.setVisibility(View.GONE);
+        nav.setBackgroundColor(bg);nav.setVisibility(View.GONE);
         navItems.clear();
         input=null;metricRow=null;metricCount=0;
     }
     private void finishScreen(){
-        final boolean same=pendingTitle.equals(displayedTitle);
+        final boolean same=pendingKey.equals(displayedKey);
         if(railMode&&!navItems.isEmpty()){
             nav.setGravity(Gravity.TOP);
             for(Button item:navItems)nav.addView(item,new LinearLayout.LayoutParams(-1,-2));
-            ScrollView railScroll=new ScrollView(this);railScroll.setFillViewport(true);railScroll.setBackgroundColor(panel);railScroll.addView(nav,new ScrollView.LayoutParams(-1,-2));
+            ScrollView railScroll=new ScrollView(this);railScroll.setFillViewport(true);railScroll.setBackgroundColor(bg);railScroll.addView(nav,new ScrollView.LayoutParams(-1,-2));
             shell.addView(railScroll,new LinearLayout.LayoutParams(dp(fontScale>1.5f?128:108),-1));
             shell.addView(scroll,new LinearLayout.LayoutParams(0,-1,1));
         }else{
@@ -237,12 +240,13 @@ public final class RescueActivity extends Activity {
         final int position=restoreY;
         if(position>0)mounted.post(new Runnable(){@Override public void run(){if(scroll==mounted)mounted.scrollTo(0,position);}});
         AccessibilityManager am=(AccessibilityManager)getSystemService(ACCESSIBILITY_SERVICE);
-        boolean motion=ValueAnimator.areAnimatorsEnabled()&&(am==null||!am.isTouchExplorationEnabled());
-        int duration=LayoutPolicy.motionMs(animateNext,motion,same);
-        animateNext=false;displayedTitle=pendingTitle;
-        if(duration>0){
-            content.setTranslationY(dp(8));content.setAlpha(.88f);
-            content.animate().translationY(0).alpha(1).setDuration(duration).setInterpolator(SETTLE).start();
+        MotionPolicy.Plan plan=MotionPolicy.plan(animateNext,ValueAnimator.areAnimatorsEnabled(),am!=null&&am.isTouchExplorationEnabled(),
+                displayedKey,pendingKey,same&&pendingRevision>=0&&pendingRevision!=displayedRevision);
+        animateNext=false;displayedTitle=pendingTitle;displayedKey=pendingKey;displayedRevision=pendingRevision;
+        View target=plan.target==MotionPolicy.Target.CONTENT?content:plan.target==MotionPolicy.Target.CONFIRMED_FEEDBACK?feedbackTarget:null;
+        if(target!=null&&plan.durationMs>0){
+            target.setTranslationY(dp(plan.translationDp));target.setAlpha(plan.initialAlpha);
+            target.animate().translationY(0).alpha(1).setDuration(plan.durationMs).setInterpolator(SETTLE).start();
         }
     }
     private void addText(String value,int role) {
@@ -256,26 +260,11 @@ public final class RescueActivity extends Activity {
             return;
         }
         if(role==2){space(content,16);}
-        TextView text=label(value,role==2?14:role==3?25:role==4?22:role==1?14:16,role==1?secondary:foreground,role>=2);
-        if(role==2){text.setLetterSpacing(.035f);}
+        TextView text=label(value,role==2?15:role==3?36:role==4?22:role==1?14:16,role==1?secondary:foreground,role>=2);
+        if(role==3){text.setLetterSpacing(-.035f);text.setTextSize(fontScale>1.3f?28:34);}
         if(role>=2&&android.os.Build.VERSION.SDK_INT>=28)text.setAccessibilityHeading(true);
         text.setPadding(0,dp(role==3?12:4),0,dp(role==2?9:4));
         content.addView(text,new LinearLayout.LayoutParams(-1,-2));
-    }
-    private void addMetric(String title,String value) {
-        if(metricRow==null||metricCount>=LayoutPolicy.metricColumns(bodyWidthDp,fontScale)){
-            metricRow=new LinearLayout(this);metricRow.setOrientation(LinearLayout.HORIZONTAL);metricRow.setBaselineAligned(false);
-            LinearLayout.LayoutParams row=new LinearLayout.LayoutParams(-1,-2);row.topMargin=dp(10);
-            content.addView(metricRow,row);metricCount=0;
-        }
-        LinearLayout tile=vertical();tile.setPadding(dp(14),dp(12),dp(14),dp(12));tile.setBackground(surface(panel,border,4));
-        TextView number=label(value,26,accent,true);number.setTypeface(Typeface.create("monospace",Typeface.NORMAL));
-        tile.addView(number,new LinearLayout.LayoutParams(-1,-2));space(tile,6);
-        tile.addView(label(title,13,secondary,true),new LinearLayout.LayoutParams(-1,-2));
-        LinearLayout.LayoutParams tileParams=new LinearLayout.LayoutParams(0,-1,1);
-        tile.setMinimumHeight(dp(92));
-        if(metricCount==1)tileParams.setMarginStart(dp(10));
-        metricRow.addView(tile,tileParams);metricCount++;
     }
     private View.OnClickListener click(final int action) {
         return new View.OnClickListener(){@Override public void onClick(View view){
@@ -296,17 +285,17 @@ public final class RescueActivity extends Activity {
         styled.setSpan(new ForegroundColorSpan(secondary),title.length()+1,description.length(),Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         int badgeStart=title.length()+detail.length()+2;
         if(badgeStart<description.length()){
-            styled.setSpan(new ForegroundColorSpan(accent),badgeStart,description.length(),Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            styled.setSpan(new ForegroundColorSpan(badge.equals("Recovery")||badge.equals("Interrupted")?(dark?0xffffb29b:0xff943b29):accent),badgeStart,description.length(),Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             styled.setSpan(new RelativeSizeSpan(.82f),badgeStart,description.length(),Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
         row.setText(styled);
         row.setTextSize(15);row.setTextColor(foreground);row.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
-        row.setTypeface(Typeface.create("sans-serif",Typeface.NORMAL));row.setPadding(dp(16),dp(14),dp(16),dp(14));
+        row.setTypeface(Typeface.create("sans-serif",Typeface.NORMAL));row.setPadding(dp(0),dp(12),dp(4),dp(12));
         row.setMinHeight(dp(76));row.setMinimumHeight(dp(76));row.setMaxLines(Integer.MAX_VALUE);
-        row.setBackground(interactive(panel,border,4));row.setMinWidth(0);row.setMinimumWidth(0);row.setBackgroundTintList(null);
+        row.setBackground(interactive(bg,0,4));row.setMinWidth(0);row.setMinimumWidth(0);row.setBackgroundTintList(null);
         row.setCompoundDrawablesRelativeWithIntrinsicBounds(null,null,new RescueIcon("chevron",secondary,20),null);row.setCompoundDrawablePadding(dp(8));
-        LinearLayout.LayoutParams r=new LinearLayout.LayoutParams(-1,-2);r.topMargin=dp(9);
-        row.setOnClickListener(click(action));content.addView(row,r);
+        LinearLayout.LayoutParams r=new LinearLayout.LayoutParams(-1,-2);r.topMargin=dp(2);
+        row.setOnClickListener(click(action));content.addView(row,r);divider(content);
     }
     private void addInput(String title,String value,boolean numeric) {
         metricRow=null;metricCount=0;space(content,14);
@@ -333,14 +322,14 @@ public final class RescueActivity extends Activity {
         Button button=new Button(this);button.setAllCaps(false);button.setText(title);button.setTextSize(15);
         button.setTextColor(primary?onAccent:foreground);button.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
         button.setMinHeight(dp(50));button.setMinimumHeight(dp(50));button.setPadding(dp(16),dp(11),dp(16),dp(11));
-        button.setBackground(interactive(primary?accent:panel,primary?0:border,6));button.setMinWidth(0);button.setMinimumWidth(0);button.setBackgroundTintList(null);
+        button.setBackground(interactive(primary?accent:bg,primary?0:border,9));button.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);if(primary)button.setCompoundDrawablesRelativeWithIntrinsicBounds(null,null,new RescueIcon("arrow",onAccent,20),null);button.setMinWidth(0);button.setMinimumWidth(0);button.setBackgroundTintList(null);
         LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,-2);p.topMargin=dp(10);
         button.setOnClickListener(click(action));content.addView(button,p);
     }
     private void addToolbarAction(int action,String title) {
         Button button=new Button(this);button.setAllCaps(false);button.setText("");button.setContentDescription(title);
         button.setMinHeight(dp(48));button.setMinimumHeight(dp(48));button.setPadding(dp(10),dp(10),dp(10),dp(10));
-        button.setGravity(Gravity.CENTER);button.setBackground(interactive(panel,border,8));button.setBackgroundTintList(null);
+        button.setGravity(Gravity.CENTER);button.setBackground(interactive(bg,0,8));button.setBackgroundTintList(null);
         button.setMinWidth(0);button.setMinimumWidth(0);button.setCompoundDrawablesWithIntrinsicBounds(null,new RescueIcon(title,foreground,23),null,null);
         button.setOnClickListener(click(action));
         toolbar.addView(button,new LinearLayout.LayoutParams(dp(48),dp(48)));
@@ -358,24 +347,23 @@ public final class RescueActivity extends Activity {
         try{for(int i=0;i<6;i++){counts[i]=Integer.parseInt(raw[i]);if(counts[i]<0||counts[i]>4096)return;total+=counts[i];}}
         catch(NumberFormatException invalid){return;}
         String[] names={"Pending","Running","Interrupted","Completed","Failed","Cancelled"};int[] colors=statusColors();
-        LinearLayout card=vertical();card.setPadding(dp(16),dp(16),dp(16),dp(16));card.setBackground(surface(panel,border,6));
-        card.addView(label("WORKLOAD",12,secondary,true),new LinearLayout.LayoutParams(-1,-2));space(card,8);
-        TextView number=label(Integer.toString(total),36,foreground,true);number.setTypeface(Typeface.create("monospace",Typeface.NORMAL));card.addView(number);
-        card.addView(label(total==1?"recorded task":"recorded tasks",14,secondary,false));
-        space(card,16);
+        LinearLayout card=vertical();card.setPadding(0,dp(12),0,dp(12));divider(card);
+        card.addView(label(total+" recorded task"+(total==1?"":"s"),16,foreground,true),new LinearLayout.LayoutParams(-1,-2));space(card,10);
         LinearLayout bar=new LinearLayout(this);bar.setBackground(surface(mutedPanel,0,6));bar.setClipToOutline(true);
         if(total>0){for(int i=0;i<6;i++){if(counts[i]>0){View segment=new View(this);segment.setBackgroundColor(colors[i]);bar.addView(segment,new LinearLayout.LayoutParams(0,-1,counts[i]));}}}
         bar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);card.addView(bar,new LinearLayout.LayoutParams(-1,dp(10)));
         space(card,12);
         LinearLayout pair=null;int columns=LayoutPolicy.legendColumns(bodyWidthDp,fontScale);
+        int visible=0;
         for(int i=0;i<6;i++){
-            if(i%columns==0){pair=new LinearLayout(this);pair.setPadding(0,dp(4),0,dp(4));card.addView(pair,new LinearLayout.LayoutParams(-1,-2));}
+            if(counts[i]==0)continue;
+            if(visible%columns==0){pair=new LinearLayout(this);pair.setPadding(0,dp(4),0,dp(4));card.addView(pair,new LinearLayout.LayoutParams(-1,-2));}
             LinearLayout cell=new LinearLayout(this);cell.setGravity(Gravity.CENTER_VERTICAL);
             View dot=new View(this);dot.setBackground(surface(colors[i],0,3));dot.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             cell.addView(dot,new LinearLayout.LayoutParams(dp(8),dp(8)));
             TextView legend=label(names[i]+" "+counts[i],13,foreground,false);legend.setPaddingRelative(dp(7),0,dp(6),0);
             cell.addView(legend,new LinearLayout.LayoutParams(0,-2,1));
-            pair.addView(cell,new LinearLayout.LayoutParams(0,-2,1));
+            pair.addView(cell,new LinearLayout.LayoutParams(0,-2,1));visible++;
         }
         LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(-1,-2);params.topMargin=dp(6);
         content.addView(card,params);space(content,4);
@@ -408,12 +396,10 @@ public final class RescueActivity extends Activity {
             p.setColor(color);p.setStyle(Paint.Style.STROKE);p.setStrokeWidth(1.65f);p.setStrokeCap(Paint.Cap.ROUND);p.setStrokeJoin(Paint.Join.ROUND);
             switch(name){
                 case "brand":
-                    c.drawRoundRect(new RectF(2,2,22,22),5,5,p);
-                    c.drawCircle(7.5f,12,2.2f,p);c.drawCircle(16.5f,7.5f,2.2f,p);c.drawCircle(16.5f,16.5f,2.2f,p);
-                    line(c,9.4f,10.8f,14.5f,8.6f);line(c,9.4f,13.2f,14.5f,15.4f);break;
+                    p.setStrokeWidth(2.9f);line(c,4,21,10,11);line(c,14,8,20,2);
+                    p.setStrokeWidth(1.5f);line(c,10,11,15,14);line(c,9,8,14,8);break;
                 case "Overview":
-                    c.drawRoundRect(new RectF(3,3,10,10),1,1,p);c.drawRoundRect(new RectF(14,3,21,10),1,1,p);
-                    c.drawRoundRect(new RectF(3,14,10,21),1,1,p);c.drawRoundRect(new RectF(14,14,21,21),1,1,p);break;
+                    Path home=new Path();home.moveTo(3,11);home.lineTo(12,3);home.lineTo(21,11);home.lineTo(21,21);home.lineTo(3,21);home.close();c.drawPath(home,p);break;
                 case "Tasks":
                     c.drawRoundRect(new RectF(4,3,20,21),2,2,p);line(c,8,8,10,10);line(c,10,10,14,6);line(c,8,15,16,15);break;
                 case "Agents":
@@ -424,18 +410,64 @@ public final class RescueActivity extends Activity {
                     line(c,4,6,20,6);line(c,4,12,20,12);line(c,4,18,20,18);
                     p.setStyle(Paint.Style.FILL);p.setColor(panel);c.drawCircle(9,6,3,p);c.drawCircle(16,12,3,p);c.drawCircle(12,18,3,p);
                     p.setStyle(Paint.Style.STROKE);p.setColor(color);c.drawCircle(9,6,3,p);c.drawCircle(16,12,3,p);c.drawCircle(12,18,3,p);break;
+                case "arrow":line(c,4,12,20,12);line(c,15,7,20,12);line(c,20,12,15,17);break;
                 case "chevron":line(c,9,6,15,12);line(c,15,12,9,18);break;
                 default:c.drawCircle(12,12,6,p);c.drawCircle(12,12,1.5f,p);break;
             }
             c.restoreToCount(save);
         }
     }
+    /** Native, accessible stitch rail. Visual marker is decorative. */
+    private void addStep(String title,String detail,boolean completed,boolean active) {
+        metricRow=null;metricCount=0;
+        LinearLayout row=new LinearLayout(this);row.setGravity(Gravity.TOP);
+        View stitch=new View(this) {
+            private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+            @Override protected void onDraw(Canvas canvas) {
+                super.onDraw(canvas);
+                float x=getWidth()/2f,y=dp(11),r=dp(6);
+                paint.setColor(border);paint.setStrokeWidth(dp(1.5f));paint.setStyle(Paint.Style.STROKE);
+                canvas.drawLine(x,0,x,getHeight(),paint);
+                paint.setColor(bg);paint.setStyle(Paint.Style.FILL);canvas.drawCircle(x,y,r+dp(2),paint);
+                paint.setColor(completed||active?accent:secondary);
+                paint.setStyle(completed?Paint.Style.FILL:Paint.Style.STROKE);paint.setStrokeWidth(dp(active?2.5f:1.5f));
+                canvas.drawCircle(x,y,r,paint);
+            }
+        };
+        stitch.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        row.addView(stitch,new LinearLayout.LayoutParams(dp(22),-1));
+        LinearLayout body=vertical();body.setPadding(dp(11),0,0,dp(16));
+        TextView heading=label(title,16,foreground,true);
+        heading.setContentDescription(title+(completed?", completed":active?", current step":", not completed"));
+        body.addView(heading,new LinearLayout.LayoutParams(-1,-2));space(body,5);
+        body.addView(label(detail,14,secondary,false),new LinearLayout.LayoutParams(-1,-2));
+        row.addView(body,new LinearLayout.LayoutParams(0,-2,1));content.addView(row,new LinearLayout.LayoutParams(-1,-2));
+    }
+    private void addInfoRow(String title,String detail,String badge) {
+        metricRow=null;metricCount=0;
+        if(detail.startsWith("Workspace · revision ")){
+            LinearLayout row=vertical();row.setPadding(dp(14),dp(12),dp(14),dp(12));row.setBackground(surface(panel,0,8));
+            TextView name=label(title,15,foreground,true);row.addView(name);space(row,5);
+            row.addView(label(badge+" · "+detail.substring("Workspace · ".length()),13,secondary,false));
+            content.addView(row,new LinearLayout.LayoutParams(-1,-2));space(content,10);
+            feedbackTarget=row;
+        }else divideInfoRow(title,detail,badge);
+    }
+    private void divideInfoRow(String title,String detail,String badge) {
+        divider(content);space(content,11);
+        LinearLayout row=new LinearLayout(this);row.setGravity(Gravity.TOP);
+        LinearLayout body=vertical();body.addView(label(title,15,foreground,true));
+        if(!detail.isEmpty()){space(body,4);body.addView(label(detail,13,secondary,false));}
+        row.addView(body,new LinearLayout.LayoutParams(0,-2,1));
+        if(!badge.isEmpty()){TextView status=label(badge,13,accent,true);status.setPaddingRelative(dp(10),0,0,0);status.setMaxWidth(dp(110));row.addView(status,new LinearLayout.LayoutParams(-2,-2));}
+        content.addView(row,new LinearLayout.LayoutParams(-1,-2));space(content,9);
+    }
     private void addNav(int action,String title,boolean selected) {
         nav.setVisibility(View.VISIBLE);
         Button item=new Button(this);item.setAllCaps(false);item.setText(title);item.setTextSize(12);
         item.setTextColor(selected?accent:secondary);item.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
         item.setMinHeight(dp(56));item.setMinimumHeight(dp(56));item.setMinWidth(0);item.setMinimumWidth(0);item.setPadding(dp(4),dp(6),dp(4),dp(6));
-        item.setGravity(Gravity.CENTER);item.setBackground(interactive(selected?mutedPanel:panel,0,6));
+        item.setGravity(Gravity.CENTER);item.setBackground(interactive(selected?mutedPanel:bg,0,6));
         item.setCompoundDrawablesWithIntrinsicBounds(null,new RescueIcon(title,selected?accent:secondary,21),null,null);item.setCompoundDrawablePadding(dp(4));item.setBackgroundTintList(null);
         item.setSelected(selected);item.setOnClickListener(click(action));
         navItems.add(item);

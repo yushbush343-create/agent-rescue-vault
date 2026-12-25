@@ -1,82 +1,26 @@
-# Agent Rescue design system — QA8
-A compact mobile work tool, not a landing page. Preserve native Android semantics,
-Rust-owned view state and offline behavior.
+# Agent Rescue — Continuity Console
+**Direction:** Operational mobile application, not an AI marketing dashboard. The signature is a stitched rail connecting real milestones and checkpoints. It gives the empty workspace a useful first-run route and the populated workspace a clear interruption priority. Research, audit and alternatives: [UI-UX-RESEARCH.md](UI-UX-RESEARCH.md) and [concepts](concepts/README.md). Earlier QA8–10 studies remain in Git history (f1428ed).
 
-- Dark: graphite `#101216` canvas, `#191D23` surfaces, `#303741` borders,
-  `#EEF1F5` text, `#B0BAC6` secondary, `#91D5BE` mint accent.
-- Light: `#F5F6F7` canvas, white surfaces, `#D9DFE4` border, `#1A222C` text,
-  `#4F5B69` secondary, `#17664E` accent.
-- Native sans-serif for text, monospaced numeric metrics. A single compact brand
-  mark and a factual LOCAL label; page title separate from app identity.
-- Native 50–56dp action/input targets, ripple/focus states, system text scale,
-  persistent bottom tab navigation, scrollable content and system insets.
-- Two-column dashboard metrics derived from actual local project records. Empty
-  states explain the next action; no aesthetic-only graphs or fake signals.
-- Project and task rows have a title and secondary metadata. Provider state and
-  simulated operations are labeled. Buttons use accent only for actual primary
-  actions; settings and pagination are visually secondary.
-- No blur, gradients, animations, generic marketing copy or emoji icons.
-- Native forms retain EditText, explicit labels and Rust validation. Keep an
-  incomplete form's data private; reopen/retry only intentionally.
+## Visual system
+- Dark forest canvas #152725; surface #213934; ink #EDF6ED; supporting text #A4B9B1; lime #C6ED9C for primary action and active selection; deep forest on lime. Light theme uses paper-green with deep evergreen accent.
+- Status colors belong only to actual semantic status and accompanying readable labels. No gradient, neon, gold or simulated live activity. Avoid repeated rectangles and bordered metrics. Keep a single accent treatment.
+- Native Android system sans for readable multilingual text; 28–34sp primary heading, 18–22sp section, 14–16sp row/body, 11–13sp metadata. Monospace only for identifiers and activity sequence.
+- 12–24dp adaptive gutters. 48dp minimum interactive targets; content-sized rows. 6–10dp radius on controls, thin separators for grouped lists. Scrollable navigation rail where width/height requires, bottom navigation otherwise.
+- Native platform widgets supply focus, input, accessibility and touch feedback. Rust owns presentation and domain truth; Java renders the platform view. No framework rewrite.
 
-Implemented native widgets; visual fidelity, font scaling, TalkBack and Android
-keyboard acceptance still require physical QA. Design guidance: UI/UX Pro Max
-app-shell / minimally styled operations dashboard, adapted to mobile and the
-existing accent identity.
+## Direction contract
+- **Thesis:** pick up interrupted work, never count empty work as visual content.
+- **Own world:** forest/lime, stitched path, flat editorial task lists and readable states.
+- **Story:** user can see local workspace status and the next real action.
+- **First viewport:** app identity, workspace/revision, setup or interrupt headline, next action and continuity markers. Empty view does not render task totals or an invented chart.
+- **Form:** concept A, in the three original browser-rendered concepts; seed none (manually researched).
+- **Finish:** unreviewed and undocumented is unfinished; this build ends with finish review, verdict, DESIGN.md, and shipping raster provenance.
 
-## QA9 — Mission control direction
-Research references before the redesign:
-- [Linear Mobile redesign](https://linear.app/changelog/2025-10-16-mobile-app-redesign):
-  quick access to core workflows and contextual create actions.
-- [Material 3 navigation guidance](https://m3.material.io/components/navigation-bar/guidelines):
-  labeled, stable mobile destinations and adaptive layouts.
-- [Material 3 top app bars](https://m3.material.io/components/app-bars/guidelines):
-  page-related actions, limited toolbar controls.
-- [Android native Views accessibility](https://developer.android.com/guide/topics/ui/accessibility/views/apps-views):
-  labeled native controls and 48dp touch targets.
+## Screen/state design
+Projects: local catalog, create/refresh and actual revision, no cloud claims. Overview: setup path if needed, interrupted priority, current work and actual activity sequence, compact distribution only with tasks. Tasks: status, owner, progress as reported, existing native details actions. Agents: local simulation vs recorded provider evidence and assignment. Forms: native input/keyboard, contextual instructions, validated save/cancel. Detail: task title/state, ownership, dependency, reported progress, real actions and durable handoff evidence. Settings: local theme and privacy. No planned provider, collaboration, environment or search controls masquerade as working.
 
-The original design direction is a compact mission-control tool, not a copy of
-those products: connected-node brand mark and launcher icon, original consistent
-outline navigation icons, settings in the top toolbar, readable status pipeline,
-semantic status palettes, restrained graphite/sage surfaces, and a journal-like
-activity stream. Workload visualization uses only actual task-state counts
-(including zero); no invented analytics. Interrupted tasks are prominently
-surfaced with a real action to open the existing task detail. Text labels remain
-beside status colors and navigation icons. The core offline workflow and native
-keyboard are unchanged. Physical font scaling, contrast appearance, insets,
-TalkBack and visual verification require a device run.
+## Motion
+Destination change is quick and interruptible, with no content hidden pending animation. Same state rebind and passive resume should not imply progress. System-disabled animators and TalkBack touch exploration skip effect; no idle loops. 60 FPS is a physical-device acceptance target, not measured here.
 
-## QA10 — Signal Desk
-The owner reported misalignment and requested more distinctive UI and smooth
-motion. Research before the revision:
-- [Android adaptive Views](https://developer.android.com/develop/ui/views/layout/responsive-adaptive-design-with-views)
-  supports reflow with content-sized widgets rather than fixed dimensions.
-- [Android edge-to-edge Views](https://developer.android.com/develop/ui/views/layout/edge-to-edge)
-  identifies system bars, cutouts and keyboard insets as separate layout concerns.
-- [Material 3 motion](https://m3.material.io/styles/motion/easing-and-duration)
-  recommends eased, short utility transitions.
-- [Material navigation](https://m3.material.io/components/navigation-bar/guidelines)
-  informs visible destination labels, selected states and restoration.
-
-Original Signal Desk direction: restrained amber (#E7C879 dark / #765613 light),
-slate (#101416) and paper (#F4F4EF), squared-off panels, deliberate typographic
-hierarchy and native iconography. A short accent rule marks the page heading.
-Rows use independent title, description and identifier lines, with no fixed
-maximum title length in the native row. New task is accessible before metrics;
-interrupted work remains first. Errors use an accessible high-contrast live region.
-
-Native layout now accounts for the keyboard/system-bar/cutout safe area once on
-API 30+, retains platform fitting on API 26–29, reflows metrics and legends at
-narrow widths/large fonts, uses a scrollable navigation rail on wide/short displays,
-and caps content at 640dp. Buttons have no inherited minimum width forcing
-overflow. Two-row navigation is used for tight width+font combinations. A screen
-is mounted atomically after the Rust widget list has been rendered. User-triggered
-destination changes have one 180ms eased alpha/translation transition; same-screen
-updates, launch/resume, disabled system animators and TalkBack touch exploration
-skip animation. No perpetual animation or fabricated data. Same-screen scroll and
-validation-error input focus are restored. Settings Back returns to the workspace
-and route rather than unexpectedly switching to Projects.
-
-This is verified in host tests, layout-policy cases and Android compilation/package
-checks, not a live device render or frame-time measurement. Physical font expansion,
-short landscape, keyboard, cutout, TalkBack and motion smoothness remain pending.
+## QA
+See UI-UX-RESEARCH.md for the acceptance matrix. Browser concept and host presentation previews are explicitly not Android screenshots. Actual Android visual/performance verification is necessary.

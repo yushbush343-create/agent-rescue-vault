@@ -1,0 +1,2 @@
+# Agent Rescue design concepts
+Three original independent mockups (same synthetic empty workspace). Browser-renderable HTML is a design artifact, not application source or Android runtime evidence. The selected Continuity Console direction is a recovery-oriented alternative to the QA10 statistics grid. All provider and agent status claims in demos are illustrative; the actual app reads local Rust state.

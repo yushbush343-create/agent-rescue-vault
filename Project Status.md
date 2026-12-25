@@ -91,3 +91,20 @@ cases pass; host/Android Clippy and signed APK packaging pass.
   SHA256 4bc4619914586dcd704a38025548285fab252fadc4a43d528167c645092fbb30.
 - Actual phone layout and motion verification still pending. 0/10 phases accepted;
   no real provider integration. Separate package keeps prior installation intact.
+
+## QA11 — researched Continuity Console redesign
+Owner rejected the QA10 overview after opening it on phone. Saved full 17-section
+overhaul prompt (2e78c01); six specialists researched, audited and produced three
+distinct concepts, then implemented selected A. New green visual identity,
+stitch rail with real setup milestones, recovery-first rows, no empty metric
+chart, contextual form actions, project/agent/task metadata, local receipt and
+activity history, theme selection, stable destination identity, and reduced-motion
+180ms transition / 120ms committed revision feedback. All 122 Rust entries and
+89 JVM policy cases pass, both Clippy targets and signed APK verified. 13
+controller-derived host browser previews reviewed; no actual native run.
+- QA11: dev.agentrescue.mobile.qa11, 11/0.1.10; 2,318,933 bytes;
+  SHA256 3fa56b1542fa14bc6aa463fae89b3a96ebbead312b979ac9f2180941e3ed99be.
+- Overhaul partial: 28 screen/function references documented, six directly
+  visually inspected; 20-screen direct visual target and actual Android visual /
+  performance acceptance open. Future Phase 2+ screens remain design-only plans.
+  Phase 1 remains 0/10 overall accepted until actual function/device gate.

@@ -43,11 +43,12 @@ enum Widget {
     },
     Button(String, Command),
     Nav(String, Command, bool),
-    Metric(String, String),
     Row(String, String, String, Command),
     Workload([usize; 6]),
     Event(String, String, String),
     Toolbar(String, Command),
+    Step(String, String, bool, bool),
+    InfoRow(String, String, String),
 }
 #[derive(Clone, Debug)]
 struct Presentation {
@@ -60,6 +61,19 @@ impl Presentation {
             title,
             widgets: vec![],
         }
+    }
+    fn step(&mut self, title: &str, detail: &str, complete: bool, active: bool) {
+        self.widgets
+            .push(Widget::Step(title.into(), detail.into(), complete, active));
+    }
+    fn info(
+        &mut self,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        badge: impl Into<String>,
+    ) {
+        self.widgets
+            .push(Widget::InfoRow(title.into(), detail.into(), badge.into()));
     }
     fn workload(&mut self, counts: [usize; 6]) {
         self.widgets.push(Widget::Workload(counts));
@@ -96,10 +110,6 @@ impl Presentation {
     }
     fn nav(&mut self, label: impl Into<String>, cmd: Command, selected: bool) {
         self.widgets.push(Widget::Nav(label.into(), cmd, selected));
-    }
-    fn metric(&mut self, label: impl Into<String>, value: impl Into<String>) {
-        self.widgets
-            .push(Widget::Metric(label.into(), value.into()));
     }
     fn row(
         &mut self,
@@ -404,6 +414,20 @@ impl Controller {
         }
         Ok(())
     }
+    fn destination_key(&self) -> String {
+        let project = self.ui.project.as_ref().map(Project::id).unwrap_or("");
+        let task = if matches!(self.ui.route, Route::Detail | Route::EditTitle) {
+            self.ui.current_task().map(|t| t.id()).unwrap_or("")
+        } else {
+            ""
+        };
+        let route = if self.screen == Screen::Main {
+            format!("{:?}", self.ui.route)
+        } else {
+            String::new()
+        };
+        format!("{:?}:{project}:{route}:{task}", self.screen)
+    }
     fn presentation(&self) -> Presentation {
         let mut p = Presentation::new(match self.screen {
             Screen::Projects => "Projects",
@@ -426,25 +450,30 @@ impl Controller {
         }
         match self.screen {
             Screen::Projects => {
-                p.secondary("Private workspaces on this device");
+                p.secondary("Private, on this device");
                 p.toolbar("Settings", Command::Screen(Screen::Settings));
                 match &self.catalog {
                     Some(catalog) => {
                         let pages = catalog.projects.len().div_ceil(10).max(1);
                         let page = self.catalog_page.min(pages - 1);
                         if catalog.projects.is_empty() {
-                            p.empty("No projects yet");
-                            p.text("Create a workspace to organize agents, tasks and recovery checkpoints. Everything stays on this device.");
+                            p.empty("Your first workspace");
+                            p.text(
+                                "Create a project to keep tasks and recovery checkpoints together.",
+                            );
                         } else {
                             p.heading(format!("Workspaces / {}", catalog.projects.len()));
                             for project in catalog.projects.iter().skip(page * 10).take(10) {
                                 p.row(
                                     &project.title,
                                     format!(
-                                        "{} tasks  ·  {} agents",
-                                        project.task_count, project.agent_count
+                                        "{} tasks · {} agents · revision {}",
+                                        project.task_count, project.agent_count, project.revision
                                     ),
-                                    "Local",
+                                    match project.source {
+                                        rescue_core::database::ProjectSource::Legacy => "Legacy",
+                                        _ => "Local",
+                                    },
                                     Command::OpenProject(project.id.clone()),
                                 );
                             }
@@ -485,9 +514,30 @@ impl Controller {
                 p.secondary("App preferences");
                 p.heading("Appearance");
                 p.text(format!("Current theme: {:?}", self.theme));
-                p.button("Use system theme", Command::Theme(ThemePreference::System));
-                p.button("Light theme", Command::Theme(ThemePreference::Light));
-                p.button("Dark theme", Command::Theme(ThemePreference::Dark));
+                p.button(
+                    if self.theme == ThemePreference::System {
+                        "System theme · selected"
+                    } else {
+                        "Use system theme"
+                    },
+                    Command::Theme(ThemePreference::System),
+                );
+                p.button(
+                    if self.theme == ThemePreference::Light {
+                        "Light theme · selected"
+                    } else {
+                        "Light theme"
+                    },
+                    Command::Theme(ThemePreference::Light),
+                );
+                p.button(
+                    if self.theme == ThemePreference::Dark {
+                        "Dark theme · selected"
+                    } else {
+                        "Dark theme"
+                    },
+                    Command::Theme(ThemePreference::Dark),
+                );
                 p.heading("Data & privacy");
                 p.text("Projects are stored privately on this device. No provider or background execution is connected.");
                 p.nav("Projects", Command::Screen(Screen::Projects), false);
@@ -502,23 +552,33 @@ impl Controller {
             | Screen::RenameTask
             | Screen::Progress => {
                 let (label, cmd) = match self.screen {
-                    Screen::NewProject => (
-                        "Project name (up to 512 UTF-8 bytes)",
-                        Command::CreateProject,
-                    ),
-                    Screen::NewTask => ("Task title (up to 512 UTF-8 bytes)", Command::CreateTask),
-                    Screen::NewAgent => (
-                        "Simulated agent name (up to 512 UTF-8 bytes)",
-                        Command::CreateAgent,
-                    ),
-                    Screen::RenameTask => {
-                        ("Task title (up to 512 UTF-8 bytes)", Command::RenameTask)
-                    }
+                    Screen::NewProject => ("Project name", Command::CreateProject),
+                    Screen::NewTask => ("Task title", Command::CreateTask),
+                    Screen::NewAgent => ("Agent name", Command::CreateAgent),
+                    Screen::RenameTask => ("Task title", Command::RenameTask),
                     Screen::Progress => ("User-reported percent (0–100)", Command::SaveProgress),
                     _ => unreachable!(),
                 };
+                p.secondary(match self.screen {
+                    Screen::NewProject => "Create a private workspace on this device.",
+                    Screen::NewTask => "Describe the work to be assigned.",
+                    Screen::NewAgent => "Register a local simulator, not a live AI provider.",
+                    Screen::RenameTask => "Only unstarted tasks can be renamed.",
+                    Screen::Progress => "Record your estimate; this does not verify completion.",
+                    _ => unreachable!(),
+                });
                 p.input(label, self.draft.clone(), self.screen == Screen::Progress);
-                p.button("Save", cmd);
+                p.button(
+                    match self.screen {
+                        Screen::NewProject => "Create workspace",
+                        Screen::NewTask => "Create task",
+                        Screen::NewAgent => "Register agent",
+                        Screen::RenameTask => "Save title",
+                        Screen::Progress => "Save progress",
+                        _ => "Save",
+                    },
+                    cmd,
+                );
                 p.button(
                     "Cancel",
                     Command::Screen(if self.screen == Screen::NewProject {
@@ -534,46 +594,79 @@ impl Controller {
                     p.button("Projects", Command::Screen(Screen::Projects));
                     return p;
                 };
-                p.secondary(format!("Workspace / {}", project.title()));
+                p.info(
+                    project.title(),
+                    format!("Workspace · revision {}", project.revision()),
+                    "Local",
+                );
                 p.toolbar("Settings", Command::Screen(Screen::Settings));
-                p.secondary(match self.ui.status {
-                    "LOCAL CHECKPOINT SAVED" | "LOCAL CHECKPOINT LOADED" => {
-                        format!("Saved locally · revision {}", project.revision())
-                    }
-                    status => status.to_owned(),
-                });
+                if !matches!(
+                    self.ui.status,
+                    "LOCAL CHECKPOINT SAVED" | "LOCAL CHECKPOINT LOADED"
+                ) {
+                    p.secondary(self.ui.status);
+                }
                 match self.ui.route {
-                    Route::Dashboard=>{
-                        p.heading("Mission status");
-                        let interrupted=project.tasks().iter().enumerate().filter(|(_,t)|t.state()==TaskState::Interrupted).count();
-                        if interrupted>0 {
-                            p.empty(format!("{interrupted} task{} need recovery",if interrupted==1{""}else{"s"}));
-                            for (index,task) in project.tasks().iter().enumerate().filter(|(_,t)|t.state()==TaskState::Interrupted).take(3) {
-                                p.row(task.title(),"Interrupted · review and resume","Recovery",Command::Action(Action::SelectTask(index)));
+                    Route::Dashboard => {
+                        let has_task = !project.tasks().is_empty();
+                        let has_sim = project.agents().agents().iter().any(|a| matches!(a.kind(), AgentKind::Simulated));
+                        let assigned = project.tasks().iter().any(|t| project.agents().assignee(t.id()).is_some());
+                        let interrupted = project.tasks().iter().filter(|t| t.state()==TaskState::Interrupted).count();
+                        if interrupted > 0 {
+                            p.empty(if interrupted==1 { "Pick up where you left off".to_owned() } else { format!("{interrupted} tasks interrupted") });
+                            p.secondary("Interrupted local work needs review before restarting.");
+                            for (index,task) in project.tasks().iter().enumerate().filter(|(_,t)| t.state()==TaskState::Interrupted).take(3) {
+                                p.row(task.title(),format!("Interrupted · {} · review and resume",task_detail(project,task)), "Recovery", Command::Action(Action::SelectTask(index)));
                             }
+                            if interrupted > 3 { p.action("View all tasks",Action::Navigate(Route::Tasks)); }
                         }
-                        p.button("New task",Command::Screen(Screen::NewTask));
-                        match dashboard::summarize(project) {
-                            Ok(s)=>{
-                                p.workload([s.tasks.pending,s.tasks.running,s.tasks.interrupted,s.tasks.completed,s.tasks.failed,s.tasks.cancelled]);
-                                p.metric("Open tasks", (s.tasks.pending+s.tasks.running+s.tasks.interrupted).to_string());
-                                p.metric("Completed",s.tasks.completed.to_string());
-                                p.metric("Simulated agents",s.agents.simulated.to_string());
-                                p.metric("Interrupted",s.tasks.interrupted.to_string());
-                                if let Some(r)=s.reported_progress {
-                                    p.text(format!("Reported progress: {}% across {} tasks",r.mean_percent,r.sample_count));
+                        if !has_task || (!has_sim || !assigned) && project.tasks().iter().any(|t|t.state()==TaskState::Pending && project.agents().assignee(t.id()).is_none()) {
+                            p.empty("Set up recovery");
+                            p.step("Create workspace", "Private, saved on this device", true, false);
+                            p.step("Register simulated agent", "Practice locally without an AI provider", has_sim, !has_sim);
+                            p.step("Create a task", "Define what you want to accomplish", has_task, has_sim && !has_task);
+                            p.step("Assign your task", "Open task details to check readiness", assigned, has_task && has_sim && !assigned);
+                            if !has_sim {
+                                p.button("Register simulated agent",Command::Screen(Screen::NewAgent));
+                            } else if !has_task {
+                                p.button("Create your first task",Command::Screen(Screen::NewTask));
+                            } else if let Some((i,_))=project.tasks().iter().enumerate().find(|(_,t)| t.state()==TaskState::Pending && project.agents().assignee(t.id()).is_none()) {
+                                if Ui::idle_agent(project).is_some() {
+                                    p.row("Choose a task","Open task details to check dependencies and assign","Next step",Command::Action(Action::SelectTask(i)));
+                                } else {
+                                    p.secondary("No idle simulated agent is available.");
+                                    p.button("Register another simulated agent",Command::Screen(Screen::NewAgent));
                                 }
-                                p.secondary(format!("{} dependency-ready · {} assigned",s.ready_tasks,s.assigned_tasks));
                             }
-                            Err(e)=>p.text(format!("Dashboard unavailable: {e}")),
+                        } else {
+                            p.heading("Current work");
+                            if !project.tasks().iter().any(|t| matches!(t.state(),TaskState::Pending|TaskState::Running)) {
+                                p.secondary("No pending or running tasks.");
+                            }
+                            for (index,task) in project.tasks().iter().enumerate().filter(|(_,t)| matches!(t.state(),TaskState::Pending|TaskState::Running)).take(3) {
+                                p.row(task.title(), task_detail(project, task), format!("{:?}",task.state()),Command::Action(Action::SelectTask(index)));
+                            }
+                            p.button("New task",Command::Screen(Screen::NewTask));
                         }
-                        p.heading("Environment");
-                        p.text("No live providers connected. Agent activity is simulated locally.");
-                        p.heading("Recent activity");
-                        if project.workflow().events().is_empty(){p.secondary("No activity yet");}
-                        for event in project.workflow().events().iter().rev().take(6) {
-                            let title=project.tasks().iter().find(|t|t.id()==event.task_id).map(|t|t.title()).unwrap_or(&event.task_id);
-                            p.event(title,activity_label(&event.kind),format!("#{:03}",event.sequence));
+                        if has_task {
+                            match dashboard::summarize(project) {
+                                Ok(s) => {
+                                    p.workload([s.tasks.pending,s.tasks.running,s.tasks.interrupted,s.tasks.completed,s.tasks.failed,s.tasks.cancelled]);
+                                    p.secondary(format!("{} dependency-ready · {} assigned",s.ready_tasks,s.assigned_tasks));
+                                    if let Some(r)=s.reported_progress {
+                                        p.secondary(format!("Reported progress: {}% across {} tasks",r.mean_percent,r.sample_count));
+                                    }
+                                }
+                                Err(e)=>p.error(format!("Dashboard unavailable: {e}")),
+                            }
+                        }
+                        p.info("Local environment","No live providers connected. Agent activity is simulated locally.","Offline");
+                        if !project.workflow().events().is_empty() {
+                            p.heading("Recent activity");
+                            for event in project.workflow().events().iter().rev().take(6) {
+                                let title=project.tasks().iter().find(|t|t.id()==event.task_id).map(|t|t.title()).unwrap_or(&event.task_id);
+                                p.event(title,activity_label(&event.kind),format!("#{:03}",event.sequence));
+                            }
                         }
                     }
                     Route::Tasks=>{
@@ -583,8 +676,7 @@ impl Controller {
                         let start=page*layout.rows;
                         if project.tasks().is_empty(){p.empty("No tasks yet");p.text("Add a task to begin working in this workspace.");}
                         for (index,task) in project.tasks().iter().enumerate().skip(start).take(layout.rows) {
-                            let progress=task.reported_progress().map(|v|format!(" · {v}% reported")).unwrap_or_default();
-                            p.row(task.title(),format!("{:?}{progress}",task.state()),task.id(),Command::Action(Action::SelectTask(index)));
+                            p.row(task.title(),task_detail(project,task),format!("{:?}",task.state()),Command::Action(Action::SelectTask(index)));
                         }
                         if page>0 {p.action("Previous page",Action::PreviousPage);}
                         if page+1<self.ui.pages(layout){p.action("Next page",Action::NextPage);}
@@ -595,9 +687,13 @@ impl Controller {
                         let page=self.ui.page.min(self.ui.pages(layout)-1);
                         if project.agents().agents().is_empty(){p.empty("No agents registered");p.text("Register a simulated agent to test assignment and recovery offline.");}
                         for agent in project.agents().agents().iter().skip(page*layout.rows).take(layout.rows) {
-                            p.heading(agent.name());
-                            p.text(format!("{:?} · {:?}",agent.role(),agent.status()));
-                            p.secondary(format!("{} · {:?}",agent.id(),agent.evidence()));
+                            let owner = project.tasks().iter().find(|t| project.agents().assignee(t.id()) == Some(agent.id())).map(|t|t.title()).unwrap_or("No assigned task");
+                            let kind = match agent.evidence() {
+                                rescue_core::agents::EvidenceSource::LocalSimulation => "Simulated",
+                                rescue_core::agents::EvidenceSource::Unverified => "Unverified provider record",
+                                rescue_core::agents::EvidenceSource::ProviderObservation => "Historical provider observation",
+                            };
+                            p.info(agent.name(),format!("{kind} · {:?}\n{owner}",agent.role()),format!("{:?}",agent.status()));
                         }
                         if page>0 {p.action("Previous page",Action::PreviousPage);}
                         if page+1<self.ui.pages(layout){p.action("Next page",Action::NextPage);}
@@ -606,22 +702,33 @@ impl Controller {
                         if let Some(task)=self.ui.current_task() {
                             p.subheading(task.title());
                             p.text(format!("{:?}  ·  {}",task.state(),task.id()));
-                            p.secondary(format!("Assignee: {}",project.agents().assignee(task.id()).unwrap_or("Unassigned")));
+                            p.secondary(format!("Assignee: {}",project.agents().assignee(task.id()).and_then(|id|project.agents().agent(id)).map(|a|a.name()).unwrap_or("Unassigned")));
                             p.secondary(format!("Dependencies: {}",if project.workflow().dependencies(task.id()).is_empty(){"None".into()}else{project.workflow().dependencies(task.id()).join(", ")}));
-                            p.metric("Progress (reported)",task.reported_progress().map(|v|format!("{v}%")).unwrap_or("—".into()));
+                            p.info("Reported progress", "Local estimate, not verified execution",task.reported_progress().map(|v|format!("{v}%")).unwrap_or("Not reported".into()));
                             if task.state()==TaskState::Pending {p.button("Rename task",Command::Screen(Screen::RenameTask));}
-                            for (action,label) in self.ui.details_actions().into_iter().flatten(){p.action(label,action);}
+                            for (action,label) in self.ui.details_actions().into_iter().flatten(){
+                                p.action(match label {
+                                    "ASSIGN SIM AGENT" => "Assign simulated agent",
+                                    "START SIMULATION" => "Start simulation",
+                                    "RESUME SIMULATION" => "Resume simulation",
+                                    "SIMULATE INTERRUPT" => "Simulate interruption",
+                                    "HANDOFF TO IDLE SIM" => "Handoff to idle simulator",
+                                    "MARK SIM COMPLETE" => "Mark simulation complete",
+                                    other => other
+                                },action);
+                            }
                             if task.state()==TaskState::Running && project.agents().assignee(task.id()).and_then(|id|project.agents().agent(id)).is_some_and(|a|matches!(a.kind(),AgentKind::Simulated)) {
                                 p.button("Report simulation progress",Command::Screen(Screen::Progress));
                             }
                             p.action("Save local checkpoint",Action::Checkpoint);
                             if let Some(r)=&self.ui.last_handoff {
                                 p.heading("Saved recovery handoff");
-                                p.text(format!("Revision {} · recipient {}",r.package.project_revision(),r.to_agent));
+                                p.info("Verified local receipt",format!("Revision {} → {} · from {} · to {}",r.package.project_revision(),r.result_revision,r.package.assignee().unwrap_or("Unassigned"),r.to_agent),"Saved");
                                 p.text(r.package.context().summary.clone());
                                 p.secondary(r.package.context().next_action.clone());
                             }
                             p.heading("Task history");
+                            if !project.workflow().events().iter().any(|e|e.task_id==task.id()) { p.secondary("No recorded events"); }
                             for event in project.workflow().events().iter().rev().filter(|event|event.task_id==task.id()).take(12) {
                                 p.event(task.title(),activity_label(&event.kind),format!("#{:03}",event.sequence));
                             }
@@ -646,6 +753,20 @@ impl Controller {
     }
 }
 
+fn task_detail(project: &Project, task: &rescue_core::Task) -> String {
+    let owner = project
+        .agents()
+        .assignee(task.id())
+        .and_then(|id| project.agents().agent(id))
+        .map(|a| a.name())
+        .unwrap_or("Unassigned");
+    let progress = task
+        .reported_progress()
+        .map(|v| format!(" · {v}% reported"))
+        .unwrap_or_default();
+    format!("{owner}{progress}")
+}
+
 fn activity_label(kind: &rescue_core::tasks::ActivityKind) -> String {
     use rescue_core::tasks::ActivityKind::*;
     match kind {
@@ -667,7 +788,7 @@ fn primary_action(cmd: &Command) -> bool {
             | Command::RenameTask
             | Command::SaveProgress
             | Command::Screen(Screen::NewProject | Screen::NewTask | Screen::NewAgent)
-            | Command::Action(Action::Start | Action::Assign | Action::Complete | Action::Handoff)
+            | Command::Action(Action::Start | Action::Assign | Action::Complete)
     )
 }
 #[cfg(target_os = "android")]
@@ -700,18 +821,65 @@ mod jni_bridge {
             .ok_or(jni::errors::Error::NullPtr("action counter overflow"))?;
         s.commands.clear();
         let title = env.new_string(p.title)?;
+        let key = env.new_string(s.controller.destination_key())?;
+        let revision = s
+            .controller
+            .ui
+            .project
+            .as_ref()
+            .map(|p| p.revision() as jlong)
+            .unwrap_or(-1);
         env.call_method(
             activity,
             jni_str!("beginScreen"),
-            jni_sig!("(ZLjava/lang/String;)V"),
+            jni_sig!("(ZLjava/lang/String;Ljava/lang/String;J)V"),
             &[
                 JValue::Bool(s.controller.dark()),
                 JValue::Object(title.as_ref()),
+                JValue::Object(key.as_ref()),
+                JValue::Long(revision),
             ],
         )?
         .v()?;
         for widget in p.widgets {
             match widget {
+                Widget::Step(title, detail, complete, active) => {
+                    let title = env.new_string(title)?;
+                    let detail = env.new_string(detail)?;
+                    env.call_method(
+                        activity,
+                        jni_str!("addStep"),
+                        jni_sig!("(Ljava/lang/String;Ljava/lang/String;ZZ)V"),
+                        &[
+                            JValue::Object(title.as_ref()),
+                            JValue::Object(detail.as_ref()),
+                            JValue::Bool(complete),
+                            JValue::Bool(active),
+                        ],
+                    )?
+                    .v()?;
+                    env.delete_local_ref(title);
+                    env.delete_local_ref(detail);
+                }
+                Widget::InfoRow(title, detail, badge) => {
+                    let title = env.new_string(title)?;
+                    let detail = env.new_string(detail)?;
+                    let badge = env.new_string(badge)?;
+                    env.call_method(
+                        activity,
+                        jni_str!("addInfoRow"),
+                        jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
+                        &[
+                            JValue::Object(title.as_ref()),
+                            JValue::Object(detail.as_ref()),
+                            JValue::Object(badge.as_ref()),
+                        ],
+                    )?
+                    .v()?;
+                    env.delete_local_ref(title);
+                    env.delete_local_ref(detail);
+                    env.delete_local_ref(badge);
+                }
                 Widget::Text(text, role) => {
                     let text = env.new_string(text)?;
                     env.call_method(
@@ -784,22 +952,6 @@ mod jni_bridge {
                     )?
                     .v()?;
                     env.delete_local_ref(label);
-                }
-                Widget::Metric(label, value) => {
-                    let label = env.new_string(label)?;
-                    let value = env.new_string(value)?;
-                    env.call_method(
-                        activity,
-                        jni_str!("addMetric"),
-                        jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"),
-                        &[
-                            JValue::Object(label.as_ref()),
-                            JValue::Object(value.as_ref()),
-                        ],
-                    )?
-                    .v()?;
-                    env.delete_local_ref(label);
-                    env.delete_local_ref(value);
                 }
                 Widget::Workload(counts) => {
                     let formatted = counts
@@ -1047,6 +1199,111 @@ mod tests {
         assert!(c.error.is_empty(), "{}", c.error);
     }
     #[test]
+    fn export_host_presentation_fixtures() {
+        fn escape(s: &str) -> String {
+            s.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+        }
+        fn dump(p: Presentation, name: &str, out: &mut String) {
+            use std::fmt::Write;
+            writeln!(out, "<section class=fixture><h2>{}</h2><article class=phone><header>╱ Agent Rescue</header><main>", escape(name)).unwrap();
+            if p.title != "Overview" {
+                writeln!(out, "<h1>{}</h1>", escape(p.title)).unwrap();
+            }
+            let mut nav = String::new();
+            for w in p.widgets {
+                match w {
+                    Widget::Text(t, role) => writeln!(out,"<div class='text role{}'>{}</div>",role,escape(&t)),
+                    Widget::Input{label,value,numeric:_} => writeln!(out,"<label>{}<input value=\"{}\" readonly></label>",escape(label),escape(&value)),
+                    Widget::Button(t, cmd) => writeln!(out,"<div class='button {}'>{}<span>→</span></div>",if primary_action(&cmd){"primary"}else{""},escape(&t)),
+                    Widget::Nav(t,_,selected) => writeln!(nav,"<span class='{}'>{}</span>",if selected{"selected"}else{""},escape(&t)),
+                    Widget::Row(t,d,b,_) => writeln!(out,"<div class=row><strong>{}</strong><small>{}</small><em>{}</em></div>",escape(&t),escape(&d),escape(&b)),
+                    Widget::InfoRow(t,d,b) => writeln!(out,"<div class='{}'><strong>{}</strong><small>{}</small><em>{}</em></div>",if d.starts_with("Workspace · revision "){"workspace"}else{"row"},escape(&t),escape(&d),escape(&b)),
+                    Widget::Workload(counts) => {
+                        let labels=["Pending","Running","Interrupted","Completed","Failed","Cancelled"];
+                        let visible=labels.iter().zip(counts).filter(|(_,n)|*n>0).map(|(l,n)|format!("{l} {n}")).collect::<Vec<_>>().join(" · ");
+                        writeln!(out,"<div class=row><strong>{} recorded tasks</strong><small>{}</small></div>",counts.iter().sum::<usize>(),escape(&visible))
+                    }
+                    Widget::Event(t,d,seq) => writeln!(out,"<div class=event><strong>{}</strong><small>{}</small><em>{}</em></div>",escape(&t),escape(&d),escape(&seq)),
+                    Widget::Toolbar(t,_) => { assert_eq!(t,"Settings"); Ok(()) },
+                    Widget::Step(t,d,done,active) => writeln!(out,"<div class='step {}'><strong>{}</strong><small>{}</small></div>",if done{"done"}else if active{"active"}else{""},escape(&t),escape(&d)),
+                }.unwrap();
+            }
+            writeln!(out, "</main><nav>{nav}</nav></article></section>").unwrap();
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        let mut out = String::new();
+        dump(c.presentation(), "Projects / first launch", &mut out);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        dump(c.presentation(), "Project creation", &mut out);
+        command(&mut c, Command::CreateProject, "Workshop");
+        dump(c.presentation(), "Overview / empty", &mut out);
+        command(&mut c, Command::Screen(Screen::NewAgent), "");
+        dump(c.presentation(), "Register agent", &mut out);
+        command(&mut c, Command::CreateAgent, "Alpha simulator");
+        command(&mut c, Command::Screen(Screen::NewAgent), "");
+        command(&mut c, Command::CreateAgent, "Beta simulator");
+        command(&mut c, Command::Action(Action::Navigate(Route::Agents)), "");
+        dump(c.presentation(), "Agents / populated", &mut out);
+        command(&mut c, Command::Action(Action::Navigate(Route::Tasks)), "");
+        dump(c.presentation(), "Tasks / empty", &mut out);
+        command(&mut c, Command::Screen(Screen::NewTask), "");
+        dump(c.presentation(), "New task", &mut out);
+        command(&mut c, Command::CreateTask, "Refine mesh importer");
+        command(&mut c, Command::Screen(Screen::NewTask), "");
+        command(&mut c, Command::CreateTask, "Validate export");
+        command(&mut c, Command::Action(Action::SelectTask(0)), "");
+        command(&mut c, Command::Screen(Screen::RenameTask), "");
+        dump(c.presentation(), "Rename task", &mut out);
+        command(&mut c, Command::Screen(Screen::Main), "");
+        command(&mut c, Command::Action(Action::Assign), "");
+        command(&mut c, Command::Action(Action::Start), "");
+        command(&mut c, Command::Screen(Screen::Progress), "");
+        dump(c.presentation(), "Report progress", &mut out);
+        command(&mut c, Command::SaveProgress, "40");
+        command(&mut c, Command::Action(Action::Interrupt), "");
+        dump(c.presentation(), "Interrupted task", &mut out);
+        command(
+            &mut c,
+            Command::Action(Action::Navigate(Route::Dashboard)),
+            "",
+        );
+        dump(c.presentation(), "Overview / recovery", &mut out);
+        command(&mut c, Command::Action(Action::Navigate(Route::Tasks)), "");
+        dump(c.presentation(), "Tasks / populated", &mut out);
+        command(&mut c, Command::Screen(Screen::Settings), "");
+        dump(c.presentation(), "Settings", &mut out);
+        assert!(out.contains("Refine mesh importer"));
+        assert!(out.contains("Recovery"));
+        if let Some(path) = std::env::var_os("AGENT_RESCUE_HOST_FIXTURES") {
+            std::fs::write(path, out).unwrap();
+        }
+    }
+    #[test]
+    fn destination_identity_distinguishes_details_and_projects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Fixture");
+        for title in ["First", "Second"] {
+            command(&mut c, Command::Screen(Screen::NewTask), "");
+            command(&mut c, Command::CreateTask, title);
+        }
+        command(&mut c, Command::Action(Action::SelectTask(0)), "");
+        let first = c.destination_key();
+        command(&mut c, Command::Action(Action::SelectTask(1)), "");
+        assert_ne!(first, c.destination_key());
+        let detail = c.destination_key();
+        command(&mut c, Command::Screen(Screen::Settings), "");
+        assert_ne!(detail, c.destination_key());
+        assert!(c.back());
+        assert_eq!(detail, c.destination_key());
+    }
+
+    #[test]
     fn settings_back_restores_workspace_and_route() {
         let root = tempfile::tempdir().unwrap();
         let mut c = Controller::new(root.path(), true);
@@ -1067,13 +1324,35 @@ mod tests {
         command(&mut c, Command::Screen(Screen::NewProject), "");
         command(&mut c, Command::CreateProject, "Workbench");
         let p = c.presentation();
+        assert!(p.widgets.iter().any(
+            |w| matches!(w,Widget::Step(title,_,false,true) if title=="Register simulated agent")
+        ));
+        assert!(!p.widgets.iter().any(|w| matches!(w, Widget::Workload(_))));
+        assert_eq!(
+            p.widgets
+                .iter()
+                .filter(|w| matches!(w, Widget::Step(_, _, _, true)))
+                .count(),
+            1
+        );
         assert!(
             p.widgets
                 .iter()
-                .any(|w| matches!(w,Widget::Workload(counts) if counts==&[0,0,0,0,0,0]))
+                .any(|w| matches!(w, Widget::Button(_, Command::Screen(Screen::NewAgent))))
         );
         command(&mut c, Command::Screen(Screen::NewAgent), "");
         command(&mut c, Command::CreateAgent, "Debugger");
+        let next = c.presentation();
+        assert!(
+            next.widgets
+                .iter()
+                .any(|w| matches!(w, Widget::Step(title,_,false,true) if title=="Create a task"))
+        );
+        assert!(
+            next.widgets
+                .iter()
+                .any(|w| matches!(w, Widget::Button(_, Command::Screen(Screen::NewTask))))
+        );
         command(&mut c, Command::Action(Action::Navigate(Route::Tasks)), "");
         command(&mut c, Command::Screen(Screen::NewTask), "");
         command(&mut c, Command::CreateTask, "Recover a build");
@@ -1105,7 +1384,7 @@ mod tests {
             empty
                 .widgets
                 .iter()
-                .any(|w| matches!(w, Widget::Text(t, 3) if t.contains("No projects")))
+                .any(|w| matches!(w, Widget::Text(t, 3) if t.contains("Your first workspace")))
         );
         assert!(
             empty
@@ -1125,20 +1404,21 @@ mod tests {
             4
         );
         assert!(
-            dashboard.widgets.iter().any(
-                |w| matches!(w,Widget::Metric(label,value) if label=="Open tasks" && value=="0")
-            )
+            dashboard
+                .widgets
+                .iter()
+                .any(|w| matches!(w,Widget::Step(title,_,true,false) if title=="Create workspace"))
         );
         assert!(
             dashboard
                 .widgets
                 .iter()
-                .any(|w| matches!(w,Widget::Text(t,_) if t.contains("No live providers")))
+                .any(|w| matches!(w,Widget::InfoRow(_,t,_) if t.contains("No live providers")))
         );
         command(&mut c, Command::Action(Action::Navigate(Route::Tasks)), "");
         command(&mut c, Command::Screen(Screen::NewTask), "");
         command(&mut c, Command::CreateTask, "Inspect build");
-        assert!(c.presentation().widgets.iter().any(|w|matches!(w,Widget::Row(title,detail,badge,Command::Action(Action::SelectTask(0))) if title=="Inspect build" && detail.contains("Pending") && badge=="task-1")));
+        assert!(c.presentation().widgets.iter().any(|w|matches!(w,Widget::Row(title,detail,badge,Command::Action(Action::SelectTask(0))) if title=="Inspect build" && detail.contains("Unassigned") && badge=="Pending")));
     }
     #[cfg(unix)]
     #[test]
@@ -1220,7 +1500,7 @@ mod tests {
         assert!(p.widgets.iter().any(|w| matches!(
             w,
             Widget::Input {
-                label: "Task title (up to 512 UTF-8 bytes)",
+                label: "Task title",
                 numeric: false,
                 ..
             }
@@ -1236,11 +1516,12 @@ mod tests {
                     assert!(!label.is_empty());
                 }
                 Widget::Nav(..)
-                | Widget::Metric(..)
                 | Widget::Row(..)
                 | Widget::Workload(..)
                 | Widget::Event(..)
-                | Widget::Toolbar(..) => {
+                | Widget::Toolbar(..)
+                | Widget::Step(..)
+                | Widget::InfoRow(..) => {
                     panic!("unexpected form widget")
                 }
                 Widget::Button(label, cmd) => {

@@ -56,3 +56,13 @@
 - No Android emulator or physical device available; native layout and animation
   appearance/smoothness remain unverified on a phone. JVM cases exercise layout
   policy only, not actual View measurement.
+
+## QA11 — Continuity Console, research-first overhaul
+- Owner QA10 phone screenshot confirms app opened, workspace created, and rejected empty overview visual design; not full workflow acceptance.
+- Six specialist first research wave, then implementation and independent review. Research inventory 28 screen/function references, 6 direct reference screenshot compositions observed. Three browser mockups and selected populated concept inspected.
+- 122 locked Rust test entries passed, zero failures/skips; host Clippy, formatting, ARM64 Android Clippy passed. New tests distinguish actual destination/entity identity and generate fixture presentations. Empty overview tests verify one relevant next step and no empty task chart.
+- JVM policy cases: 53 layout + 36 motion, both pass. Compile using Android project root:
+  `javac -d /tmp/rescue-policy android/src/dev/agentrescue/mobile/{LayoutPolicy,MotionPolicy}.java android/tests/{LayoutPolicyTest,MotionPolicyTest}.java`; run both main test classes.
+- Host presentation QA: `AGENT_RESCUE_HOST_FIXTURES=/tmp/fixtures.html cargo test --locked -p rescue-android export_host_presentation_fixtures`; concatenate `docs/concepts/host-preview-shell.html`, fixture HTML and closing div, open in Chromium. 13 separate real controller-derived fixture screens at 360px, no horizontal overflow in host preview. Two long views scroll. This is a browser approximation, neither native UI screenshots nor Android runtime interaction.
+- QA11 signed ARM64 debug APK, v2/v3, alignment/CRC/launcher/exact payload verification passed via build script. Package dev.agentrescue.mobile.qa11, version 11/0.1.10, 2,318,933 bytes. SHA256 3fa56b1542fa14bc6aa463fae89b3a96ebbead312b979ac9f2180941e3ed99be. Independent signing track preserves QA10 without uninstall.
+- Actual Android visual/motion/IME/TalkBack and performance acceptance pending; no available native runtime or physical-device access. No 90/100 score asserted. No real provider execution.
