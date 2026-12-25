@@ -1,0 +1,386 @@
+pub mod agents;
+pub mod memory;
+pub mod tasks;
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+use thiserror::Error;
+
+pub const SCHEMA_VERSION: u32 = 1;
+const SCHEMA: u32 = SCHEMA_VERSION;
+const MAX_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_TASKS: usize = 4096;
+
+#[derive(Debug, Error)]
+pub enum RescueError {
+    #[error("invalid state: {0}")]
+    Invalid(&'static str),
+    #[error("revision conflict: expected {expected:?}, found {actual:?}")]
+    Conflict {
+        expected: Option<u64>,
+        actual: Option<u64>,
+    },
+    #[error("checkpoint checksum mismatch")]
+    Integrity,
+    #[error("I/O: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON: {0}")]
+    Json(#[from] serde_json::Error),
+}
+pub type Result<T> = std::result::Result<T, RescueError>;
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    Pending,
+    Running,
+    Interrupted,
+    Completed,
+    Failed,
+    Cancelled,
+}
+impl TaskState {
+    fn can_transition(self, next: Self) -> bool {
+        use TaskState::*;
+        matches!(
+            (self, next),
+            (Pending, Running | Cancelled)
+                | (Running, Interrupted | Completed | Failed | Cancelled)
+                | (Interrupted, Running | Cancelled)
+                | (Failed, Pending)
+        )
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Task {
+    id: String,
+    title: String,
+    state: TaskState,
+}
+impl Task {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+    pub fn state(&self) -> TaskState {
+        self.state
+    }
+}
+/// Use project mutation methods, never deserialize a writable Project from external input.
+/// ```compile_fail
+/// let _: rescue_core::Project = serde_json::from_str("{}").unwrap();
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Project {
+    schema: u32,
+    id: String,
+    title: String,
+    revision: u64,
+    tasks: Vec<Task>,
+    #[serde(skip_serializing_if = "agents::AgentRegistry::is_empty")]
+    agents: agents::AgentRegistry,
+    #[serde(skip_serializing_if = "tasks::TaskWorkflow::is_empty")]
+    workflow: tasks::TaskWorkflow,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProject {
+    schema: u32,
+    id: String,
+    title: String,
+    revision: u64,
+    tasks: Vec<Task>,
+    #[serde(default)]
+    agents: agents::AgentRegistry,
+    #[serde(default)]
+    workflow: tasks::TaskWorkflow,
+}
+impl From<RawProject> for Project {
+    fn from(p: RawProject) -> Self {
+        Self {
+            schema: p.schema,
+            id: p.id,
+            title: p.title,
+            revision: p.revision,
+            tasks: p.tasks,
+            agents: p.agents,
+            workflow: p.workflow,
+        }
+    }
+}
+fn validate_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    {
+        return Err(RescueError::Invalid("identifier"));
+    }
+    Ok(())
+}
+fn validate_title(title: &str) -> Result<()> {
+    if title.trim().is_empty() || title.len() > 512 || title.chars().any(|c| c.is_control()) {
+        return Err(RescueError::Invalid("title"));
+    }
+    Ok(())
+}
+impl Project {
+    pub fn new(id: &str, title: &str) -> Result<Self> {
+        validate_id(id)?;
+        validate_title(title)?;
+        Ok(Self {
+            schema: SCHEMA,
+            id: id.into(),
+            title: title.into(),
+            revision: 0,
+            tasks: vec![],
+            agents: Default::default(),
+            workflow: Default::default(),
+        })
+    }
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn tasks(&self) -> &[Task] {
+        &self.tasks
+    }
+    pub fn add_task(&mut self, id: &str, title: &str) -> Result<()> {
+        validate_id(id)?;
+        validate_title(title)?;
+        if self.tasks.len() >= MAX_TASKS || self.tasks.iter().any(|t| t.id == id) {
+            return Err(RescueError::Invalid("duplicate task or task limit"));
+        }
+        self.workflow.record_created(id)?;
+        self.tasks.push(Task {
+            id: id.into(),
+            title: title.into(),
+            state: TaskState::Pending,
+        });
+        Ok(())
+    }
+    pub fn transition(&mut self, id: &str, next: TaskState) -> Result<()> {
+        self.workflow.check_transition(&self.tasks, id, next)?;
+        let task = self
+            .tasks
+            .iter_mut()
+            .find(|t| t.id == id)
+            .ok_or(RescueError::Invalid("unknown task"))?;
+        if !task.state.can_transition(next) {
+            return Err(RescueError::Invalid("task transition"));
+        }
+        self.workflow.record_transition(id, task.state, next)?;
+        task.state = next;
+        Ok(())
+    }
+    pub fn workflow(&self) -> &tasks::TaskWorkflow {
+        &self.workflow
+    }
+    pub fn set_dependencies(&mut self, id: &str, deps: &[String]) -> Result<()> {
+        self.workflow.set_dependencies(&self.tasks, id, deps)
+    }
+    pub fn agents(&self) -> &agents::AgentRegistry {
+        &self.agents
+    }
+    pub fn register_agent(
+        &mut self,
+        id: &str,
+        name: &str,
+        role: agents::AgentRole,
+        kind: agents::AgentKind,
+    ) -> Result<()> {
+        self.agents.register(id, name, role, kind)
+    }
+    pub fn assign(&mut self, id: &str, agent: &str) -> Result<()> {
+        let t = self
+            .tasks
+            .iter()
+            .find(|t| t.id == id)
+            .ok_or(RescueError::Invalid("unknown task"))?;
+        self.agents.assign(t, agent)
+    }
+    pub fn handoff_stopped(&mut self, id: &str, from: &str, to: &str) -> Result<()> {
+        let t = self
+            .tasks
+            .iter()
+            .find(|t| t.id == id)
+            .ok_or(RescueError::Invalid("unknown task"))?;
+        self.agents.handoff(t, from, to)
+    }
+    pub fn release_stopped(&mut self, id: &str, agent: &str) -> Result<()> {
+        let t = self
+            .tasks
+            .iter()
+            .find(|t| t.id == id)
+            .ok_or(RescueError::Invalid("unknown task"))?;
+        self.agents.release(t, agent)
+    }
+    pub fn record_simulated_status(&mut self, id: &str, status: agents::AgentStatus) -> Result<()> {
+        self.agents
+            .record_status(id, status, agents::EvidenceSource::LocalSimulation)
+    }
+    fn validate(&self) -> Result<()> {
+        if self.schema != SCHEMA || self.tasks.len() > MAX_TASKS {
+            return Err(RescueError::Invalid("schema or task limit"));
+        }
+        validate_id(&self.id)?;
+        validate_title(&self.title)?;
+        let mut seen = std::collections::HashSet::new();
+        for t in &self.tasks {
+            validate_id(&t.id)?;
+            validate_title(&t.title)?;
+            if !seen.insert(&t.id) {
+                return Err(RescueError::Invalid("duplicate task"));
+            }
+        }
+        self.agents.validate_against(self)?;
+        self.workflow.validate(&self.tasks)?;
+        Ok(())
+    }
+}
+#[derive(Serialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    checksum: String,
+    project: Project,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEnvelope {
+    checksum: String,
+    project: RawProject,
+}
+
+/// Files belong in a trusted, app-private directory, not a shared/synced vault.
+pub struct Store {
+    root: PathBuf,
+}
+impl Store {
+    pub fn new(root: impl AsRef<Path>) -> Self {
+        Self {
+            root: root.as_ref().into(),
+        }
+    }
+    fn path(&self, id: &str) -> Result<PathBuf> {
+        validate_id(id)?;
+        Ok(self.root.join(format!("{id}.json")))
+    }
+    fn lock(&self) -> Result<File> {
+        fs::create_dir_all(&self.root)?;
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        let f = open_regular(&mut opts, &self.root.join(".state.lock"))?;
+        FileExt::lock_exclusive(&f)?;
+        Ok(f)
+    }
+    fn load_unlocked(&self, id: &str) -> Result<Project> {
+        let f = open_regular(OpenOptions::new().read(true), &self.path(id)?)?;
+        let mut bytes = Vec::new();
+        f.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err(RescueError::Invalid("checkpoint exceeds limit"));
+        }
+        let e: RawEnvelope = serde_json::from_slice(&bytes)?;
+        let project: Project = e.project.into();
+        let raw = serde_json::to_vec(&project)?;
+        if blake3::hash(&raw).to_hex().as_str() != e.checksum {
+            return Err(RescueError::Integrity);
+        }
+        project.validate()?;
+        if project.id != id || project.revision == 0 {
+            return Err(RescueError::Invalid("checkpoint identity"));
+        }
+        Ok(project)
+    }
+    pub fn load(&self, id: &str) -> Result<Project> {
+        let _lock = self.lock()?;
+        self.load_unlocked(id)
+    }
+    fn save_unlocked(&self, p: &Project, expected: Option<u64>) -> Result<Project> {
+        p.validate()?;
+        let old = match self.load_unlocked(&p.id) {
+            Ok(x) => Some(x.revision),
+            Err(RescueError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if old != expected || p.revision != expected.unwrap_or(0) {
+            return Err(RescueError::Conflict {
+                expected,
+                actual: old,
+            });
+        }
+        let mut next = p.clone();
+        next.revision = old
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(RescueError::Invalid("revision overflow"))?;
+        let checksum = blake3::hash(&serde_json::to_vec(&next)?)
+            .to_hex()
+            .to_string();
+        let raw = serde_json::to_vec(&Envelope {
+            checksum,
+            project: next.clone(),
+        })?;
+        if raw.len() as u64 > MAX_BYTES {
+            return Err(RescueError::Invalid("checkpoint exceeds limit"));
+        }
+        let mut tmp = tempfile::NamedTempFile::new_in(&self.root)?;
+        tmp.write_all(&raw)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(self.path(&p.id)?).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        File::open(&self.root)?.sync_all()?;
+        Ok(next)
+    }
+    pub fn save(&self, p: &Project, expected: Option<u64>) -> Result<Project> {
+        let _lock = self.lock()?;
+        self.save_unlocked(p, expected)
+    }
+    /// Caller must first establish that active execution has stopped. Never auto-resume commands.
+    pub fn recover(&self, id: &str) -> Result<Project> {
+        let _lock = self.lock()?;
+        let mut p = self.load_unlocked(id)?;
+        let mut changed = false;
+        for t in &mut p.tasks {
+            if t.state == TaskState::Running {
+                p.workflow
+                    .record_transition(&t.id, t.state, TaskState::Interrupted)?;
+                t.state = TaskState::Interrupted;
+                changed = true;
+            }
+        }
+        changed |= p.agents.mark_interrupted();
+        if changed {
+            self.save_unlocked(&p, Some(p.revision))
+        } else {
+            Ok(p)
+        }
+    }
+}
+
+fn open_regular(opts: &mut OpenOptions, path: &Path) -> Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .mode(0o600);
+    }
+    let f = opts.open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(RescueError::Invalid("expected regular file"));
+    }
+    Ok(f)
+}

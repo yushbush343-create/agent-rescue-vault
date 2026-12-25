@@ -9,4 +9,5 @@ Android-first AI development command center. All first-party application code in
 - [[Project and Memory]]
 - [[Architecture]]
 - [[Roadmap]]
-
+- [[Master Development Prompt]]
+- [[Project Status]]
