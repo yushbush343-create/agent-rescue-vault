@@ -1,0 +1,15 @@
+# Project Status
+## 2026-12-25 — Phase 1, six-agent wave
+**0/10 phases accepted; foundation partial.** The user requested code and notes in this repository; Rust code lives in `app/`. No generated APK or dependency folders committed.
+
+- Research: evaluated eframe/winit, Slint and Dioxus; a small Rust NativeActivity preview is viable first.
+- Agent data: eight roles/statuses; explicitly simulated, unverified provider registration; one-owner assignment and stopped handoff.
+- Task data: dependency-cycle checks, legal transitions, bounded activity history.
+- Memory: read-only bounded Markdown search and wiki-link resolution, not live Git sync yet.
+- Android UI: event-driven dashboard, Tasks/About, local project create and reopen.
+- Independent QA: reproduced then fixed symlink/FIFO bugs; immutable loading API and stale-revision protection.
+- Verification: 44 host test entries (including compile-fail and FIFO helper), no failures; host Clippy; native ARM64 build and Android Clippy; SDK 35 signed debug APK verified. No phone runtime test.
+- QA1 SHA256: d70aeea811dd912fc0fc5c1475abd75a098ff53c4cc8da3ca1708714714eb611.
+- Limits: no remote agents, no automated execution, no distributed leases. JSON checksum detects corruption, not authentication. Real phone testing pending. Local database and richer UI pending.
+
+Next: implement local database and real editable task/agent workflows, then checkpoint/handoff UI. See [[Roadmap]] and [[Master Development Prompt]].

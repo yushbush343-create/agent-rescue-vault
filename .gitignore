@@ -1,0 +1,10 @@
+# vault-local settings and untracked plugin configuration
+.obsidian/
+# app builds and secret-bearing files
+app/target/
+*.apk
+*.aab
+*.jks
+*.keystore
+.env
+.env.*

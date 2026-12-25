@@ -1,0 +1,27 @@
+[package]
+name = "rescue-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rescue-core = { path = "../rescue-core" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+ndk = { version = "0.9", features = ["nativewindow", "api-level-26"] }
+log = "0.4"
+android_logger = "0.15"
+
+[package.metadata.android]
+package = "dev.agentrescue.mobile"
+label = "Agent Rescue"
+build_targets = ["aarch64-linux-android"]
+min_sdk_version = 26
+target_sdk_version = 35
+
+[dev-dependencies]
+tempfile.workspace = true

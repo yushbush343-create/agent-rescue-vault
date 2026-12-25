@@ -1,4 +1,31 @@
 # Roadmap
+The master development prompt supersedes the early 20-phase grouping. The prior checklist is retained below for traceability, not a second completion counter.
+
+- [ ] Phase 1 — Foundation (in progress)
+- [ ] Phase 2 — Task management
+- [ ] Phase 3 — Rescue engine
+- [ ] Phase 4 — Obsidian memory
+- [ ] Phase 5 — Agent connectivity
+- [ ] Phase 6 — Collaboration
+- [ ] Phase 7 — MCP
+- [ ] Phase 8 — Execution environments
+- [ ] Phase 9 — Self-inspection
+- [ ] Phase 10 — Production readiness
+
+## Phase 1 checkpoint
+- [x] Audit existing knowledge map
+- [x] Reconcile architecture and source location (owner chose `app/` in this repo)
+- [x] Select Rust-native bootstrap; compare future UI candidates
+- [x] Rust workspace, offline state, validated task and agent models
+- [x] Minimal native dashboard and navigation; ARM64 cross-build and signed debug APK
+- [x] Host regression and security tests
+- [ ] Local database beyond the initial JSON checkpoint
+- [ ] Complete accessible dashboard and task-entry interaction
+- [ ] First physical Android launch and workflow verification
+
+See [[Master Development Prompt]], [[Project Status]], [[Architecture]].
+
+## Original roadmap (historical grouping)
 Preliminary estimate: MVP 1–2 weeks; advanced platform 2–4+ months, subject to integrations and testing.
 
 - [ ] Phase 1 — Rust architecture and Android foundation

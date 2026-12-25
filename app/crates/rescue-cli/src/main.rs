@@ -1,0 +1,55 @@
+use rescue_core::{Project, Store, TaskState};
+use std::path::PathBuf;
+fn usage() -> &'static str {
+    "usage: rescue-cli <store-dir> <new ID TITLE | add ID TASK TITLE | transition ID TASK STATE | show ID | recover-stopped ID>"
+}
+fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let [root, command, rest @ ..] = args else {
+        return Err(usage().into());
+    };
+    let store = Store::new(PathBuf::from(root));
+    let project = match (command.as_str(), rest) {
+        ("new", [id, title]) => store.save(&Project::new(id, title)?, None)?,
+        ("add", [id, task, title]) => {
+            let mut p = store.load(id)?;
+            p.add_task(task, title)?;
+            store.save(&p, Some(p.revision()))?
+        }
+        ("transition", [id, task, state]) => {
+            let mut p = store.load(id)?;
+            let next = match state.as_str() {
+                "running" => TaskState::Running,
+                "interrupted" => TaskState::Interrupted,
+                "completed" => TaskState::Completed,
+                "failed" => TaskState::Failed,
+                "cancelled" => TaskState::Cancelled,
+                "pending" => TaskState::Pending,
+                _ => return Err("unknown state".into()),
+            };
+            p.transition(task, next)?;
+            store.save(&p, Some(p.revision()))?
+        }
+        ("show", [id]) => store.load(id)?,
+        ("recover-stopped", [id]) => store.recover(id)?,
+        _ => return Err(usage().into()),
+    };
+    println!(
+        "{} ({}), revision {}",
+        project.title(),
+        project.id(),
+        project.revision()
+    );
+    for t in project.tasks() {
+        println!("- {}: {} [{:?}]", t.id(), t.title(), t.state());
+    }
+    Ok(())
+}
+fn main() -> std::process::ExitCode {
+    match run(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
