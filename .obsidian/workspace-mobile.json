@@ -11,10 +11,17 @@
             "id": "8ba15ff428125a57",
             "type": "leaf",
             "state": {
-              "type": "graph",
-              "state": {},
-              "icon": "lucide-git-fork",
-              "title": "Graph view"
+              "type": "markdown",
+              "state": {
+                "file": "Project Status.md",
+                "mode": "source",
+                "source": false,
+                "backlinks": null,
+                "propertiesDisplay": null,
+                "inlineTitle": null
+              },
+              "icon": "lucide-file",
+              "title": "Project Status"
             }
           }
         ]
@@ -171,6 +178,22 @@
   },
   "active": "8ba15ff428125a57",
   "lastOpenFiles": [
+    "app/crates/rescue-core/tests/state.rs",
+    "app/crates/rescue-core/tests/security.rs",
+    "app/crates/rescue-core/src/tasks.rs",
+    "app/crates/rescue-core/src/memory.rs",
+    "app/crates/rescue-core/src/lib.rs",
+    "app/crates/rescue-core/src/agents.rs",
+    "app/crates/rescue-cli/src/main.rs",
+    "app/crates/rescue-android/src/ui.rs",
+    "app/crates/rescue-android/src/lib.rs",
+    "app/crates/rescue-core/tests",
+    "app/crates/rescue-core/src",
+    "app/docs/TEST-RESULTS.md",
+    "app/docs/ARCHITECTURE.md",
+    "app/README.md",
+    "Project Status.md",
+    "Master Development Prompt.md",
     "Project and Memory.md",
     "README.md",
     "Roadmap.md",
@@ -187,7 +210,6 @@
     "Agent-Rescue/Roadmap.md",
     "Agent-Rescue/Computing and Vision.md",
     "Agent-Rescue/Architecture.md",
-    "Agent-Rescue/Collaboration.md",
-    "Agent-Rescue"
+    "Agent-Rescue/Collaboration.md"
   ]
 }
