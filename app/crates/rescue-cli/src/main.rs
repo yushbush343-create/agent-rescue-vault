@@ -1,7 +1,8 @@
+use rescue_core::memory_export::{render_task_history, write_new_markdown};
 use rescue_core::{Project, TaskState, database::DatabaseStore as Store};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 fn usage() -> &'static str {
-    "usage: rescue-cli <store-dir> <new ID TITLE | add ID TASK TITLE | transition ID TASK STATE | show ID | recover-stopped ID>"
+    "usage: rescue-cli <store-dir> <new ID TITLE | add ID TASK TITLE | transition ID TASK STATE | show ID | recover-stopped ID | preview-history ID | export-history ID VAULT FILENAME DIGEST>"
 }
 fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let [root, command, rest @ ..] = args else {
@@ -9,6 +10,24 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     };
     let store = Store::new(PathBuf::from(root));
     let project = match (command.as_str(), rest) {
+        ("preview-history", [id]) => {
+            let doc = render_task_history(&store.load(id)?)?;
+            println!(
+                "Review digest: {}\n{}",
+                blake3::hash(doc.as_str().as_bytes()),
+                doc.as_str()
+            );
+            return Ok(());
+        }
+        ("export-history", [id, vault, filename, digest]) => {
+            let doc = render_task_history(&store.load(id)?)?;
+            if blake3::hash(doc.as_str().as_bytes()).to_hex().as_str() != digest {
+                return Err("preview changed or digest incorrect; review again".into());
+            }
+            let path = write_new_markdown(Path::new(vault), filename, &doc)?;
+            println!("Saved reviewed snapshot: {}", path.display());
+            return Ok(());
+        }
         ("new", [id, title]) => store.save(&Project::new(id, title)?, None)?,
         ("add", [id, task, title]) => {
             let mut p = store.load(id)?;

@@ -29,3 +29,6 @@ Next: test physical QA2, add durable handoff artifact and text input access. Pre
 ## Durable handoff checkpoint
 Follow-up integration: schema 2 upgrades schema 1 transactionally. A simulated handoff now saves the bounded recovery package, exact source snapshot and new owner in one SQLite transaction. Reopening reads a validated receipt; stale revisions cannot transfer again. History capped at 128 records per project. Actual UI touch-model test checks stored receipt after handoff. 76 host test entries, zero failures; ARM64 build and Clippy pass. QA3 debug APK SHA256 7b00b3dff84c1efb047541ce586e990fd99d4e84587ca3d911b821444efeaa7c.
 No physical-device test or actual agent execution. User-authored context and accessible input remain open, as does Android vault sync. Next: richer text/IME UI and reviewed export.
+
+## Reviewed desktop vault export
+The CLI now previews metadata-only task history and requires the exact BLAKE3 digest of the preview to write a new Markdown note to an existing, user-selected vault directory. Wrong or stale digests and existing destinations are rejected; no Git operation or network publication is performed. Regression: 77 host test entries, zero failures; host Clippy passes. Android file picker, synchronization and automatic conflict recovery remain open. QA3 is unchanged.

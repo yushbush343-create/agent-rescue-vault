@@ -27,3 +27,14 @@ No emulator or physical phone run has occurred. Native bitmap text is temporary 
 not a claim of accessibility. The checksum detects corruption, not adversarial modification.
 Caller must establish that execution is stopped before recovery/handoff; ownership is
 local, not an external worker lease. Provider observations are not connected yet.
+
+## Reviewed offline Obsidian export (desktop CLI)
+With an existing user-selected vault directory:
+```sh
+cargo run --locked -p rescue-cli -- /path/to/store preview-history project-id
+cargo run --locked -p rescue-cli -- /path/to/store export-history project-id /path/to/vault History.md REVIEW_DIGEST
+```
+Read the preview first and substitute its displayed digest. A changed snapshot or
+wrong digest rejects the export, as does an existing destination. The export
+omits free-form titles and recovery payloads; inspect identifiers before sharing.
+This is a local file write, not automatic Git synchronization or proof of human review.
