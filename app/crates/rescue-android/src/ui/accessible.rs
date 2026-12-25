@@ -45,6 +45,9 @@ enum Widget {
     Nav(String, Command, bool),
     Metric(String, String),
     Row(String, String, String, Command),
+    Workload([usize; 6]),
+    Event(String, String, String),
+    Toolbar(String, Command),
 }
 #[derive(Clone, Debug)]
 struct Presentation {
@@ -57,6 +60,21 @@ impl Presentation {
             title,
             widgets: vec![],
         }
+    }
+    fn workload(&mut self, counts: [usize; 6]) {
+        self.widgets.push(Widget::Workload(counts));
+    }
+    fn event(
+        &mut self,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        sequence: impl Into<String>,
+    ) {
+        self.widgets
+            .push(Widget::Event(title.into(), detail.into(), sequence.into()));
+    }
+    fn toolbar(&mut self, label: impl Into<String>, cmd: Command) {
+        self.widgets.push(Widget::Toolbar(label.into(), cmd));
     }
     fn text(&mut self, text: impl Into<String>) {
         self.widgets.push(Widget::Text(text.into(), 0));
@@ -399,7 +417,8 @@ impl Controller {
         }
         match self.screen {
             Screen::Projects => {
-                p.secondary("Your local workspaces");
+                p.secondary("WORKSPACES  /  PRIVATE DEVICE STORAGE");
+                p.toolbar("Settings", Command::Screen(Screen::Settings));
                 match &self.catalog {
                     Some(catalog) => {
                         let pages = catalog.projects.len().div_ceil(10).max(1);
@@ -503,7 +522,8 @@ impl Controller {
                     p.button("Projects", Command::Screen(Screen::Projects));
                     return p;
                 };
-                p.secondary(format!("Workspace / {}", project.title()));
+                p.secondary(format!("WORKSPACE  /  {}", project.title()));
+                p.toolbar("Settings", Command::Screen(Screen::Settings));
                 p.secondary(match self.ui.status {
                     "LOCAL CHECKPOINT SAVED" | "LOCAL CHECKPOINT LOADED" => {
                         format!("Saved locally · revision {}", project.revision())
@@ -512,9 +532,17 @@ impl Controller {
                 });
                 match self.ui.route {
                     Route::Dashboard=>{
-                        p.heading("Work in progress");
+                        p.heading("Mission status");
+                        let interrupted=project.tasks().iter().enumerate().filter(|(_,t)|t.state()==TaskState::Interrupted).count();
+                        if interrupted>0 {
+                            p.empty(format!("{interrupted} task{} need recovery",if interrupted==1{""}else{"s"}));
+                            for (index,task) in project.tasks().iter().enumerate().filter(|(_,t)|t.state()==TaskState::Interrupted).take(3) {
+                                p.row(task.title(),"Interrupted · review and resume","Recovery",Command::Action(Action::SelectTask(index)));
+                            }
+                        }
                         match dashboard::summarize(project) {
                             Ok(s)=>{
+                                p.workload([s.tasks.pending,s.tasks.running,s.tasks.interrupted,s.tasks.completed,s.tasks.failed,s.tasks.cancelled]);
                                 p.metric("Open tasks", (s.tasks.pending+s.tasks.running+s.tasks.interrupted).to_string());
                                 p.metric("Completed",s.tasks.completed.to_string());
                                 p.metric("Simulated agents",s.agents.simulated.to_string());
@@ -527,13 +555,13 @@ impl Controller {
                             Err(e)=>p.text(format!("Dashboard unavailable: {e}")),
                         }
                         p.button("New task",Command::Screen(Screen::NewTask));
-                        p.heading("Connectivity");
+                        p.heading("Environment");
                         p.text("No live providers connected. Agent activity is simulated locally.");
                         p.heading("Recent activity");
                         if project.workflow().events().is_empty(){p.secondary("No activity yet");}
                         for event in project.workflow().events().iter().rev().take(6) {
                             let title=project.tasks().iter().find(|t|t.id()==event.task_id).map(|t|t.title()).unwrap_or(&event.task_id);
-                            p.secondary(format!("{} · {}",title,activity_label(&event.kind)));
+                            p.event(title,activity_label(&event.kind),format!("#{:03}",event.sequence));
                         }
                     }
                     Route::Tasks=>{
@@ -583,7 +611,7 @@ impl Controller {
                             }
                             p.heading("Task history");
                             for event in project.workflow().events().iter().rev().filter(|event|event.task_id==task.id()).take(12) {
-                                p.secondary(activity_label(&event.kind));
+                                p.event(task.title(),activity_label(&event.kind),format!("#{:03}",event.sequence));
                             }
                         }else{p.text("Task unavailable");}
                     }
@@ -760,6 +788,57 @@ mod jni_bridge {
                     .v()?;
                     env.delete_local_ref(label);
                     env.delete_local_ref(value);
+                }
+                Widget::Workload(counts) => {
+                    let formatted = counts
+                        .iter()
+                        .map(|count| count.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let value = env.new_string(formatted)?;
+                    env.call_method(
+                        activity,
+                        jni_str!("addWorkload"),
+                        jni_sig!("(Ljava/lang/String;)V"),
+                        &[JValue::Object(value.as_ref())],
+                    )?
+                    .v()?;
+                    env.delete_local_ref(value);
+                }
+                Widget::Event(title, detail, sequence) => {
+                    let title = env.new_string(title)?;
+                    let detail = env.new_string(detail)?;
+                    let sequence = env.new_string(sequence)?;
+                    env.call_method(
+                        activity,
+                        jni_str!("addEvent"),
+                        jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
+                        &[
+                            JValue::Object(title.as_ref()),
+                            JValue::Object(detail.as_ref()),
+                            JValue::Object(sequence.as_ref()),
+                        ],
+                    )?
+                    .v()?;
+                    env.delete_local_ref(title);
+                    env.delete_local_ref(detail);
+                    env.delete_local_ref(sequence);
+                }
+                Widget::Toolbar(label, cmd) => {
+                    let index = s
+                        .first_action
+                        .checked_add(s.commands.len() as jint)
+                        .ok_or(jni::errors::Error::NullPtr("action counter overflow"))?;
+                    s.commands.push(cmd);
+                    let label = env.new_string(label)?;
+                    env.call_method(
+                        activity,
+                        jni_str!("addToolbarAction"),
+                        jni_sig!("(ILjava/lang/String;)V"),
+                        &[JValue::Int(index), JValue::Object(label.as_ref())],
+                    )?
+                    .v()?;
+                    env.delete_local_ref(label);
                 }
                 Widget::Row(title, detail, badge, cmd) => {
                     let index = s
@@ -954,6 +1033,42 @@ mod tests {
         assert!(c.error.is_empty(), "{}", c.error);
     }
     #[test]
+    fn rescue_overview_uses_actual_counters_and_prioritizes_interrupted_tasks() {
+        let root = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(root.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Workbench");
+        let p = c.presentation();
+        assert!(
+            p.widgets
+                .iter()
+                .any(|w| matches!(w,Widget::Workload(counts) if counts==&[0,0,0,0,0,0]))
+        );
+        command(&mut c, Command::Screen(Screen::NewAgent), "");
+        command(&mut c, Command::CreateAgent, "Debugger");
+        command(&mut c, Command::Action(Action::Navigate(Route::Tasks)), "");
+        command(&mut c, Command::Screen(Screen::NewTask), "");
+        command(&mut c, Command::CreateTask, "Recover a build");
+        command(&mut c, Command::Action(Action::SelectTask(0)), "");
+        command(&mut c, Command::Action(Action::Assign), "");
+        command(&mut c, Command::Action(Action::Start), "");
+        command(&mut c, Command::Action(Action::Interrupt), "");
+        command(
+            &mut c,
+            Command::Action(Action::Navigate(Route::Dashboard)),
+            "",
+        );
+        let p = c.presentation();
+        assert!(
+            p.widgets
+                .iter()
+                .any(|w| matches!(w,Widget::Workload(counts) if counts==&[0,0,1,0,0,0]))
+        );
+        assert!(p.widgets.iter().any(|w|matches!(w,Widget::Row(t,detail,_,Command::Action(Action::SelectTask(0))) if t=="Recover a build" && detail.contains("Interrupted"))));
+        assert!(p.widgets.iter().any(|w|matches!(w,Widget::Event(title,detail,seq) if title=="Recover a build" && detail.contains("Interrupted") && seq.starts_with("#"))));
+        assert!(p.widgets.iter().any(|w|matches!(w,Widget::Toolbar(label,Command::Screen(Screen::Settings)) if label=="Settings")));
+    }
+    #[test]
     fn command_center_has_real_empty_state_navigation_and_metrics() {
         let root = tempfile::tempdir().unwrap();
         let mut c = Controller::new(root.path(), true);
@@ -1092,7 +1207,12 @@ mod tests {
                     assert_eq!(value, "");
                     assert!(!label.is_empty());
                 }
-                Widget::Nav(..) | Widget::Metric(..) | Widget::Row(..) => {
+                Widget::Nav(..)
+                | Widget::Metric(..)
+                | Widget::Row(..)
+                | Widget::Workload(..)
+                | Widget::Event(..)
+                | Widget::Toolbar(..) => {
                     panic!("unexpected form widget")
                 }
                 Widget::Button(label, cmd) => {

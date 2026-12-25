@@ -23,3 +23,25 @@ Implemented native widgets; visual fidelity, font scaling, TalkBack and Android
 keyboard acceptance still require physical QA. Design guidance: UI/UX Pro Max
 app-shell / minimally styled operations dashboard, adapted to mobile and the
 existing accent identity.
+
+## QA9 — Mission control direction
+Research references before the redesign:
+- [Linear Mobile redesign](https://linear.app/changelog/2025-10-16-mobile-app-redesign):
+  quick access to core workflows and contextual create actions.
+- [Material 3 navigation guidance](https://m3.material.io/components/navigation-bar/guidelines):
+  labeled, stable mobile destinations and adaptive layouts.
+- [Material 3 top app bars](https://m3.material.io/components/app-bars/guidelines):
+  page-related actions, limited toolbar controls.
+- [Android native Views accessibility](https://developer.android.com/guide/topics/ui/accessibility/views/apps-views):
+  labeled native controls and 48dp touch targets.
+
+The original design direction is a compact mission-control tool, not a copy of
+those products: connected-node brand mark and launcher icon, original consistent
+outline navigation icons, settings in the top toolbar, readable status pipeline,
+semantic status palettes, restrained graphite/sage surfaces, and a journal-like
+activity stream. Workload visualization uses only actual task-state counts
+(including zero); no invented analytics. Interrupted tasks are prominently
+surfaced with a real action to open the existing task detail. Text labels remain
+beside status colors and navigation icons. The core offline workflow and native
+keyboard are unchanged. Physical font scaling, contrast appearance, insets,
+TalkBack and visual verification require a device run.

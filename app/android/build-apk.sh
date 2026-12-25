@@ -10,8 +10,8 @@ WORKSPACE="$(cd "$HERE/.." && pwd)"
 : "${SIGNING_KEYSTORE:?Set SIGNING_KEYSTORE to a private keystore outside this repo}"
 : "${SIGNING_ALIAS:?Set SIGNING_ALIAS}"
 : "${APK_SIGN_PASSWORD:?Set APK_SIGN_PASSWORD in the environment without printing it}"
-: "${APK_VERSION_CODE:=8}"
-: "${APK_VERSION_NAME:=0.1.7}"
+: "${APK_VERSION_CODE:=9}"
+: "${APK_VERSION_NAME:=0.1.8}"
 : "${APK_PACKAGE:=dev.agentrescue.mobile.preview}"
 : "${APK_SIGN_KEY_PASSWORD:=$APK_SIGN_PASSWORD}"
 export APK_SIGN_PASSWORD APK_SIGN_KEY_PASSWORD
@@ -72,7 +72,8 @@ done
 "$BIN/llvm-readelf" -lW "$PACKAGED_NATIVE" | python3 -c 'import sys
 loads=[l.split() for l in sys.stdin if l.strip().startswith("LOAD ")]
 assert loads and all(int(l[-1],16)>=16384 and (int(l[1],16)-int(l[2],16))%16384==0 for l in loads), "ELF LOAD alignment not 16 KiB"'
-"$TOOLS/aapt2" link -I "$ANDROID_JAR" --manifest "$HERE/AndroidManifest.xml" \
+"$TOOLS/aapt2" compile --dir "$HERE/res" -o "$STAGE/res.zip"
+"$TOOLS/aapt2" link -I "$ANDROID_JAR" --manifest "$HERE/AndroidManifest.xml" "$STAGE/res.zip" \
     --rename-manifest-package "$APK_PACKAGE" --replace-version --version-code "$APK_VERSION_CODE" \
     --version-name "$APK_VERSION_NAME" -o "$STAGE/unsigned.apk"
 (

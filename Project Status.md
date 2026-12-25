@@ -74,3 +74,7 @@ Owner requested a less generic interface. New graphite/mint design, compact bran
 - 118 host entries passed, no failures/skips, host/Android Clippy passed. Native ARM64, DEX, package/launcher, exact payloads, 16KiB alignment and signatures verified.
 - QA8 SHA256 9ef96c89f0dc62eb34708686880b8935b265e407d77e497af1cec784759b640d; 2,294,289 bytes; package dev.agentrescue.mobile.qa7, version 8/0.1.7, same signing certificate as QA7.
 - No actual QA8 screenshot/physical runtime yet. User asked to test and share screenshot. Design documented in app/docs/DESIGN.md.
+
+## QA9 — researched mission-control design
+Owner asked for a more unique modern UI. Reviewed current Linear mobile redesign, Material navigation and app-bar guidance, Android native Views accessibility. Refined the native visual identity with an original connected-node icon (including launcher), labeled vector nav, contextual settings action, factual task-state workload visualization, interrupted-task recovery priority links, and activity journal. Existing native forms and QA7 database-path fix retained. All 119 host entries pass with no failures/skips; host/ARM64 Clippy, native/DEX and APK verification pass. The preview mockup uses illustrative example data, not a device screenshot. Actual phone visual and workflow acceptance remain pending.
+- QA9: package dev.agentrescue.mobile.qa9; 9/0.1.8; 2,306,651 bytes; SHA256 627b3198087deb1075eef7769811d43952dbb9f979ca328cea9609467ee45d03. Separate signing track after environment reset preserves prior apps and data.

@@ -35,3 +35,6 @@
 
 ## QA8 visual redesign
 118 host entries passed, zero failures/skips, including live Rust presentation assertions for empty state, navigation, local metrics and task rows. Host/Android Clippy and signed ARM64 native/DEX build passed. APK SHA256 9ef96c89f0dc62eb34708686880b8935b265e407d77e497af1cec784759b640d. Physical Android layout and accessibility remain unverified.
+
+## QA9 mission-control design
+119 host test entries, zero failures/skips; host and Android Clippy and signed native/DEX APK build, CRC, alignment and launcher icon verified. Recovery priority and workload use actual project records; tests cover zero and interrupted states. Calculated main foreground text/color contrast pairs in both themes range 6.92:1 to 16.29:1 (not runtime accessibility certification). Physical Android QA pending. SHA256 627b3198087deb1075eef7769811d43952dbb9f979ca328cea9609467ee45d03.
