@@ -321,7 +321,9 @@ fn check_local_advertisement(
 ) -> io::Result<()> {
     let observed = observe_receive_ref(advertisement, reference, &|_| false)?;
     if observed.as_deref() != Some(old_oid) {
-        return Err(invalid("Git rehearsal branch absent or old lease changed"));
+        return Err(invalid(
+            "Git rehearsal branch absent or old branch lease changed",
+        ));
     }
     Ok(())
 }
