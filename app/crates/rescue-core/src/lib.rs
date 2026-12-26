@@ -1,6 +1,8 @@
 pub mod agents;
 pub mod dashboard;
 pub mod database;
+#[cfg(feature = "authenticated-git")]
+pub mod git_authenticated_transport;
 pub mod git_checkout_status;
 pub mod git_fetch;
 #[cfg(feature = "remote-https")]

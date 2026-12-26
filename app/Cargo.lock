@@ -1216,6 +1216,7 @@ dependencies = [
 name = "rescue-core"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "blake3",
  "filetime",
  "flate2",
@@ -1225,12 +1226,14 @@ dependencies = [
  "gix-index",
  "gix-validate",
  "libc",
+ "log",
  "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.24",
  "ureq",
+ "zeroize",
 ]
 
 [[package]]
