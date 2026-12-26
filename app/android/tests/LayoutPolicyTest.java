@@ -16,10 +16,17 @@ public class LayoutPolicyTest {
             if(nav!=2&&nav!=4)throw new AssertionError("nav columns");
             if(nav==4&&w/s<320)throw new AssertionError("nav squeeze");
             if(LayoutPolicy.navColumns(w,s,2)!=2)throw new AssertionError("two tabs");
+            int five=LayoutPolicy.navColumns(w,s,5);
+            if(five!=3&&five!=5)throw new AssertionError("five tabs");
+            if(five==5&&(w-12-4*5)/Math.max(1f,s)<340)throw new AssertionError("five-tab label squeeze");
             if(LayoutPolicy.rail(w,260,s)!=(w>=480))throw new AssertionError("short rail");
             if(LayoutPolicy.rail(w,340,s)!=(w>=480))throw new AssertionError("rail policy");
             checked++;
         }
+        if(LayoutPolicy.navColumns(320,1f,5)!=3||LayoutPolicy.navColumns(360,1f,5)!=3
+                ||LayoutPolicy.navColumns(393,1f,5)!=5||LayoutPolicy.navColumns(430,2f,5)!=3)
+            throw new AssertionError("five-tab breakpoint");
+        checked++;
         for(boolean a:new boolean[]{true,false}) for(boolean e:new boolean[]{true,false}) for(boolean same:new boolean[]{true,false}){
             if(LayoutPolicy.motionMs(a,e,same)!=(a&&e&&!same?180:0))throw new AssertionError("motion");
             checked++;

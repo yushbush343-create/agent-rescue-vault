@@ -10,8 +10,8 @@ WORKSPACE="$(cd "$HERE/.." && pwd)"
 : "${SIGNING_KEYSTORE:?Set SIGNING_KEYSTORE to a private keystore outside this repo}"
 : "${SIGNING_ALIAS:?Set SIGNING_ALIAS}"
 : "${APK_SIGN_PASSWORD:?Set APK_SIGN_PASSWORD in the environment without printing it}"
-: "${APK_VERSION_CODE:=16}"
-: "${APK_VERSION_NAME:=0.1.15}"
+: "${APK_VERSION_CODE:=17}"
+: "${APK_VERSION_NAME:=0.1.16}"
 : "${APK_PACKAGE:=dev.agentrescue.mobile.preview}"
 : "${APK_SIGN_KEY_PASSWORD:=$APK_SIGN_PASSWORD}"
 export APK_SIGN_PASSWORD APK_SIGN_KEY_PASSWORD
@@ -65,7 +65,7 @@ PACKAGED_NATIVE="$STAGE/payload/lib/arm64-v8a/librescue_android.so"
 cp "$NATIVE" "$PACKAGED_NATIVE"
 "$BIN/llvm-strip" --strip-debug "$PACKAGED_NATIVE"
 SYMBOLS="$("$BIN/llvm-nm" -D --defined-only "$PACKAGED_NATIVE")"
-for symbol in nativeCreate nativeAction nativeConfiguration nativeDestroy nativeBack nativeResume; do
+for symbol in nativeCreate nativeAction nativeConfiguration nativeDestroy nativeBack nativeResume nativeApprovedMarkdown nativeExportResult; do
     grep -F "Java_dev_agentrescue_mobile_RescueActivity_$symbol" <<<"$SYMBOLS" >/dev/null
 done
 # Every load segment must have at least 16 KiB p_align and be congruent.

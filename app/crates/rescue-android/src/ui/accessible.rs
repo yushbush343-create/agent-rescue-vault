@@ -10,6 +10,8 @@ use std::path::PathBuf;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Screen {
     Projects,
+    Memory,
+    ExportReview,
     Recovery,
     Dependencies,
     Assignment,
@@ -29,6 +31,11 @@ enum Screen {
 #[derive(Clone, Debug)]
 enum Command {
     OpenProject(String),
+    SearchHistory,
+    ClearHistorySearch,
+    HistoryPage(usize),
+    ReviewExport,
+    BeginExport,
     OpenRecoveryTask(String),
     RecoveryPage(usize),
     ReturnRecovery,
@@ -182,6 +189,12 @@ struct Controller {
     checkpoint_summary: String,
     checkpoint_review: Option<rescue_core::recovery::RecoveryPackage>,
     checkpoint_revisions: Vec<u64>,
+    history_query: String,
+    history_page: usize,
+    export_preview: Option<rescue_core::memory_export::HistoryExportPreview>,
+    // 0 idle, 1 awaiting picker, 2 exact bytes issued to platform.
+    export_stage: u8,
+    export_notice: String,
 }
 impl Controller {
     fn new(root: &Path, system_dark: bool) -> Self {
@@ -220,6 +233,11 @@ impl Controller {
             checkpoint_summary: String::new(),
             checkpoint_review: None,
             checkpoint_revisions: Vec::new(),
+            history_query: String::new(),
+            history_page: 0,
+            export_preview: None,
+            export_stage: 0,
+            export_notice: String::new(),
         };
         if screen == Screen::Projects {
             controller.refresh_catalog();
@@ -242,6 +260,13 @@ impl Controller {
     fn back(&mut self) -> bool {
         let cmd = match self.screen {
             Screen::Projects => return false,
+            Screen::Memory => Command::Action(Action::Navigate(Route::Dashboard)),
+            Screen::ExportReview => {
+                if self.export_stage != 0 {
+                    return true;
+                }
+                Command::Screen(Screen::Memory)
+            }
             Screen::Recovery => Command::Action(Action::Navigate(Route::Dashboard)),
             Screen::NewProject => Command::Screen(Screen::Projects),
             Screen::Dependencies | Screen::Assignment | Screen::Handoff => {
@@ -302,6 +327,12 @@ impl Controller {
         if screen == Screen::CheckpointSummary {
             self.checkpoint_summary.clear();
         }
+        if self.screen == Screen::ExportReview && screen != Screen::ExportReview {
+            self.export_preview = None;
+        }
+        if screen == Screen::Memory {
+            self.ui.refresh();
+        }
         self.screen = screen;
         self.dependency_draft.clear();
         self.editor_page = 0;
@@ -335,8 +366,19 @@ impl Controller {
         }
     }
     fn execute(&mut self, cmd: Command, input: String) {
+        if self.export_stage != 0 {
+            return;
+        }
         self.error.clear();
         self.confirmed_feedback = false;
+        if matches!(cmd, Command::SearchHistory) {
+            if input.len() > 256 || input.chars().any(char::is_control) {
+                self.error =
+                    "Search must be 256 bytes or fewer, without control characters.".into();
+                return;
+            }
+            self.history_query = input.trim().to_owned();
+        }
         if matches!(
             self.screen,
             Screen::NewProject
@@ -378,9 +420,84 @@ impl Controller {
                 && self.ui.project.as_ref().map(Project::revision) != before;
         }
     }
+    fn current_export(
+        &self,
+    ) -> rescue_core::Result<&rescue_core::memory_export::HistoryExportPreview> {
+        let preview = self
+            .export_preview
+            .as_ref()
+            .ok_or(rescue_core::RescueError::Invalid("review the export first"))?;
+        let current = self.store()?.load(self.project()?.id())?;
+        preview.verify_current(&current)?;
+        Ok(preview)
+    }
+    fn approved_markdown(&mut self) -> Option<String> {
+        if self.screen != Screen::ExportReview || self.export_stage != 1 {
+            return None;
+        }
+        let markdown = self.current_export().ok()?.markdown().to_owned();
+        self.export_stage = 2;
+        Some(markdown)
+    }
+    fn finish_export(&mut self, status: i32) {
+        if self.export_stage == 0 {
+            return;
+        }
+        let stage = self.export_stage;
+        let succeeded = status == 1 && stage == 2;
+        self.export_stage = 0;
+        self.export_preview = None;
+        self.screen = Screen::Memory;
+        self.ui.refresh();
+        self.export_notice = if succeeded {
+            "Markdown saved to selected location. GitSync is separate.".into()
+        } else {
+            match status {
+                0 if stage == 1 => "Export cancelled. No Markdown written.".into(),
+                3 => "History changed; review again. An empty file may remain.".into(),
+                _ => "Export not confirmed. An empty or partial file may remain.".into(),
+            }
+        };
+    }
     fn apply(&mut self, cmd: Command) -> rescue_core::Result<()> {
         match cmd {
+            Command::SearchHistory => {
+                if self.screen != Screen::Memory {
+                    return Err(rescue_core::RescueError::Invalid("memory closed"));
+                }
+                self.ui.refresh();
+                self.history_page = 0;
+            }
+            Command::ClearHistorySearch => {
+                self.history_query.clear();
+                self.history_page = 0;
+            }
+            Command::HistoryPage(page) => {
+                self.history_page = page;
+            }
+            Command::ReviewExport => {
+                if self.screen != Screen::Memory {
+                    return Err(rescue_core::RescueError::Invalid("memory closed"));
+                }
+                let latest = self.store()?.load(self.project()?.id())?;
+                self.export_preview = Some(rescue_core::memory_export::HistoryExportPreview::new(
+                    &latest,
+                )?);
+                self.ui.project = Some(latest);
+                self.export_notice.clear();
+                self.screen = Screen::ExportReview;
+            }
+            Command::BeginExport => {
+                if self.screen != Screen::ExportReview {
+                    return Err(rescue_core::RescueError::Invalid("review the export first"));
+                }
+                self.current_export()?;
+                self.export_stage = 1;
+            }
             Command::OpenProject(id) => {
+                self.history_query.clear();
+                self.history_page = 0;
+                self.export_notice.clear();
                 self.detail_from_recovery = false;
                 self.checkpoint_review = None;
                 let project = self.store()?.load(&id)?;
@@ -765,6 +882,9 @@ impl Controller {
                     .ok_or(rescue_core::RescueError::Invalid("project limit"))?;
                 let p = Project::new(&id, &self.draft)?;
                 let saved = self.store()?.save(&p, None)?;
+                self.history_query.clear();
+                self.history_page = 0;
+                self.export_notice.clear();
                 self.ui.project_id = id;
                 self.ui.project = Some(saved);
                 self.ui.navigate(Route::Dashboard);
@@ -886,6 +1006,8 @@ impl Controller {
     fn presentation(&self) -> Presentation {
         let mut p = Presentation::new(match self.screen {
             Screen::Projects => "Projects",
+            Screen::Memory => "Memory",
+            Screen::ExportReview => "Review Markdown",
             Screen::Recovery => "Recovery queue",
             Screen::Dependencies => "Prerequisites",
             Screen::Assignment => "Choose agent",
@@ -911,6 +1033,130 @@ impl Controller {
             p.error(format!("Error: {}", self.error));
         }
         match self.screen {
+            Screen::Memory => {
+                let Some(project) = &self.ui.project else {
+                    p.text("No project open");
+                    p.button("Projects", Command::Screen(Screen::Projects));
+                    return p;
+                };
+                p.info(
+                    project.title(),
+                    format!("Workspace · revision {}", project.revision()),
+                    "Local",
+                );
+                p.toolbar("Settings", Command::Screen(Screen::Settings));
+                p.widgets.push(Widget::FocusRow(
+                    "Private memory".into(),
+                    "On this device · No vault connected".into(),
+                    "Offline".into(),
+                ));
+                if !self.export_notice.is_empty() {
+                    p.text(&self.export_notice);
+                }
+                p.heading("Local activity");
+                p.input(
+                    "Search task titles or activity",
+                    self.history_query.clone(),
+                    false,
+                );
+                p.button("Search history", Command::SearchHistory);
+                if !self.history_query.is_empty() {
+                    p.button("Clear search", Command::ClearHistorySearch);
+                }
+                let query = self.history_query.to_lowercase();
+                let task_lookup: std::collections::BTreeMap<_, _> =
+                    project.tasks().iter().map(|t| (t.id(), t)).collect();
+                let matches = project
+                    .workflow()
+                    .events()
+                    .iter()
+                    .rev()
+                    .filter_map(|event| {
+                        let task = *task_lookup.get(event.task_id.as_str())?;
+                        let label = activity_label(&event.kind);
+                        (query.is_empty()
+                            || task.title().to_lowercase().contains(&query)
+                            || label.to_lowercase().contains(&query))
+                        .then_some((event, task, label))
+                    })
+                    .collect::<Vec<_>>();
+                let pages = matches.len().div_ceil(6).max(1);
+                let page = self.history_page.min(pages - 1);
+                if !matches.is_empty() {
+                    p.secondary(if pages > 1 {
+                        format!(
+                            "{} retained matches · Page {} of {}",
+                            matches.len(),
+                            page + 1,
+                            pages
+                        )
+                    } else {
+                        format!("{} retained matches", matches.len())
+                    });
+                }
+                if matches.is_empty() {
+                    p.empty(if query.is_empty() {
+                        "No local activity yet"
+                    } else {
+                        "No matching activity"
+                    });
+                }
+                for (event, task, label) in matches.iter().skip(page * 6).take(6) {
+                    p.event(task.title(), label, format!("#{:03}", event.sequence));
+                }
+                if page > 0 {
+                    p.button("Previous page", Command::HistoryPage(page - 1));
+                }
+                if page + 1 < pages {
+                    p.button("Next page", Command::HistoryPage(page + 1));
+                }
+                p.heading("Transfer to Obsidian");
+                p.secondary(
+                    "Save a reviewed, identity-redacted note to your vault. GitSync is separate.",
+                );
+                p.button("Review Markdown export", Command::ReviewExport);
+                for (label, route) in [
+                    ("Overview", Route::Dashboard),
+                    ("Tasks", Route::Tasks),
+                    ("Agents", Route::Agents),
+                ] {
+                    p.nav(label, Command::Action(Action::Navigate(route)), false);
+                }
+                p.nav("Memory", Command::Screen(Screen::Memory), true);
+                p.nav("Projects", Command::Screen(Screen::Projects), false);
+            }
+            Screen::ExportReview => {
+                p.empty("Share only what you review");
+                p.step(
+                    "Review metadata",
+                    "Task states and recent activity only",
+                    self.export_stage > 0,
+                    self.export_stage == 0,
+                );
+                p.step(
+                    "Choose location",
+                    "Android file picker",
+                    self.export_stage == 2,
+                    self.export_stage == 1,
+                );
+                p.step(
+                    "Saved to file",
+                    "GitSync is separate",
+                    false,
+                    self.export_stage == 2,
+                );
+                p.secondary("Your GitSync vault may be public. Names, raw identifiers, recovery text and logs are excluded. Review the full note before saving.");
+                if let Some(preview) = &self.export_preview {
+                    p.heading("Exact Markdown preview");
+                    p.text(preview.markdown());
+                    if self.export_stage == 0 {
+                        p.button("Choose location and save", Command::BeginExport);
+                        p.button("Cancel", Command::Screen(Screen::Memory));
+                    } else {
+                        p.secondary("Waiting for the Android document provider…");
+                    }
+                }
+            }
             Screen::Projects => {
                 p.secondary("Private, on this device");
                 p.toolbar("Settings", Command::Screen(Screen::Settings));
@@ -1447,6 +1693,7 @@ impl Controller {
                             && matches!(self.ui.route, Route::Detail | Route::EditTitle));
                     p.nav(label, Command::Action(Action::Navigate(route)), selected);
                 }
+                p.nav("Memory", Command::Screen(Screen::Memory), false);
                 p.nav("Projects", Command::Screen(Screen::Projects), false);
             }
         }
@@ -1529,6 +1776,8 @@ fn primary_action(cmd: &Command) -> bool {
                     | Screen::Recovery
                     | Screen::Assignment
             )
+            | Command::ReviewExport
+            | Command::BeginExport
             | Command::CheckpointContinue
             | Command::CheckpointSave
             | Command::SaveDependencies
@@ -1937,7 +2186,63 @@ mod jni_bridge {
                             .and_then(|i| s.commands.get(i))
                             .cloned()
                     {
+                        let launch = matches!(command, Command::BeginExport)
+                            && s.controller.export_stage == 0;
                         s.controller.execute(command, value);
+                        render(env, &activity, s)?;
+                        if launch && s.controller.export_stage == 1 {
+                            let filename = env.new_string(
+                                s.controller
+                                    .export_preview
+                                    .as_ref()
+                                    .expect("reviewed export")
+                                    .filename(),
+                            )?;
+                            env.call_method(
+                                &activity,
+                                jni_str!("beginMarkdownExport"),
+                                jni_sig!("(Ljava/lang/String;)V"),
+                                &[JValue::Object(filename.as_ref())],
+                            )?
+                            .v()?;
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    }
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_agentrescue_mobile_RescueActivity_nativeApprovedMarkdown<'a>(
+        mut owner: EnvUnowned<'a>,
+        _activity: JObject<'a>,
+        session: jlong,
+    ) -> JString<'a> {
+        owner
+            .with_env(|env| -> jni::errors::Result<JString<'a>> {
+                SESSION.with(|slot| {
+                    if let Some(s) = slot.borrow_mut().as_mut().filter(|s| s.id == session)
+                        && let Some(markdown) = s.controller.approved_markdown()
+                    {
+                        return env.new_string(markdown);
+                    }
+                    Ok(JString::null())
+                })
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_agentrescue_mobile_RescueActivity_nativeExportResult<'a>(
+        mut owner: EnvUnowned<'a>,
+        activity: JObject<'a>,
+        session: jlong,
+        status: jint,
+    ) {
+        owner
+            .with_env(|env| -> jni::errors::Result<()> {
+                SESSION.with(|slot| {
+                    if let Some(s) = slot.borrow_mut().as_mut().filter(|s| s.id == session) {
+                        s.controller.finish_export(status);
                         render(env, &activity, s)?;
                     }
                     Ok(())
@@ -1969,6 +2274,7 @@ mod jni_bridge {
                                 | Screen::Progress
                                 | Screen::CheckpointSummary
                                 | Screen::CheckpointNext
+                                | Screen::Memory
                         ) {
                             render(env, &activity, s)?;
                         }
@@ -2012,7 +2318,7 @@ mod jni_bridge {
                     if let Some(s) = current.as_mut().filter(|s| s.id == session)
                         && matches!(
                             s.controller.screen,
-                            Screen::Main | Screen::Projects | Screen::Recovery
+                            Screen::Main | Screen::Projects | Screen::Recovery | Screen::Memory
                         )
                     {
                         if s.controller.screen == Screen::Projects {
@@ -2077,7 +2383,7 @@ mod tests {
             let mut nav = String::new();
             for w in p.widgets {
                 match w {
-                    Widget::Text(t, role) => writeln!(out,"<div class='text role{}'>{}</div>",role,escape(&t)),
+                    Widget::Text(t, role) => writeln!(out,"<div class='text role{}{}'>{}</div>",role,if t.starts_with("# Agent Rescue task history\n"){" markdown"}else{""},escape(&t)),
                     Widget::Input{label,value,numeric:_} => writeln!(out,"<label>{}<input value=\"{}\" readonly></label>",escape(label),escape(&value)),
                     Widget::Button(t, cmd) => writeln!(out,"<div class='button {}'>{}<span>→</span></div>",if primary_action(&cmd){"primary"}else{""},escape(&t)),
                     Widget::SecondaryButton(t,cmd)=>{assert!(matches!(cmd,Command::Screen(Screen::NewTask)));writeln!(out,"<div class=button>{}</div>",escape(&t))},
@@ -2108,6 +2414,13 @@ mod tests {
         dump(c.presentation(), "Project creation", &mut out);
         command(&mut c, Command::CreateProject, "Workshop");
         dump(c.presentation(), "Overview / empty", &mut out);
+        command(&mut c, Command::Screen(Screen::Memory), "");
+        dump(c.presentation(), "Memory / empty", &mut out);
+        command(
+            &mut c,
+            Command::Action(Action::Navigate(Route::Dashboard)),
+            "",
+        );
         command(&mut c, Command::Screen(Screen::NewAgent), "");
         dump(c.presentation(), "Register agent", &mut out);
         command(&mut c, Command::CreateAgent, "Alpha simulator");
@@ -2122,6 +2435,14 @@ mod tests {
         command(&mut c, Command::CreateTask, "Refine mesh importer");
         command(&mut c, Command::Screen(Screen::NewTask), "");
         command(&mut c, Command::CreateTask, "Validate export");
+        command(&mut c, Command::Screen(Screen::Memory), "");
+        dump(c.presentation(), "Memory / local history", &mut out);
+        command(&mut c, Command::SearchHistory, "mesh");
+        dump(c.presentation(), "Memory / search", &mut out);
+        command(&mut c, Command::ReviewExport, "");
+        dump(c.presentation(), "Export / review", &mut out);
+        command(&mut c, Command::Screen(Screen::Memory), "");
+        command(&mut c, Command::Action(Action::Navigate(Route::Tasks)), "");
         command(&mut c, Command::Action(Action::SelectTask(0)), "");
         command(&mut c, Command::Screen(Screen::RenameTask), "");
         dump(c.presentation(), "Rename task", &mut out);
@@ -2171,6 +2492,95 @@ mod tests {
             std::fs::write(path, out).unwrap();
         }
     }
+    #[test]
+    fn local_memory_search_and_reviewed_export_lifecycle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "PRIVATE workspace");
+        for name in ["Café model", "Private task"] {
+            command(&mut c, Command::Screen(Screen::NewTask), "");
+            command(&mut c, Command::CreateTask, name);
+        }
+        command(&mut c, Command::Screen(Screen::Memory), "");
+        command(&mut c, Command::SearchHistory, "CAFÉ");
+        assert_eq!(
+            c.presentation()
+                .widgets
+                .iter()
+                .filter(|w| matches!(w, Widget::Event(_, _, _)))
+                .count(),
+            1
+        );
+        assert!(
+            c.presentation()
+                .widgets
+                .iter()
+                .any(|w| matches!(w,Widget::Event(title,_,_) if title=="Café model"))
+        );
+        command(&mut c, Command::ClearHistorySearch, "");
+        assert_eq!(
+            c.presentation()
+                .widgets
+                .iter()
+                .filter(|w| matches!(w, Widget::Event(_, _, _)))
+                .count(),
+            2
+        );
+        command(&mut c, Command::ReviewExport, "");
+        let preview = c.export_preview.as_ref().unwrap().markdown().to_owned();
+        assert!(!preview.contains("PRIVATE"));
+        assert!(!preview.contains("Café"));
+        assert!(!preview.contains("Private task"));
+        assert!(
+            c.presentation()
+                .widgets
+                .iter()
+                .any(|w| matches!(w,Widget::Text(t,_) if t==&preview))
+        );
+        assert!(c.approved_markdown().is_none());
+        command(&mut c, Command::BeginExport, "");
+        c.finish_export(0);
+        assert!(c.export_notice.contains("cancelled"));
+        assert!(c.approved_markdown().is_none());
+        command(&mut c, Command::ReviewExport, "");
+        command(&mut c, Command::BeginExport, "");
+        assert_eq!(c.approved_markdown().as_deref(), Some(preview.as_str()));
+        assert!(c.approved_markdown().is_none());
+        c.finish_export(1);
+        assert!(c.export_notice.contains("GitSync is separate"));
+        c.finish_export(2);
+        assert!(c.export_notice.contains("saved"));
+    }
+    #[test]
+    fn export_refuses_stale_picker_and_bogus_success() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Workspace");
+        command(&mut c, Command::Screen(Screen::Memory), "");
+        command(&mut c, Command::ReviewExport, "");
+        command(&mut c, Command::BeginExport, "");
+        let p = c.project().unwrap().clone();
+        let mut changed = p.clone();
+        changed.add_task("added", "Other writer").unwrap();
+        c.store()
+            .unwrap()
+            .save(&changed, Some(p.revision()))
+            .unwrap();
+        assert!(c.approved_markdown().is_none());
+        c.finish_export(3);
+        assert!(c.export_notice.contains("History changed"));
+        command(&mut c, Command::ReviewExport, "");
+        command(&mut c, Command::BeginExport, "");
+        c.finish_export(1);
+        assert!(c.export_notice.contains("not confirmed"));
+        command(&mut c, Command::ReviewExport, "");
+        assert!(c.back());
+        assert!(c.export_preview.is_none());
+        assert!(c.approved_markdown().is_none());
+    }
+
     #[test]
     fn custom_checkpoint_survives_reopen_and_is_used_by_selected_handoff() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2611,7 +3021,7 @@ mod tests {
                 .iter()
                 .filter(|w| matches!(w, Widget::Nav(_, _, _)))
                 .count(),
-            4
+            5
         );
         assert!(
             dashboard

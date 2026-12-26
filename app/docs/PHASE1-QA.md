@@ -20,3 +20,11 @@ Use the isolated preview APK. Do not uninstall prior builds; data is not transfe
 8. Try large project lists; monitor responsiveness and memory. No remote execution should start or be implied.
 
 Host test/controller evidence does not establish phone runtime, TalkBack behavior, IME composition, GPU performance or battery behavior.
+
+## QA17 Memory / Phase 4 physical acceptance
+1. Create a dummy workspace, task and agent with unique private canary names. Record progress and a private checkpoint.
+2. Open Memory; search and clear, paginate if needed, verify local-only scope.
+3. Review Markdown; confirm canary names/IDs/checkpoint context are absent. Back out; no export occurs.
+4. Review again and choose a location. Cancel the Android system picker; verify cancellation without success. Repeat, choose a disposable folder and save, open the Markdown file and compare its full content to the reviewed note.
+5. Repeat to verify provider collision behavior. Test unavailable provider, rotation, process recreation, relaunch during picker, and Android Back. After interruption check destination before retrying; an approved in-flight write may have completed.
+6. Once satisfied, save a reviewed dummy note to the chosen Obsidian vault and open it there. Manual GitSync remains separate; never publish private task or account information.

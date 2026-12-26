@@ -181,6 +181,93 @@ pub fn render_task_history(project: &Project) -> Result<ReviewedMarkdown> {
     Ok(ReviewedMarkdown(out))
 }
 
+/// Identity-redacted native export; private project identity binds the review.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HistoryExportPreview {
+    project_id: String,
+    revision: u64,
+    markdown: String,
+}
+impl HistoryExportPreview {
+    pub const MAX_EVENTS: usize = 24;
+    pub const MAX_BYTES: usize = 8 * 1024;
+    pub fn new(project: &Project) -> Result<Self> {
+        let counts = crate::dashboard::summarize(project)?.tasks;
+        let mut aliases: Vec<_> = project.tasks().iter().map(|t| t.id()).collect();
+        aliases.sort_unstable();
+        let events = project.workflow().events();
+        let omitted = events.len().saturating_sub(Self::MAX_EVENTS);
+        let mut markdown = format!(
+            "# Agent Rescue task history\n\nIdentity-redacted local metadata only. Not proof of remote execution or successful external work. Task numbers are note-local aliases, not persistent identities. Older activity may be unavailable.\n\nLocal revision: {}\n\n## Task states\n\n- Total: {}\n- Pending: {}\n- Running: {}\n- Interrupted: {}\n- Completed: {}\n- Failed: {}\n- Cancelled: {}\n\n## Recent local activity\n\n",
+            project.revision(),
+            project.tasks().len(),
+            counts.pending,
+            counts.running,
+            counts.interrupted,
+            counts.completed,
+            counts.failed,
+            counts.cancelled
+        );
+        if omitted != 0 {
+            writeln!(markdown, "{omitted} earlier retained events omitted.").unwrap();
+        }
+        if events.is_empty() {
+            markdown.push_str("No recorded activity.\n");
+        }
+        for event in events.iter().skip(omitted) {
+            let number = aliases
+                .binary_search(&event.task_id.as_str())
+                .map_err(|_| RescueError::Invalid("unknown activity task"))?
+                + 1;
+            write!(markdown, "- Sequence {}; Task {}; ", event.sequence, number).unwrap();
+            match &event.kind {
+                ActivityKind::Created => markdown.push_str("Created\n"),
+                ActivityKind::Renamed => markdown.push_str("Renamed\n"),
+                ActivityKind::DependenciesChanged => markdown.push_str("Dependencies changed\n"),
+                ActivityKind::Assigned => markdown.push_str("Assigned\n"),
+                ActivityKind::Released => markdown.push_str("Assignment released\n"),
+                ActivityKind::HandedOff => markdown.push_str("Recovery handoff\n"),
+                ActivityKind::ProgressReset => markdown.push_str("Progress estimate reset\n"),
+                ActivityKind::ProgressReported { percent } => {
+                    writeln!(
+                        markdown,
+                        "Locally reported progress: {percent}% (not independently verified)"
+                    )
+                    .unwrap();
+                }
+                ActivityKind::Transition { from, to } => {
+                    writeln!(markdown, "State: {from:?} -> {to:?}").unwrap();
+                }
+            }
+        }
+        if markdown.len() > Self::MAX_BYTES {
+            return Err(RescueError::Invalid("native Markdown export exceeds limit"));
+        }
+        Ok(Self {
+            project_id: project.id().into(),
+            revision: project.revision(),
+            markdown,
+        })
+    }
+    pub fn markdown(&self) -> &str {
+        &self.markdown
+    }
+    pub fn filename(&self) -> &'static str {
+        "agent-rescue-history.md"
+    }
+    pub fn verify_current(&self, project: &Project) -> Result<()> {
+        if self.project_id != project.id()
+            || self.revision != project.revision()
+            || self.markdown != Self::new(project)?.markdown
+        {
+            return Err(RescueError::Invalid(
+                "history preview changed; review again",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Render a small public note about an explicitly selected handoff. The
 /// checkpoint payload remains in app-private storage.
 pub fn render_handoff(metadata: &HandoffMetadata<'_>) -> Result<ReviewedMarkdown> {
@@ -260,6 +347,67 @@ mod tests {
         p.assign("task-a", "agent-a").unwrap();
         p.transition("task-a", TaskState::Running).unwrap();
         p
+    }
+
+    #[test]
+    fn native_history_redacts_private_values_and_rejects_stale() {
+        let mut p = Project::new("PRIVATE_PROJECT_CANARY", "Private title text").unwrap();
+        p.add_task("PRIVATE_TASK_CANARY", "Private task text")
+            .unwrap();
+        p.register_agent(
+            "PRIVATE_AGENT_CANARY",
+            "Private agent display",
+            AgentRole::Developer,
+            AgentKind::Simulated,
+        )
+        .unwrap();
+        p.assign("PRIVATE_TASK_CANARY", "PRIVATE_AGENT_CANARY")
+            .unwrap();
+        p.transition("PRIVATE_TASK_CANARY", TaskState::Running)
+            .unwrap();
+        p.record_task_progress("PRIVATE_TASK_CANARY", 42).unwrap();
+        let preview = HistoryExportPreview::new(&p).unwrap();
+        assert_eq!(preview.filename(), "agent-rescue-history.md");
+        for forbidden in [
+            "PRIVATE_PROJECT_CANARY",
+            "PRIVATE_TASK_CANARY",
+            "PRIVATE_AGENT_CANARY",
+            "Private title text",
+            "Private task text",
+            "Private agent display",
+        ] {
+            assert!(!preview.markdown().contains(forbidden));
+        }
+        assert!(preview.markdown().contains("Running: 1"));
+        assert!(preview.markdown().contains("Task 1; Assigned"));
+        assert!(preview.markdown().contains("42%"));
+        assert!(preview.verify_current(&p).is_ok());
+        p.record_task_progress("PRIVATE_TASK_CANARY", 50).unwrap();
+        assert!(preview.verify_current(&p).is_err());
+        assert!(
+            preview
+                .verify_current(&Project::new("different-id", "Title").unwrap())
+                .is_err()
+        );
+    }
+    #[test]
+    fn native_history_bounds_recent_events_and_is_deterministic() {
+        let mut p = Project::new("example", "Private title").unwrap();
+        for n in 0..40 {
+            p.add_task(&format!("task-{n:02}"), "Private task text")
+                .unwrap();
+        }
+        let preview = HistoryExportPreview::new(&p).unwrap();
+        let note = preview.markdown();
+        assert_eq!(
+            note.lines()
+                .filter(|line| line.starts_with("- Sequence "))
+                .count(),
+            HistoryExportPreview::MAX_EVENTS
+        );
+        assert!(note.contains("16 earlier retained events omitted"));
+        assert!(note.len() <= HistoryExportPreview::MAX_BYTES);
+        assert_eq!(note, HistoryExportPreview::new(&p).unwrap().markdown());
     }
 
     #[test]

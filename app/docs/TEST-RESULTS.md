@@ -102,3 +102,13 @@
 - New database regression: two running simulated tasks; explicitly recover only the selected stopped one, keep the other running, reject stale and duplicate recovery, save two immutable checkpoints, list descending revision IDs and verify historical snapshot reads.
 - Native controller exposes paginated read-only checkpoint history with current/historical context and an explicit local stopped-simulation recovery action. No remote detection, rollback, file restoration or provider action.
 - QA16 signed APK dev.agentrescue.mobile.qa15 version 16/0.1.15, 2,388,565 bytes; SHA256 0ce4a70eb8e7e4b76f3efb7bb44ff9989aea073580a9b1d9785428488d01e8d8. Same signing track as QA15. Native visual, IME, accessibility and device acceptance remain pending.
+
+## QA17 — native Memory and reviewed export
+- Six specialist agents, two waves including independent source and visual review.
+- Host Rust 1.101.0: 137 passing entries, zero failures/skips, fmt and Clippy pass; Android ARM64 Clippy and build pass.
+- JNI callbacks for exact reviewed bytes and completion are linked; Android SDK35 packaging, v2/v3 signatures, CRC, alignment and native ELF checks passed.
+- Native JVM layout and motion policy: 54 + 36 cases; five-tab navigation adapts to 3+2 rows when narrow.
+- Rust tests: redaction, snapshot/revision mismatch, bounded export, duplicate approval, cancel and bogus success, Unicode local search, ranked vault core search, capped traversal.
+- Browser host preview: 25 controller-derived screens; new Memory/export screens across 16 viewport/text-scale checks, no browser errors or horizontal overflow. Not actual Android screenshots.
+- QA17 package dev.agentrescue.mobile.qa17, 17/0.1.16, SHA256 6e98ddbd2c9150d15ec03fa578b77566c2d3535e9a4a9823218d4b8b8c3886b0.
+- Real Android SAF/Obsidian launch, write, cancel, provider failure, rotation, lifecycle and GitSync tests pending. Note export is user-selected one-file write, not atomic Git sync; no claim of provider no-clobber. Stalls and partial files possible.

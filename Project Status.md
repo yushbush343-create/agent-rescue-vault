@@ -170,3 +170,27 @@ host and ARM64 Clippy, signed APK verification pass. QA16 dev.agentrescue.mobile
 Upgrades QA15 with same key/package. Phase 3 local rescue flow implemented in
 supported simulation subset, external agent detection and distributed execution
 remain unavailable; physical Android acceptance pending.
+
+## QA17 — Phase 4 Memory workspace and reviewed Obsidian transfer
+Six agents, two waves: core memory, privacy export, Android storage, design,
+security and QA. Memory presents retained project activity with local title/status
+search, pagination, and an explicit offline scope. Search results were moved
+above the transfer panel after visual review. Native export previews the exact
+identity-redacted Markdown, excluding raw identifiers, free-form titles, agent
+names, logs and recovery text; at most 24 retained events and 8 KiB. Fresh
+persisted state is checked both before the system picker and after selection.
+The user may save one reviewed note via Android's document provider; the app
+does not push to GitHub or claim synchronization. Core Markdown indexing now
+supports ranked Unicode-insensitive search and fixed entry-cap processing;
+the imported-vault search UI is not yet connected.
+137 Rust test entries, zero failures/skips; 90 JVM layout/motion policy cases;
+host and ARM64 Clippy, signed ARM64 APK, 25 controller fixture screens and 16
+browser viewport/text-scale checks (no horizontal overflow or browser errors).
+QA17 separate package dev.agentrescue.mobile.qa17, version 17/0.1.16; SHA256
+6e98ddbd2c9150d15ec03fa578b77566c2d3535e9a4a9823218d4b8b8c3886b0.
+QA15/16 remain intact because the prior preview key is unavailable. This is
+not a phone screenshot or picker runtime verification. Provider writes can
+fail, leave partial files, or stall; interrupted writes may have finished.
+No physical Android or emulator run, vault import, automatic sync, or live AI.
+Next: user-selected note import and local indexed reading; physical picker and
+Obsidian acceptance remain open. No full roadmap phase declared accepted.

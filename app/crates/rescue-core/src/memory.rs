@@ -208,7 +208,7 @@ impl MemoryIndex {
             for entry in fs::read_dir(&directory)? {
                 if visited >= limits.max_entries {
                     index.truncated = true;
-                    break 'walk;
+                    break;
                 }
                 visited += 1;
                 entries.push(entry?);
@@ -307,6 +307,10 @@ impl MemoryIndex {
                     },
                 );
             }
+            if visited >= limits.max_entries && !stack.is_empty() {
+                index.truncated = true;
+                break;
+            }
         }
         Ok(index)
     }
@@ -389,6 +393,62 @@ impl MemoryIndex {
     }
 }
 
+/// Ranked, bounded page of notes in this snapshot.
+#[derive(Debug)]
+pub struct SearchPage<'a> {
+    pub matches: Vec<&'a Note>,
+    pub total: usize,
+}
+impl MemoryIndex {
+    pub fn search_page(
+        &self,
+        query: &str,
+        offset: usize,
+        limit: usize,
+    ) -> io::Result<SearchPage<'_>> {
+        let query = query.trim();
+        if query.is_empty()
+            || query.len() > MAX_QUERY_BYTES
+            || query.chars().any(char::is_control)
+            || limit == 0
+            || limit > MAX_SEARCH_RESULTS
+        {
+            return Err(invalid("invalid search query or limit"));
+        }
+        let query = query.to_lowercase();
+        let mut ranked: Vec<_> = self
+            .notes
+            .values()
+            .filter_map(|n| {
+                let title = n.title.to_lowercase();
+                let rank = if title == query {
+                    0
+                } else if title.starts_with(&query) {
+                    1
+                } else if title.contains(&query) {
+                    2
+                } else if n.path.to_lowercase().contains(&query) {
+                    3
+                } else if n.body.to_lowercase().contains(&query) {
+                    4
+                } else {
+                    return None;
+                };
+                Some((rank, n))
+            })
+            .collect();
+        ranked.sort_by_key(|(rank, _)| *rank);
+        let total = ranked.len();
+        let matches = ranked
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(_, note)| note)
+            .collect();
+        Ok(SearchPage { matches, total })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,6 +478,54 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn ranked_search_matches_paths_and_paginates_without_duplicates() {
+        let f = Fixture::new();
+        f.add("Z.md", "# Café\nExact title");
+        f.add("B.md", "# Café notes");
+        f.add("A.md", "# Café notes");
+        f.add("Café/Plan.md", "# Plan");
+        f.add("0.md", "# Other\nCafé body");
+        let i = MemoryIndex::build(&f.0, IndexLimits::default()).unwrap();
+        let a = i.search_page("CAFÉ", 0, 2).unwrap();
+        let b = i.search_page("CAFÉ", 2, 3).unwrap();
+        assert_eq!(a.total, 5);
+        assert_eq!(b.total, 5);
+        assert_eq!(
+            a.matches.iter().map(|n| n.path()).collect::<Vec<_>>(),
+            vec!["Z.md", "A.md"]
+        );
+        assert_eq!(
+            b.matches.iter().map(|n| n.path()).collect::<Vec<_>>(),
+            vec!["B.md", "Café/Plan.md", "0.md"]
+        );
+        assert!(
+            i.search_page("café", usize::MAX, 1)
+                .unwrap()
+                .matches
+                .is_empty()
+        );
+        assert!(i.search_page(" ", 0, 1).is_err());
+        assert!(i.search_page("x\0", 0, 1).is_err());
+        assert!(i.search_page("x", 0, 101).is_err());
+    }
+    #[test]
+    fn entry_cap_preserves_collected_notes() {
+        let f = Fixture::new();
+        f.add("A.md", "# A");
+        let limits = IndexLimits {
+            max_entries: 1,
+            ..IndexLimits::default()
+        };
+        let i = MemoryIndex::build(&f.0, limits).unwrap();
+        assert_eq!(i.notes().len(), 1);
+        assert!(!i.truncated());
+        f.add("B.md", "# B");
+        let i = MemoryIndex::build(&f.0, limits).unwrap();
+        assert_eq!(i.notes().len(), 1);
+        assert!(i.truncated());
     }
 
     #[test]

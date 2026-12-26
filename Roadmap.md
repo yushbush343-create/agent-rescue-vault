@@ -4,7 +4,7 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [ ] Phase 1 — Foundation (in progress)
 - [ ] Phase 2 — Task management (in progress)
 - [ ] Phase 3 — Rescue engine (in progress)
-- [ ] Phase 4 — Obsidian memory
+- [ ] Phase 4 — Obsidian memory (in progress)
 - [ ] Phase 5 — Agent connectivity
 - [ ] Phase 6 — Collaboration
 - [ ] Phase 7 — MCP
@@ -53,6 +53,15 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [x] Explicit selected stopped-local interruption recovery and paginated immutable checkpoint history (QA16)
 - [ ] Real agent disconnect/stall evidence and distributed execution protection (requires provider integration)
 - [ ] Physical Android recovery workflow verification
+
+## Phase 4 checkpoint
+- [x] Bounded read-only core Markdown indexing and wiki-link resolution; ranked title/path/body search and pagination (QA17 core API)
+- [x] Native Memory workspace with searchable retained local activity and paginated results (QA17)
+- [x] Identity-redacted exact Markdown preview, double revision validation, explicit user-selected Android document export, cancellation/failure handling (QA17 host/build verification)
+- [ ] Physical Android document-picker export and Obsidian open/manual GitSync verification
+- [ ] Import user-selected vault Markdown into local private index; linked note browsing
+- [ ] Git synchronization, conflict detection and shared agent memory
+- [ ] UI accessibility/large-text and lifecycle acceptance on Android
 
 See [[Master Development Prompt]], [[Project Status]], [[Architecture]].
 

@@ -1,6 +1,12 @@
 package dev.agentrescue.mobile;
 
 import android.app.Activity;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import android.animation.ValueAnimator;
 import android.graphics.Insets;
 import android.os.Build;
@@ -51,6 +57,63 @@ public final class RescueActivity extends Activity {
     private native void nativeDestroy(long session);
     private native boolean nativeBack(long session);
     private native void nativeResume(long session);
+    private native String nativeApprovedMarkdown(long session);
+    private native void nativeExportResult(long session,int status);
+    private static final int MARKDOWN_REQUEST=17306;
+    private static final int MAX_MARKDOWN_BYTES=8192;
+    private boolean exportPicking,exportWriting;
+    private void reportExport(long owner,int status) {
+        if(owner!=0 && session==owner && !isDestroyed()) nativeExportResult(owner,status);
+    }
+    private void beginMarkdownExport(String filename) {
+        if(exportPicking||exportWriting||session==0)return;
+        final long owner=session;
+        if(!"agent-rescue-history.md".equals(filename)){
+            new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){reportExport(owner,2);}});
+            return;
+        }
+        Intent save=new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        save.addCategory(Intent.CATEGORY_OPENABLE);
+        save.setType("text/markdown");
+        save.putExtra(Intent.EXTRA_TITLE,filename);
+        exportPicking=true;
+        try { startActivityForResult(save,MARKDOWN_REQUEST); }
+        catch(RuntimeException unavailable) {
+            exportPicking=false;
+            new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){reportExport(owner,2);}});
+        }
+    }
+    @Override protected void onActivityResult(int request,int result,Intent data) {
+        super.onActivityResult(request,result,data);
+        if(request!=MARKDOWN_REQUEST||!exportPicking)return;
+        exportPicking=false;
+        final long owner=session;
+        if(owner==0||isDestroyed())return;
+        if(result!=RESULT_OK){reportExport(owner,0);return;}
+        final Uri uri=data==null?null:data.getData();
+        if(uri==null||!"content".equals(uri.getScheme())){reportExport(owner,2);return;}
+        final String approved;
+        try { approved=nativeApprovedMarkdown(owner); }
+        catch(RuntimeException invalid) { reportExport(owner,2);return; }
+        if(approved==null){reportExport(owner,3);return;}
+        if(approved.length()>MAX_MARKDOWN_BYTES){reportExport(owner,2);return;}
+        final byte[] bytes=approved.getBytes(StandardCharsets.UTF_8);
+        if(bytes.length==0||bytes.length>MAX_MARKDOWN_BYTES){reportExport(owner,2);return;}
+        exportWriting=true;
+        final android.content.ContentResolver resolver=getApplicationContext().getContentResolver();
+        try { new Thread(new Runnable(){public void run(){
+            try(OutputStream out=resolver.openOutputStream(uri,"wt")) {
+                if(out==null)throw new java.io.IOException("Document unavailable");
+                out.write(bytes);
+                out.flush();
+            } catch(java.io.IOException|RuntimeException failed) {
+                new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){exportWriting=false;reportExport(owner,2);}});
+                return;
+            }
+            new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){exportWriting=false;reportExport(owner,1);}});
+        }},"agent-rescue-export").start(); }
+        catch(RuntimeException unavailable) { exportWriting=false; reportExport(owner,2); }
+    }
     private long session;
     private LinearLayout content;
     private EditText input;
@@ -67,6 +130,7 @@ public final class RescueActivity extends Activity {
         if(Build.VERSION.SDK_INT>=30)getWindow().setDecorFitsSystemWindows(false);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         session = nativeCreate(getFilesDir().getAbsolutePath(), systemDark());
+        if(state!=null&&state.getBoolean("markdown_export_pending"))Toast.makeText(this,"Previous export status unavailable; check the chosen file before retrying.",Toast.LENGTH_LONG).show();
     }
     @Override public void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
@@ -83,7 +147,12 @@ public final class RescueActivity extends Activity {
     }
     private void resetMotion(View view){if(view!=null){view.animate().cancel();view.setAlpha(1);view.setTranslationY(0);}}
     @Override public void onPause(){resetMotion(content);resetMotion(feedbackTarget);super.onPause();}
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putBoolean("markdown_export_pending",exportPicking||exportWriting);
+    }
     @Override public void onDestroy() {
+        exportPicking=false;
         resetMotion(content);resetMotion(feedbackTarget);
         if (session != 0) {
             nativeDestroy(session);
@@ -418,6 +487,8 @@ public final class RescueActivity extends Activity {
                     c.drawRoundRect(new RectF(4,3,20,21),2,2,p);line(c,8,8,10,10);line(c,10,10,14,6);line(c,8,15,16,15);break;
                 case "Agents":
                     c.drawCircle(12,6.5f,3,p);c.drawRoundRect(new RectF(5,12,19,21),3,3,p);line(c,2,9,5,9);line(c,19,9,22,9);break;
+                case "Memory":
+                    c.drawRoundRect(new RectF(5,3,19,21),2,2,p);line(c,9,8,15,8);line(c,9,12,15,12);line(c,9,16,13,16);break;
                 case "Projects":
                     Path folder=new Path();folder.moveTo(3,6);folder.lineTo(10,6);folder.lineTo(13,9);folder.lineTo(21,9);folder.lineTo(21,20);folder.lineTo(3,20);folder.close();c.drawPath(folder,p);break;
                 case "Settings":

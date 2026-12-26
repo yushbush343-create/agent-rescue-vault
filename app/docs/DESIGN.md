@@ -39,3 +39,17 @@ A two-step native recovery form uses the existing stitch rail to guide summary a
 
 ## QA16
 Checkpoint History is a bounded read-only list with six revisions per page. Opening a revision validates its immutable snapshot and shows the saved private summary and next action, expressly current or historical. Returning to task never rolls it back. A separate explicit recovery action marks only the selected stopped simulation, not all workspace tasks. No real provider disconnect/stall detection is claimed.
+
+## QA17 — Memory
+Memory becomes the fifth workspace destination using the same original forest/lime
+identity, flat local event ledger, searchable text, compact scope indicator, and
+three-step review rail. Search results precede the Obsidian transfer action;
+the actual reviewed Markdown is retained verbatim. Empty and no-match states
+are distinct. Narrow or scaled layouts fall back to a 3+2 navigation grid.
+Export accurately separates device-local activity, document creation and manual
+GitSync. No imported note or sync status is implied.
+Research: [Material 3 search](https://m3.material.io/components/search/guidelines),
+[Android accessibility](https://developer.android.com/guide/topics/ui/accessibility/views/apps-views),
+[Android document picker](https://developer.android.com/training/data-storage/shared/documents-files#create-file).
+Four new host controller scenarios inspected at 320/360/430px plus large-text
+approximation. Native accessibility, motion and physical screenshots remain open.
