@@ -19,7 +19,6 @@ fn invalid() -> io::Error {
 /// Reject token-shaped destination metadata before creating credentialed
 /// requests or write intents. This is a conservative prefix check, not a
 /// general secret scanner or proof that a string contains no credentials.
-#[cfg(feature = "authenticated-git")]
 pub(crate) fn is_credential_shaped_git_label(label: &str) -> bool {
     const PREFIXES: &[&str] = &["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"];
     label.split('/').any(|component| {

@@ -13,6 +13,7 @@ pub mod git_public_snapshot;
 pub mod git_remote;
 pub mod git_snapshot_compare;
 pub mod git_tree;
+pub mod git_write_plan;
 pub mod memory;
 pub mod memory_context;
 pub mod memory_context_receipt;
