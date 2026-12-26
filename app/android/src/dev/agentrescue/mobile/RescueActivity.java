@@ -6,6 +6,10 @@ import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import java.io.OutputStream;
+import java.io.InputStream;
+import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import android.animation.ValueAnimator;
 import android.graphics.Insets;
@@ -66,7 +70,7 @@ public final class RescueActivity extends Activity {
         if(owner!=0 && session==owner && !isDestroyed()) nativeExportResult(owner,status);
     }
     private void beginMarkdownExport(String filename) {
-        if(exportPicking||exportWriting||session==0)return;
+        if(exportPicking||exportWriting||importPicking||importReading||session==0)return;
         final long owner=session;
         if(!"agent-rescue-history.md".equals(filename)){
             new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){reportExport(owner,2);}});
@@ -85,6 +89,7 @@ public final class RescueActivity extends Activity {
     }
     @Override protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data);
+        if(request==IMPORT_MARKDOWN_REQUEST){readMarkdownResult(result,data);return;}
         if(request!=MARKDOWN_REQUEST||!exportPicking)return;
         exportPicking=false;
         final long owner=session;
@@ -114,6 +119,62 @@ public final class RescueActivity extends Activity {
         }},"agent-rescue-export").start(); }
         catch(RuntimeException unavailable) { exportWriting=false; reportExport(owner,2); }
     }
+    private native void nativeImportedMarkdown(long session,String text,int status);
+    private static final int IMPORT_MARKDOWN_REQUEST=17307;
+    private static final int MAX_IMPORT_MARKDOWN_BYTES=65536;
+    private boolean importPicking,importReading;
+    private void reportImport(long owner,String text,int status){
+        if(owner!=0&&session==owner&&!isDestroyed())nativeImportedMarkdown(owner,text,status);
+    }
+    private void beginMarkdownImport(){
+        if(session==0)return;
+        final long owner=session;
+        if(importPicking||importReading||exportPicking||exportWriting){
+            new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){reportImport(owner,"",2);}});
+            return;
+        }
+        Intent open=new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        open.addCategory(Intent.CATEGORY_OPENABLE);
+        open.setType("text/*");
+        open.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,false);
+        importPicking=true;
+        try {startActivityForResult(open,IMPORT_MARKDOWN_REQUEST);}
+        catch(RuntimeException unavailable){
+            importPicking=false;
+            new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){reportImport(owner,"",2);}});
+        }
+    }
+    private void readMarkdownResult(int result,Intent data){
+        if(!importPicking)return;
+        importPicking=false;
+        final long owner=session;
+        if(owner==0||isDestroyed())return;
+        if(result!=RESULT_OK){reportImport(owner,"",0);return;}
+        final Uri uri=data==null?null:data.getData();
+        if(uri==null||!"content".equals(uri.getScheme())){reportImport(owner,"",2);return;}
+        if(data.getClipData()!=null && (data.getClipData().getItemCount()!=1 || !uri.equals(data.getClipData().getItemAt(0).getUri()))){reportImport(owner,"",2);return;}
+        importReading=true;
+        final android.content.ContentResolver resolver=getApplicationContext().getContentResolver();
+        try {new Thread(new Runnable(){public void run(){
+            final String markdown;
+            try(InputStream source=resolver.openInputStream(uri)){
+                if(source==null)throw new java.io.IOException("Document unavailable");
+                ByteArrayOutputStream buffer=new ByteArrayOutputStream();
+                byte[] chunk=new byte[4096];
+                for(int count;(count=source.read(chunk))!=-1;){
+                    if(count<=0||count>MAX_IMPORT_MARKDOWN_BYTES-buffer.size())throw new java.io.IOException("Invalid document size");
+                    buffer.write(chunk,0,count);
+                }
+                if(buffer.size()==0)throw new java.io.IOException("Empty document");
+                markdown=StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(buffer.toByteArray())).toString();
+            } catch(java.io.IOException|RuntimeException failed){
+                new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){importReading=false;reportImport(owner,"",2);}});
+                return;
+            }
+            new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){importReading=false;reportImport(owner,markdown,1);}});
+        }},"agent-rescue-import").start();}
+        catch(RuntimeException unavailable){importReading=false;reportImport(owner,"",2);}
+    }
     private long session;
     private LinearLayout content;
     private EditText input;
@@ -130,6 +191,7 @@ public final class RescueActivity extends Activity {
         if(Build.VERSION.SDK_INT>=30)getWindow().setDecorFitsSystemWindows(false);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         session = nativeCreate(getFilesDir().getAbsolutePath(), systemDark());
+        if(state!=null&&state.getBoolean("markdown_import_pending"))Toast.makeText(this,"Previous import interrupted; check copied notes before retrying.",Toast.LENGTH_LONG).show();
         if(state!=null&&state.getBoolean("markdown_export_pending"))Toast.makeText(this,"Previous export status unavailable; check the chosen file before retrying.",Toast.LENGTH_LONG).show();
     }
     @Override public void onConfigurationChanged(Configuration configuration) {
@@ -150,9 +212,11 @@ public final class RescueActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putBoolean("markdown_export_pending",exportPicking||exportWriting);
+        state.putBoolean("markdown_import_pending",importPicking||importReading);
     }
     @Override public void onDestroy() {
         exportPicking=false;
+        importPicking=false;
         resetMotion(content);resetMotion(feedbackTarget);
         if (session != 0) {
             nativeDestroy(session);

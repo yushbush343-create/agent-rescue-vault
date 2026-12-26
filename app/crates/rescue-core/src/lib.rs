@@ -3,6 +3,7 @@ pub mod dashboard;
 pub mod database;
 pub mod memory;
 pub mod memory_export;
+pub mod memory_library;
 pub mod preferences;
 pub mod recovery;
 pub mod simulation;

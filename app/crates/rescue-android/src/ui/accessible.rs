@@ -11,6 +11,9 @@ use std::path::PathBuf;
 enum Screen {
     Projects,
     Memory,
+    Notes,
+    Note,
+    RemoveNote,
     ExportReview,
     Recovery,
     Dependencies,
@@ -32,6 +35,15 @@ enum Screen {
 enum Command {
     OpenProject(String),
     SearchHistory,
+    SearchNotes,
+    ClearNotesSearch,
+    NotesPage(usize),
+    OpenNote(u64),
+    NotePage(usize),
+    BeginImport,
+    ConfirmRemoveNote,
+    RemoveSelectedNote,
+
     ClearHistorySearch,
     HistoryPage(usize),
     ReviewExport,
@@ -190,6 +202,14 @@ struct Controller {
     checkpoint_review: Option<rescue_core::recovery::RecoveryPackage>,
     checkpoint_revisions: Vec<u64>,
     history_query: String,
+    notes_query: String,
+    notes_page: usize,
+    note_page: usize,
+    notes: Vec<rescue_core::memory_library::NoteSummary>,
+    selected_note: Option<rescue_core::memory_library::LibraryNote>,
+    notes_error: bool,
+    import_pending: bool,
+    notes_notice: String,
     history_page: usize,
     export_preview: Option<rescue_core::memory_export::HistoryExportPreview>,
     // 0 idle, 1 awaiting picker, 2 exact bytes issued to platform.
@@ -234,6 +254,14 @@ impl Controller {
             checkpoint_review: None,
             checkpoint_revisions: Vec::new(),
             history_query: String::new(),
+            notes_query: String::new(),
+            notes_page: 0,
+            note_page: 0,
+            notes: vec![],
+            selected_note: None,
+            notes_error: false,
+            import_pending: false,
+            notes_notice: String::new(),
             history_page: 0,
             export_preview: None,
             export_stage: 0,
@@ -261,6 +289,15 @@ impl Controller {
         let cmd = match self.screen {
             Screen::Projects => return false,
             Screen::Memory => Command::Action(Action::Navigate(Route::Dashboard)),
+            Screen::Notes => {
+                if self.import_pending {
+                    return true;
+                } else {
+                    Command::Screen(Screen::Memory)
+                }
+            }
+            Screen::Note => Command::Screen(Screen::Notes),
+            Screen::RemoveNote => Command::Screen(Screen::Note),
             Screen::ExportReview => {
                 if self.export_stage != 0 {
                     return true;
@@ -333,6 +370,12 @@ impl Controller {
         if screen == Screen::Memory {
             self.ui.refresh();
         }
+        if screen == Screen::Notes {
+            self.refresh_notes();
+        }
+        if !matches!(screen, Screen::Note | Screen::RemoveNote) {
+            self.selected_note = None;
+        }
         self.screen = screen;
         self.dependency_draft.clear();
         self.editor_page = 0;
@@ -366,11 +409,19 @@ impl Controller {
         }
     }
     fn execute(&mut self, cmd: Command, input: String) {
-        if self.export_stage != 0 {
+        if self.export_stage != 0 || self.import_pending {
             return;
         }
         self.error.clear();
         self.confirmed_feedback = false;
+        if matches!(cmd, Command::SearchNotes) {
+            if input.len() > 256 || input.chars().any(char::is_control) {
+                self.error =
+                    "Search must be 256 bytes or fewer, without control characters.".into();
+                return;
+            }
+            self.notes_query = input.trim().to_owned();
+        }
         if matches!(cmd, Command::SearchHistory) {
             if input.len() > 256 || input.chars().any(char::is_control) {
                 self.error =
@@ -420,6 +471,55 @@ impl Controller {
                 && self.ui.project.as_ref().map(Project::revision) != before;
         }
     }
+    fn memory_library(&self) -> rescue_core::memory_library::MemoryLibrary {
+        rescue_core::memory_library::MemoryLibrary::new(&self.root)
+    }
+    fn refresh_notes(&mut self) {
+        let library = self.memory_library();
+        let result = if self.notes_query.is_empty() {
+            library.list()
+        } else {
+            library.search(&self.notes_query)
+        };
+        match result {
+            Ok(notes) => {
+                self.notes = notes;
+                self.notes_error = false;
+                self.notes_page = self.notes_page.min(self.notes.len().div_ceil(6).max(1) - 1);
+            }
+            Err(_) => {
+                self.notes.clear();
+                self.notes_error = true;
+            }
+        }
+    }
+    fn finish_import(&mut self, text: &str, status: i32) {
+        if !self.import_pending || self.screen != Screen::Notes {
+            return;
+        }
+        self.import_pending = false;
+        self.notes_notice=match status {
+            0=>"Import cancelled.".into(),
+            1=>match self.memory_library().import(text.as_bytes()){
+                Ok((_,true))=>"Private copy saved on this device.".into(),
+                Ok((_,false))=>"This exact note is already copied.".into(),
+                Err(_)=>"Could not save note. Use non-empty UTF-8 text up to 64 KiB; limit 16 copies. Existing copies unchanged unless storage failed during save.".into(),
+            },
+            _=>"Unable to read selected document. No copy made.".into(),
+        };
+        if status == 1 {
+            self.notes_query.clear();
+            self.notes_page = 0;
+        }
+        self.refresh_notes();
+    }
+    // Page by Unicode scalar values; never split encoded text or interpret Markdown.
+    fn note_page_text(body: &str, page: usize) -> (String, usize) {
+        let count = body.chars().count();
+        let pages = count.div_ceil(4096).max(1);
+        let page = page.min(pages - 1);
+        (body.chars().skip(page * 4096).take(4096).collect(), pages)
+    }
     fn current_export(
         &self,
     ) -> rescue_core::Result<&rescue_core::memory_export::HistoryExportPreview> {
@@ -461,6 +561,65 @@ impl Controller {
     }
     fn apply(&mut self, cmd: Command) -> rescue_core::Result<()> {
         match cmd {
+            Command::SearchNotes => {
+                if self.screen != Screen::Notes {
+                    return Err(rescue_core::RescueError::Invalid("notes closed"));
+                }
+                self.notes_page = 0;
+                self.refresh_notes();
+            }
+            Command::ClearNotesSearch => {
+                self.notes_query.clear();
+                self.notes_page = 0;
+                self.refresh_notes();
+            }
+            Command::NotesPage(page) => {
+                self.notes_page = page;
+                self.refresh_notes();
+            }
+            Command::OpenNote(id) => {
+                if self.screen != Screen::Notes {
+                    return Err(rescue_core::RescueError::Invalid("notes closed"));
+                }
+                self.selected_note = Some(
+                    self.memory_library()
+                        .get(id)
+                        .map_err(|_| rescue_core::RescueError::Invalid("note unavailable"))?,
+                );
+                self.note_page = 0;
+                self.screen = Screen::Note;
+            }
+            Command::NotePage(page) => {
+                self.note_page = page;
+            }
+            Command::BeginImport => {
+                if self.screen != Screen::Notes {
+                    return Err(rescue_core::RescueError::Invalid("notes closed"));
+                }
+                self.import_pending = true;
+                self.notes_notice.clear();
+            }
+            Command::ConfirmRemoveNote => {
+                if self.screen != Screen::Note || self.selected_note.is_none() {
+                    return Err(rescue_core::RescueError::Invalid("no selected note"));
+                }
+                self.screen = Screen::RemoveNote;
+            }
+            Command::RemoveSelectedNote => {
+                if self.screen != Screen::RemoveNote {
+                    return Err(rescue_core::RescueError::Invalid("confirm removal first"));
+                }
+                let id = self
+                    .selected_note
+                    .as_ref()
+                    .ok_or(rescue_core::RescueError::Invalid("note unavailable"))?
+                    .id;
+                self.memory_library().remove(id).map_err(|_| {
+                    rescue_core::RescueError::Invalid("could not remove private copy")
+                })?;
+                self.notes_notice = "Private copy removed. Original document unchanged.".into();
+                self.choose_screen(Screen::Notes);
+            }
             Command::SearchHistory => {
                 if self.screen != Screen::Memory {
                     return Err(rescue_core::RescueError::Invalid("memory closed"));
@@ -986,12 +1145,18 @@ impl Controller {
         } else {
             String::new()
         };
-        let page = if self.screen == Screen::Recovery {
-            self.recovery_page
+        let page = match self.screen {
+            Screen::Recovery => self.recovery_page,
+            Screen::Notes => self.notes_page,
+            Screen::Note => self.note_page,
+            _ => 0,
+        };
+        let note = if self.screen == Screen::Note {
+            self.selected_note.as_ref().map(|n| n.id).unwrap_or(0)
         } else {
             0
         };
-        format!("{:?}:{project}:{route}:{task}:{page}", self.screen)
+        format!("{:?}:{project}:{route}:{task}:{page}:{note}", self.screen)
     }
     fn recovery_pages(&self) -> usize {
         self.ui.project.as_ref().map_or(1, |p| {
@@ -1007,6 +1172,9 @@ impl Controller {
         let mut p = Presentation::new(match self.screen {
             Screen::Projects => "Projects",
             Screen::Memory => "Memory",
+            Screen::Notes => "Imported notes",
+            Screen::Note => "Read note",
+            Screen::RemoveNote => "Remove copy",
             Screen::ExportReview => "Review Markdown",
             Screen::Recovery => "Recovery queue",
             Screen::Dependencies => "Prerequisites",
@@ -1033,6 +1201,93 @@ impl Controller {
             p.error(format!("Error: {}", self.error));
         }
         match self.screen {
+            Screen::Notes => {
+                p.widgets.push(Widget::FocusRow(
+                    "Private note library".into(),
+                    "Copies on this device · available across local projects".into(),
+                    "Offline".into(),
+                ));
+                p.secondary("Select one UTF-8 text document (up to 64 KiB, 16 copies total). Copies stay on this device; the source is unchanged. No upload or Git operation.");
+                if !self.notes_notice.is_empty() {
+                    p.text(&self.notes_notice);
+                }
+                if self.import_pending {
+                    p.secondary("Waiting for selected document…");
+                    return p;
+                }
+                p.button("Import Markdown note", Command::BeginImport);
+                if self.notes_error {
+                    p.error("Private note storage unavailable; existing data was not reset.");
+                    p.button("Retry", Command::Screen(Screen::Notes));
+                } else {
+                    p.input("Search copied notes", self.notes_query.clone(), false);
+                    p.button("Search notes", Command::SearchNotes);
+                    if !self.notes_query.is_empty() {
+                        p.button("Clear search", Command::ClearNotesSearch);
+                    }
+                    let pages = self.notes.len().div_ceil(6).max(1);
+                    let page = self.notes_page.min(pages - 1);
+                    if self.notes.is_empty() {
+                        p.empty(if self.notes_query.is_empty() {
+                            "No copied notes yet"
+                        } else {
+                            "No matching notes"
+                        });
+                    } else {
+                        p.secondary(format!(
+                            "{} {} found",
+                            self.notes.len(),
+                            if self.notes.len() == 1 {
+                                "copy"
+                            } else {
+                                "copies"
+                            }
+                        ));
+                    }
+                    for n in self.notes.iter().skip(page * 6).take(6) {
+                        p.row(
+                            &n.title,
+                            format!("Copy {} · {} bytes", n.id, n.byte_count),
+                            "Private",
+                            Command::OpenNote(n.id),
+                        );
+                    }
+                    if page > 0 {
+                        p.button("Previous page", Command::NotesPage(page - 1));
+                    }
+                    if page + 1 < pages {
+                        p.button("Next page", Command::NotesPage(page + 1));
+                    }
+                }
+                p.button("Back to Memory", Command::Screen(Screen::Memory));
+            }
+            Screen::Note => {
+                if let Some(n) = &self.selected_note {
+                    p.empty(n.summary().title);
+                    p.secondary("Read-only local copy · Not synced. Links and markup are displayed as text.");
+                    let (text, pages) = Self::note_page_text(&n.body, self.note_page);
+                    let page = self.note_page.min(pages - 1);
+                    p.secondary(format!("Copy {} · Page {} of {}", n.id, page + 1, pages));
+                    p.text(text);
+                    if page > 0 {
+                        p.button("Previous text page", Command::NotePage(page - 1));
+                    }
+                    if page + 1 < pages {
+                        p.button("Next text page", Command::NotePage(page + 1));
+                    }
+                    p.button("Remove private copy", Command::ConfirmRemoveNote);
+                }
+                p.button("Back to imported notes", Command::Screen(Screen::Notes));
+            }
+            Screen::RemoveNote => {
+                if let Some(n) = &self.selected_note {
+                    p.empty("Remove this private copy?");
+                    p.text(n.summary().title);
+                    p.secondary("Only this app's copy is removed. The original document and GitSync vault are not changed.");
+                    p.button("Remove copy", Command::RemoveSelectedNote);
+                }
+                p.button("Cancel", Command::Screen(Screen::Note));
+            }
             Screen::Memory => {
                 let Some(project) = &self.ui.project else {
                     p.text("No project open");
@@ -1053,6 +1308,12 @@ impl Controller {
                 if !self.export_notice.is_empty() {
                     p.text(&self.export_notice);
                 }
+                p.row(
+                    "Imported notes",
+                    "Read private copies of selected documents",
+                    "Open",
+                    Command::Screen(Screen::Notes),
+                );
                 p.heading("Local activity");
                 p.input(
                     "Search task titles or activity",
@@ -1145,7 +1406,7 @@ impl Controller {
                     false,
                     self.export_stage == 2,
                 );
-                p.secondary("Your GitSync vault may be public. Names, raw identifiers, recovery text and logs are excluded. Review the full note before saving.");
+                p.secondary("Your GitSync vault may be public. Names, raw identifiers, recovery text, imported notes and logs are excluded. Review the full note before saving.");
                 if let Some(preview) = &self.export_preview {
                     p.heading("Exact Markdown preview");
                     p.text(preview.markdown());
@@ -1776,6 +2037,7 @@ fn primary_action(cmd: &Command) -> bool {
                     | Screen::Recovery
                     | Screen::Assignment
             )
+            | Command::BeginImport
             | Command::ReviewExport
             | Command::BeginExport
             | Command::CheckpointContinue
@@ -2188,8 +2450,19 @@ mod jni_bridge {
                     {
                         let launch = matches!(command, Command::BeginExport)
                             && s.controller.export_stage == 0;
+                        let open =
+                            matches!(command, Command::BeginImport) && !s.controller.import_pending;
                         s.controller.execute(command, value);
                         render(env, &activity, s)?;
+                        if open && s.controller.import_pending {
+                            env.call_method(
+                                &activity,
+                                jni_str!("beginMarkdownImport"),
+                                jni_sig!("()V"),
+                                &[],
+                            )?
+                            .v()?;
+                        }
                         if launch && s.controller.export_stage == 1 {
                             let filename = env.new_string(
                                 s.controller
@@ -2206,6 +2479,31 @@ mod jni_bridge {
                             )?
                             .v()?;
                         }
+                    }
+                    Ok(())
+                })
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    }
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_agentrescue_mobile_RescueActivity_nativeImportedMarkdown<'a>(
+        mut owner: EnvUnowned<'a>,
+        activity: JObject<'a>,
+        session: jlong,
+        text: JString<'a>,
+        status: jint,
+    ) {
+        owner
+            .with_env(|env| -> jni::errors::Result<()> {
+                SESSION.with(|slot| {
+                    if let Some(s) = slot
+                        .borrow_mut()
+                        .as_mut()
+                        .filter(|s| s.id == session && s.controller.import_pending)
+                    {
+                        let text = text.try_to_string(env)?;
+                        s.controller.finish_import(&text, status);
+                        render(env, &activity, s)?;
                     }
                     Ok(())
                 })
@@ -2275,6 +2573,7 @@ mod jni_bridge {
                                 | Screen::CheckpointSummary
                                 | Screen::CheckpointNext
                                 | Screen::Memory
+                                | Screen::Notes
                         ) {
                             render(env, &activity, s)?;
                         }
@@ -2318,11 +2617,18 @@ mod jni_bridge {
                     if let Some(s) = current.as_mut().filter(|s| s.id == session)
                         && matches!(
                             s.controller.screen,
-                            Screen::Main | Screen::Projects | Screen::Recovery | Screen::Memory
+                            Screen::Main
+                                | Screen::Projects
+                                | Screen::Recovery
+                                | Screen::Memory
+                                | Screen::Notes
                         )
+                        && !s.controller.import_pending
                     {
                         if s.controller.screen == Screen::Projects {
                             s.controller.refresh_catalog();
+                        } else if s.controller.screen == Screen::Notes {
+                            s.controller.refresh_notes();
                         } else {
                             s.controller.ui.refresh();
                             if s.controller.screen == Screen::Recovery {
@@ -2416,6 +2722,22 @@ mod tests {
         dump(c.presentation(), "Overview / empty", &mut out);
         command(&mut c, Command::Screen(Screen::Memory), "");
         dump(c.presentation(), "Memory / empty", &mut out);
+        command(&mut c, Command::Screen(Screen::Notes), "");
+        dump(c.presentation(), "Notes / empty", &mut out);
+        command(&mut c, Command::BeginImport, "");
+        c.finish_import(
+            "# Character pipeline\n\nReview topology before rigging.\n[[Animation notes]]",
+            1,
+        );
+        dump(c.presentation(), "Notes / imported", &mut out);
+        command(&mut c, Command::SearchNotes, "character");
+        dump(c.presentation(), "Notes / search", &mut out);
+        command(&mut c, Command::OpenNote(1), "");
+        dump(c.presentation(), "Note / read", &mut out);
+        command(&mut c, Command::ConfirmRemoveNote, "");
+        dump(c.presentation(), "Note / remove confirmation", &mut out);
+        command(&mut c, Command::Screen(Screen::Notes), "");
+        command(&mut c, Command::Screen(Screen::Memory), "");
         command(
             &mut c,
             Command::Action(Action::Navigate(Route::Dashboard)),
@@ -2492,6 +2814,64 @@ mod tests {
             std::fs::write(path, out).unwrap();
         }
     }
+    #[test]
+    fn imported_note_lifecycle_is_private_and_persists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Workspace");
+        command(&mut c, Command::Screen(Screen::Memory), "");
+        command(&mut c, Command::ReviewExport, "");
+        let before = c.export_preview.as_ref().unwrap().markdown().to_owned();
+        command(&mut c, Command::Screen(Screen::Memory), "");
+        command(&mut c, Command::Screen(Screen::Notes), "");
+        command(&mut c, Command::BeginImport, "");
+        c.finish_import("private ignored", 0);
+        assert!(c.notes.is_empty());
+        c.finish_import("late callback", 1);
+        assert!(c.notes.is_empty());
+        command(&mut c, Command::BeginImport, "");
+        c.finish_import("# Café\nPRIVATE_CANARY\n[link](https://example.com)", 1);
+        assert_eq!(c.notes.len(), 1);
+        let id = c.notes[0].id;
+        command(&mut c, Command::SearchNotes, "CAFÉ");
+        assert_eq!(c.notes.len(), 1);
+        command(&mut c, Command::OpenNote(id), "");
+        assert!(
+            c.presentation()
+                .widgets
+                .iter()
+                .any(|w| matches!(w,Widget::Text(t,_) if t.contains("PRIVATE_CANARY")))
+        );
+        command(&mut c, Command::ConfirmRemoveNote, "");
+        assert!(c.back());
+        assert!(c.memory_library().get(id).is_ok());
+        command(&mut c, Command::Screen(Screen::Memory), "");
+        command(&mut c, Command::ReviewExport, "");
+        assert_eq!(c.export_preview.as_ref().unwrap().markdown(), before);
+        let mut reopened = Controller::new(tmp.path(), false);
+        command(
+            &mut reopened,
+            Command::OpenProject(c.project().unwrap().id().to_owned()),
+            "",
+        );
+        command(&mut reopened, Command::Screen(Screen::Notes), "");
+        assert_eq!(reopened.notes.len(), 1);
+        command(&mut reopened, Command::OpenNote(id), "");
+        command(&mut reopened, Command::ConfirmRemoveNote, "");
+        command(&mut reopened, Command::RemoveSelectedNote, "");
+        assert!(reopened.notes.is_empty());
+    }
+    #[test]
+    fn note_read_pagination_preserves_unicode() {
+        let body = "a日本語🌿".repeat(2000);
+        let (_, pages) = Controller::note_page_text(&body, 0);
+        let rebuilt = (0..pages)
+            .map(|p| Controller::note_page_text(&body, p).0)
+            .collect::<String>();
+        assert_eq!(body, rebuilt);
+    }
+
     #[test]
     fn local_memory_search_and_reviewed_export_lifecycle() {
         let tmp = tempfile::tempdir().unwrap();

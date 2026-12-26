@@ -1,0 +1,347 @@
+//! User-selected Markdown copies in app-private storage; no source URI or Git sync.
+use crate::{RescueError, Result, open_regular};
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
+pub const MAX_NOTES: usize = 16;
+pub const MAX_NOTE_BYTES: usize = 64 * 1024;
+const MAX_TOTAL_BYTES: usize = 1024 * 1024;
+const MAX_STORE_BYTES: usize = 8 * 1024 * 1024;
+const SNAPSHOT: &str = ".memory-library.json";
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LibraryNote {
+    pub id: u64,
+    pub body: String,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct NoteSummary {
+    pub id: u64,
+    pub title: String,
+    pub byte_count: usize,
+}
+impl LibraryNote {
+    pub fn summary(&self) -> NoteSummary {
+        let fallback = format!("Imported note {}", self.id);
+        let title = self
+            .body
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .find_map(|line| {
+                line.trim_start()
+                    .strip_prefix("# ")
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+            })
+            .unwrap_or(&fallback)
+            .chars()
+            .take(160)
+            .collect();
+        NoteSummary {
+            id: self.id,
+            title,
+            byte_count: self.body.len(),
+        }
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    version: u32,
+    next_id: u64,
+    notes: Vec<LibraryNote>,
+}
+impl Default for Snapshot {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            next_id: 1,
+            notes: vec![],
+        }
+    }
+}
+fn validate_body(body: &str) -> Result<()> {
+    if body.trim_start_matches('\u{feff}').trim().is_empty()
+        || body.len() > MAX_NOTE_BYTES
+        || body
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return Err(RescueError::Invalid("invalid Markdown copy"));
+    }
+    Ok(())
+}
+impl Snapshot {
+    fn validate(&self) -> Result<()> {
+        if self.version != 1 || self.next_id == 0 || self.notes.len() > MAX_NOTES {
+            return Err(RescueError::Invalid("memory snapshot version or quota"));
+        }
+        let mut last = 0;
+        let mut total = 0;
+        for n in &self.notes {
+            validate_body(&n.body)?;
+            if n.id <= last || n.id >= self.next_id {
+                return Err(RescueError::Invalid("memory note ID"));
+            }
+            last = n.id;
+            total += n.body.len();
+        }
+        if total > MAX_TOTAL_BYTES {
+            return Err(RescueError::Invalid("memory snapshot byte quota"));
+        }
+        Ok(())
+    }
+}
+pub struct MemoryLibrary {
+    root: PathBuf,
+}
+impl MemoryLibrary {
+    /// Trust only the app's own private directory, not a provider path.
+    pub fn new(root: impl AsRef<Path>) -> Self {
+        Self {
+            root: root.as_ref().into(),
+        }
+    }
+    fn checked_root(&self) -> Result<PathBuf> {
+        if !fs::symlink_metadata(&self.root)?.is_dir() {
+            return Err(RescueError::Invalid("memory root must be a directory"));
+        }
+        Ok(fs::canonicalize(&self.root)?)
+    }
+    fn lock(&self, root: &Path) -> Result<fs::File> {
+        let file = open_regular(
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false),
+            &root.join(".memory-library.lock"),
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if file.metadata()?.nlink() != 1 {
+                return Err(RescueError::Invalid("memory lock hard link"));
+            }
+        }
+        FileExt::lock_exclusive(&file)?;
+        Ok(file)
+    }
+    fn load(&self, root: &Path) -> Result<Snapshot> {
+        let file = match open_regular(fs::OpenOptions::new().read(true), &root.join(SNAPSHOT)) {
+            Ok(f) => f,
+            Err(RescueError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(Snapshot::default());
+            }
+            Err(e) => return Err(e),
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if file.metadata()?.nlink() != 1 {
+                return Err(RescueError::Invalid("memory snapshot hard link"));
+            }
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_STORE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_STORE_BYTES {
+            return Err(RescueError::Invalid("memory storage byte quota"));
+        }
+        let s: Snapshot = serde_json::from_slice(&bytes)?;
+        s.validate()?;
+        Ok(s)
+    }
+    fn save(&self, root: &Path, s: &Snapshot) -> Result<()> {
+        s.validate()?;
+        let bytes = serde_json::to_vec(s)?;
+        if bytes.len() > MAX_STORE_BYTES {
+            return Err(RescueError::Invalid("memory storage byte quota"));
+        }
+        let mut t = tempfile::NamedTempFile::new_in(root)?;
+        t.write_all(&bytes)?;
+        t.as_file().sync_all()?;
+        t.persist(root.join(SNAPSHOT)).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        fs::File::open(root)?.sync_all()?;
+        Ok(())
+    }
+    /// Exact duplicates return the same stable ID and false (no write).
+    pub fn import(&self, bytes: &[u8]) -> Result<(u64, bool)> {
+        if bytes.len() > MAX_NOTE_BYTES {
+            return Err(RescueError::Invalid("memory note byte quota"));
+        }
+        let body = std::str::from_utf8(bytes)
+            .map_err(|_| RescueError::Invalid("Markdown copy must be UTF-8"))?;
+        validate_body(body)?;
+        let root = self.checked_root()?;
+        let _lock = self.lock(&root)?;
+        let mut s = self.load(&root)?;
+        if let Some(n) = s.notes.iter().find(|n| n.body == body) {
+            return Ok((n.id, false));
+        }
+        let id = s.next_id;
+        s.next_id = s
+            .next_id
+            .checked_add(1)
+            .ok_or(RescueError::Invalid("memory note ID overflow"))?;
+        s.notes.push(LibraryNote {
+            id,
+            body: body.into(),
+        });
+        self.save(&root, &s)?;
+        Ok((id, true))
+    }
+    pub fn list(&self) -> Result<Vec<NoteSummary>> {
+        let root = self.checked_root()?;
+        let _lock = self.lock(&root)?;
+        Ok(self
+            .load(&root)?
+            .notes
+            .iter()
+            .map(LibraryNote::summary)
+            .collect())
+    }
+    pub fn get(&self, id: u64) -> Result<LibraryNote> {
+        let root = self.checked_root()?;
+        let _lock = self.lock(&root)?;
+        self.load(&root)?
+            .notes
+            .into_iter()
+            .find(|n| n.id == id)
+            .ok_or(RescueError::Invalid("unknown memory note"))
+    }
+    pub fn remove(&self, id: u64) -> Result<()> {
+        let root = self.checked_root()?;
+        let _lock = self.lock(&root)?;
+        let mut s = self.load(&root)?;
+        let pos = s
+            .notes
+            .iter()
+            .position(|n| n.id == id)
+            .ok_or(RescueError::Invalid("unknown memory note"))?;
+        s.notes.remove(pos);
+        self.save(&root, &s)
+    }
+    pub fn search(&self, query: &str) -> Result<Vec<NoteSummary>> {
+        let query = query.trim();
+        if query.is_empty() || query.len() > 256 || query.chars().any(char::is_control) {
+            return Err(RescueError::Invalid("memory search query"));
+        }
+        let q = query.to_lowercase();
+        let root = self.checked_root()?;
+        let _lock = self.lock(&root)?;
+        let s = self.load(&root)?;
+        let mut ranked = s
+            .notes
+            .iter()
+            .filter_map(|n| {
+                let summary = n.summary();
+                let title = summary.title.to_lowercase();
+                let rank = if title == q {
+                    0
+                } else if title.starts_with(&q) {
+                    1
+                } else if title.contains(&q) {
+                    2
+                } else if n.body.to_lowercase().contains(&q) {
+                    3
+                } else {
+                    return None;
+                };
+                Some((rank, summary))
+            })
+            .collect::<Vec<_>>();
+        ranked.sort_by_key(|(rank, summary)| (*rank, summary.id));
+        Ok(ranked.into_iter().map(|(_, summary)| summary).collect())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn selected_copies_persist_search_and_remove_without_reusing_ids() {
+        let root = tempfile::tempdir().unwrap();
+        let lib = MemoryLibrary::new(root.path());
+        let bytes = "# Café\nPrivate text".as_bytes();
+        let (a, true) = lib.import(bytes).unwrap() else {
+            panic!()
+        };
+        assert_eq!(lib.import(bytes).unwrap(), (a, false));
+        let lib = MemoryLibrary::new(root.path());
+        assert_eq!(lib.search("CAFÉ").unwrap()[0].title, "Café");
+        assert_eq!(lib.get(a).unwrap().body.as_bytes(), bytes);
+        lib.remove(a).unwrap();
+        assert!(lib.get(a).is_err());
+        assert!(lib.import(b"Revised").unwrap().0 > a);
+    }
+    #[test]
+    fn quotas_and_invalid_imports_preserve_existing_copies() {
+        let root = tempfile::tempdir().unwrap();
+        let lib = MemoryLibrary::new(root.path());
+        assert!(lib.import(&[0xff]).is_err());
+        assert!(lib.import(b"\0").is_err());
+        assert!(lib.import(b" ").is_err());
+        assert!(lib.import(&vec![b'a'; MAX_NOTE_BYTES + 1]).is_err());
+        for i in 0..MAX_NOTES {
+            let mut bytes = vec![b'a'; MAX_NOTE_BYTES];
+            bytes[0] = b'A' + i as u8;
+            lib.import(&bytes).unwrap();
+        }
+        assert!(lib.import(b"x").is_err());
+        assert_eq!(lib.list().unwrap().len(), MAX_NOTES);
+        lib.remove(1).unwrap();
+        assert!(lib.import(b"x").is_ok());
+    }
+    #[test]
+    fn concurrent_admission_never_exceeds_quota() {
+        let root = tempfile::tempdir().unwrap();
+        let lib = MemoryLibrary::new(root.path());
+        for i in 0..MAX_NOTES - 1 {
+            lib.import(format!("note {i}").as_bytes()).unwrap();
+        }
+        let barrier = std::sync::Barrier::new(2);
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                barrier.wait();
+                lib.import(b"writer one").is_ok()
+            });
+            let b = scope.spawn(|| {
+                barrier.wait();
+                lib.import(b"writer two").is_ok()
+            });
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_ne!(a, b);
+        assert_eq!(lib.list().unwrap().len(), MAX_NOTES);
+    }
+    #[test]
+    fn corrupt_snapshot_fails_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let lib = MemoryLibrary::new(root.path());
+        fs::write(root.path().join(SNAPSHOT), b"{}").unwrap();
+        assert!(lib.list().is_err());
+        assert!(lib.import(b"x").is_err());
+        assert_eq!(fs::read(root.path().join(SNAPSHOT)).unwrap(), b"{}");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn symlink_and_hardlink_snapshots_rejected() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let external = other.path().join("note");
+        fs::write(&external, b"{}").unwrap();
+        symlink(&external, root.path().join(SNAPSHOT)).unwrap();
+        let lib = MemoryLibrary::new(root.path());
+        assert!(lib.import(b"x").is_err());
+        fs::remove_file(root.path().join(SNAPSHOT)).unwrap();
+        fs::hard_link(&external, root.path().join(SNAPSHOT)).unwrap();
+        assert!(lib.import(b"x").is_err());
+        assert_eq!(fs::read(&external).unwrap(), b"{}");
+    }
+}

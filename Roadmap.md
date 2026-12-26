@@ -59,7 +59,8 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [x] Native Memory workspace with searchable retained local activity and paginated results (QA17)
 - [x] Identity-redacted exact Markdown preview, double revision validation, explicit user-selected Android document export, cancellation/failure handling (QA17 host/build verification)
 - [ ] Physical Android document-picker export and Obsidian open/manual GitSync verification
-- [ ] Import user-selected vault Markdown into local private index; linked note browsing
+- [x] Import user-selected Markdown copies, private durable local search, paginated reader and confirmed removal (QA18 host/build)
+- [ ] Resolve linked imported notes and browse project relationships; physical import/reopen verification
 - [ ] Git synchronization, conflict detection and shared agent memory
 - [ ] UI accessibility/large-text and lifecycle acceptance on Android
 

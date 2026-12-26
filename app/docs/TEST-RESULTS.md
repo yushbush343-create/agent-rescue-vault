@@ -112,3 +112,11 @@
 - Browser host preview: 25 controller-derived screens; new Memory/export screens across 16 viewport/text-scale checks, no browser errors or horizontal overflow. Not actual Android screenshots.
 - QA17 package dev.agentrescue.mobile.qa17, 17/0.1.16, SHA256 6e98ddbd2c9150d15ec03fa578b77566c2d3535e9a4a9823218d4b8b8c3886b0.
 - Real Android SAF/Obsidian launch, write, cancel, provider failure, rotation, lifecycle and GitSync tests pending. Note export is user-selected one-file write, not atomic Git sync; no claim of provider no-clobber. Stalls and partial files possible.
+
+## QA18 — private imported note library
+- Six specialists, two more development/review waves. Host Rust 144 test entries, no failures/skips, fmt and host/ARM64 Clippy passed.
+- Core: exact duplicate, 64 KiB/16 quota, concurrent admission, malformed snapshot, symlink/hardlink refusal, stable IDs and persistence. Controller: cancel/late import, exact export unaffected, Unicode pagination, private copy removal and reopen.
+- JVM layout 54 + motion 36 cases passed. SDK35 signed ARM64 build verified (v2/v3, CRC, ELF and JNI, alignment).
+- Thirty controller fixtures; five new note states, 20 viewport/large-text browser checks, no horizontal overflow or browser errors. Not Android screenshots.
+- QA18 same package/key as QA17, SHA256 c20a666484e34c405c2db90629de6b84411076c487b760c129f0562ffa78b550.
+- Device checks: Android SAF source provider, strict picker MIME, cancellation, slow provider, process death, reopen, accessibility, and real Obsidian interaction. No source modification, Git sync or physical test claimed.

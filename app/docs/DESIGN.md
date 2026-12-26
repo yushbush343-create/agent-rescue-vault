@@ -53,3 +53,11 @@ Research: [Material 3 search](https://m3.material.io/components/search/guideline
 [Android document picker](https://developer.android.com/training/data-storage/shared/documents-files#create-file).
 Four new host controller scenarios inspected at 320/360/430px plus large-text
 approximation. Native accessibility, motion and physical screenshots remain open.
+
+## QA18 — private notes
+A dedicated reader separates local imported copies from the activity ledger
+and public-facing metadata export. Status explicitly says available across local
+projects and offline, not connected to a live vault. Search, compact count,
+six-note pages, bounded raw text and a separate removal confirmation keep
+navigation deliberate. Host screenshots of empty, populated, search, reader
+and removal states inspected. Real native render and accessibility remain open.

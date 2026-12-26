@@ -194,3 +194,27 @@ fail, leave partial files, or stall; interrupted writes may have finished.
 No physical Android or emulator run, vault import, automatic sync, or live AI.
 Next: user-selected note import and local indexed reading; physical picker and
 Obsidian acceptance remain open. No full roadmap phase declared accepted.
+
+## QA18 — private imported note library
+Six specialists across two further waves (four waves total for QA17–18).
+The Memory workspace now opens a separate local note library shared across the
+device's local projects: choose one UTF-8 text document in the Android picker,
+save a private copy, search title/body, open inert plain Markdown in 4096-character
+pages, explicitly confirm removal. No provider URI retained, external document
+modified, network request or persistent storage permission. Exact duplicates
+reuse their ID. Cap 16 copies, 64 KiB each, 1 MiB aggregate; atomic locked snapshot,
+monotone IDs, corrupt/symlink/hardlink rejection, concurrent admission regression.
+Project history export remains byte-identical before/after importing private
+note text. Removal affects the active copy, not secure erasure or original file.
+144 Rust entries, no failures/skips; 90 JVM policy cases; host/ARM64 Clippy,
+signed ARM64 package and alignment checks pass; 30 controller fixtures,
+20 new-note browser layout checks with no horizontal overflow/browser errors.
+QA18 updates QA17 using the same package dev.agentrescue.mobile.qa17 and signing
+identity, version 18/0.1.17; SHA256
+c20a666484e34c405c2db90629de6b84411076c487b760c129f0562ffa78b550.
+Physical file picker, lifecycle, native appearance, accessibility, and provider
+behavior remain unverified. Provider may not expose .md under text MIME; stalled
+provider can leave pending operation, private snapshot I/O is bounded but still
+on the UI thread. No live vault link, auto-sync, provider connectivity or
+production acceptance. Next: supported local wiki-link/project relationships,
+then explicit Git/vault conflict workflow; actual phone acceptance stays open.

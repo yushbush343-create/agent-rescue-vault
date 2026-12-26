@@ -28,3 +28,10 @@ Host test/controller evidence does not establish phone runtime, TalkBack behavio
 4. Review again and choose a location. Cancel the Android system picker; verify cancellation without success. Repeat, choose a disposable folder and save, open the Markdown file and compare its full content to the reviewed note.
 5. Repeat to verify provider collision behavior. Test unavailable provider, rotation, process recreation, relaunch during picker, and Android Back. After interruption check destination before retrying; an approved in-flight write may have completed.
 6. Once satisfied, save a reviewed dummy note to the chosen Obsidian vault and open it there. Manual GitSync remains separate; never publish private task or account information.
+
+## QA18 private Markdown library
+1. Install QA18 over QA17 (same signing identity/package). Create a dummy note with Unicode heading, wiki link and unique canary text. Select it through Memory > Imported notes.
+2. Check copy/read/search, reopen after force-stop, duplicate import, invalid/oversized text and cancellation. Source remains unmodified.
+3. Review activity export before/after import; private note text must be absent, never open links automatically.
+4. Cancel removal then confirm; only private active copy should disappear, original document unchanged. Reopen to verify.
+5. Exercise orientation, provider interruption, launcher relaunch, multi-window, large text, TalkBack and responsiveness at note quota. Do not treat a compiled APK as device acceptance.
