@@ -18,6 +18,9 @@ enum Screen {
     RemoteTreeReview,
     RemoteTreeWaiting,
     RemoteTreeResult,
+    AssociationAnchor,
+    AssociationReview,
+    AssociationSaved,
     GitNoteRequest,
     GitNoteWaiting,
     GitNoteReview,
@@ -92,6 +95,12 @@ enum Command {
     BeginRemoteTree,
     CancelRemoteTree,
     RemoteTreePage(usize),
+    OpenVaultAssociation,
+    AssociationAnchorPage(usize),
+    SelectAssociationAnchor(u64),
+    AssociationReviewPage(usize),
+    ConfirmAssociation,
+    CancelAssociation,
     ReviewPublicNote(String),
     BeginPublicNote,
     CancelPublicNote,
@@ -267,14 +276,14 @@ struct PublicTreeRequest {
     branch: String,
     reviewed_oid: String,
 }
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PublicTreeCandidate {
     path: String,
     object_id: String,
     byte_count: usize,
 }
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PublicTreeReport {
     version: u8,
@@ -330,18 +339,25 @@ impl PublicTreeReport {
         })
     }
 }
-#[cfg(target_os = "android")]
-fn fetch_public_tree_json(request: PublicTreeRequest) -> Option<String> {
-    let response = rescue_core::git_fetch_transport::fetch_public_shallow_pack(
-        &request.owner,
-        &request.repo,
-        &request.branch,
-        &request.reviewed_oid,
-    )
-    .ok()?;
-    let envelope = response.envelope().ok()?;
-    let pack = rescue_core::git_fetch::decode_fetch_pack(response.request(), &envelope).ok()?;
-    let tree = rescue_core::git_tree::validate_wanted_tree(&pack).ok()?;
+type TypedTreeSnapshot = rescue_core::git_public_snapshot::VerifiedPublicGitSnapshot;
+fn snapshot_matches_request(snapshot: &TypedTreeSnapshot, request: &PublicTreeRequest) -> bool {
+    let source = snapshot.source();
+    source.owner() == request.owner
+        && source.repo() == request.repo
+        && source.branch() == request.branch
+        && source.commit_id() == request.reviewed_oid
+        && (cfg!(test)
+            || source.origin()
+                == rescue_core::git_note_review::GitNoteOrigin::PublicGitHubShallowFetch)
+}
+fn tree_report_from_snapshot(
+    snapshot: &TypedTreeSnapshot,
+    request: &PublicTreeRequest,
+) -> Option<PublicTreeReport> {
+    if !snapshot_matches_request(snapshot, request) {
+        return None;
+    }
+    let tree = snapshot.snapshot();
     let report = PublicTreeReport {
         version: 1,
         request: request.clone(),
@@ -360,15 +376,9 @@ fn fetch_public_tree_json(request: PublicTreeRequest) -> Option<String> {
             })
             .collect(),
     };
-    // Drop the pack and response before producing the metadata result.
-    drop(pack);
-    drop(response);
-    if !report.matches_request(&request) {
-        return None;
-    }
-    let json = serde_json::to_string(&report).ok()?;
-    (json.len() <= MAX_TREE_REPORT_JSON_BYTES).then_some(json)
+    report.matches_request(request).then_some(report)
 }
+
 // A typed candidate is scope-bound, never serialized into the Java worker
 // result. The process owns at most one candidate and one active worker token.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -522,6 +532,93 @@ fn git_origin_label(origin: rescue_core::git_note_review::GitNoteOrigin) -> &'st
         GitNoteOrigin::LocalSnapshot => "Local Git snapshot",
         GitNoteOrigin::PublicGitHubShallowFetch => "Historical public GitHub depth-one snapshot",
     }
+}
+struct TreeWorkerSlot {
+    token: NoteWorkerToken,
+    request: PublicTreeRequest,
+    started: bool,
+    snapshot: Option<TypedTreeSnapshot>,
+}
+#[derive(Default)]
+struct TreeWorkerRegistry {
+    active: Option<TreeWorkerSlot>,
+}
+impl TreeWorkerRegistry {
+    fn register(&mut self, token: NoteWorkerToken, request: PublicTreeRequest) -> bool {
+        if self.active.is_some() || token.session <= 0 || token.request <= 0 {
+            return false;
+        }
+        self.active = Some(TreeWorkerSlot {
+            token,
+            request,
+            started: false,
+            snapshot: None,
+        });
+        true
+    }
+    fn start(&mut self, token: NoteWorkerToken, request: &PublicTreeRequest) -> bool {
+        let Some(s) = self
+            .active
+            .as_mut()
+            .filter(|s| s.token == token && !s.started && &s.request == request)
+        else {
+            return false;
+        };
+        s.started = true;
+        true
+    }
+    fn publish(&mut self, token: NoteWorkerToken, snapshot: TypedTreeSnapshot) -> bool {
+        let Some(s) = self
+            .active
+            .as_mut()
+            .filter(|s| s.token == token && s.started && s.snapshot.is_none())
+        else {
+            return false;
+        };
+        if !snapshot_matches_request(&snapshot, &s.request) {
+            return false;
+        }
+        s.snapshot = Some(snapshot);
+        true
+    }
+    fn take(&mut self, token: NoteWorkerToken) -> Option<TypedTreeSnapshot> {
+        if self.active.as_ref().is_some_and(|s| s.token == token) {
+            self.active.take().and_then(|s| s.snapshot)
+        } else {
+            None
+        }
+    }
+    fn discard_session(&mut self, session: i64) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|s| s.token.session == session)
+        {
+            self.active = None;
+        }
+    }
+}
+#[cfg(target_os = "android")]
+static TREE_WORKER: std::sync::Mutex<TreeWorkerRegistry> =
+    std::sync::Mutex::new(TreeWorkerRegistry { active: None });
+
+struct LocalAssociationReview {
+    project_id: String,
+    expected_revision: Option<u64>,
+    anchors: Vec<rescue_core::memory_library::NoteSummary>,
+    anchor_page: usize,
+    review: Option<rescue_core::memory_sync_state::AssociationReview>,
+    digest: String,
+    ranges: Vec<std::ops::Range<usize>>,
+    viewed: Vec<bool>,
+    review_page: usize,
+    saved: Option<rescue_core::memory_sync_state::VaultSyncAssociation>,
+}
+enum AssociationReadiness {
+    Unknown,
+    NoProject,
+    NotRecorded,
+    Recorded(Box<rescue_core::memory_sync_state::VaultSyncAssociation>),
 }
 struct LocalGitNoteReview {
     candidate: GitNoteCandidate,
@@ -690,6 +787,8 @@ struct Controller {
     checkpoint_revisions: Vec<u64>,
     history_query: String,
     sync_readiness: Option<SyncReadinessFacts>,
+    association_readiness: AssociationReadiness,
+    association_review: Option<LocalAssociationReview>,
     notes_query: String,
     project_notes_filter: Option<String>,
     notes_page: usize,
@@ -723,6 +822,8 @@ struct Controller {
     remote_report: Option<rescue_core::git_remote::RemoteRefs>,
     tree_request: Option<PublicTreeRequest>,
     tree_pending: bool,
+    tree_request_id: Option<i64>,
+    tree_snapshot: Option<TypedTreeSnapshot>,
     tree_report: Option<PublicTreeReport>,
     tree_notice: String,
     tree_page: usize,
@@ -785,6 +886,8 @@ impl Controller {
             checkpoint_revisions: Vec::new(),
             history_query: String::new(),
             sync_readiness: None,
+            association_readiness: AssociationReadiness::Unknown,
+            association_review: None,
             notes_query: String::new(),
             project_notes_filter: None,
             notes_page: 0,
@@ -813,6 +916,8 @@ impl Controller {
             remote_report: None,
             tree_request: None,
             tree_pending: false,
+            tree_request_id: None,
+            tree_snapshot: None,
             tree_report: None,
             tree_notice: String::new(),
             tree_page: 0,
@@ -869,6 +974,9 @@ impl Controller {
             }
             Screen::RemoteTreeReview | Screen::RemoteTreeWaiting | Screen::RemoteTreeResult => {
                 Command::CancelRemoteTree
+            }
+            Screen::AssociationAnchor | Screen::AssociationReview | Screen::AssociationSaved => {
+                Command::CancelAssociation
             }
             Screen::GitNoteRequest
             | Screen::GitNoteWaiting
@@ -1033,9 +1141,27 @@ impl Controller {
         }
         if !matches!(
             screen,
+            Screen::AssociationAnchor | Screen::AssociationReview | Screen::AssociationSaved
+        ) {
+            self.association_review = None;
+        }
+        if !matches!(
+            screen,
+            Screen::RemoteTreeResult
+                | Screen::AssociationAnchor
+                | Screen::AssociationReview
+                | Screen::AssociationSaved
+        ) {
+            self.tree_snapshot = None;
+        }
+        if !matches!(
+            screen,
             Screen::RemoteTreeReview
                 | Screen::RemoteTreeWaiting
                 | Screen::RemoteTreeResult
+                | Screen::AssociationAnchor
+                | Screen::AssociationReview
+                | Screen::AssociationSaved
                 | Screen::GitNoteRequest
                 | Screen::GitNoteWaiting
                 | Screen::GitNoteReview
@@ -1048,6 +1174,7 @@ impl Controller {
         }
         if screen != Screen::RemoteTreeWaiting {
             self.tree_pending = false;
+            self.tree_request_id = None;
         }
         if !matches!(
             screen,
@@ -1055,6 +1182,9 @@ impl Controller {
                 | Screen::RemoteTreeReview
                 | Screen::RemoteTreeWaiting
                 | Screen::RemoteTreeResult
+                | Screen::AssociationAnchor
+                | Screen::AssociationReview
+                | Screen::AssociationSaved
                 | Screen::GitNoteRequest
                 | Screen::GitNoteWaiting
                 | Screen::GitNoteReview
@@ -1074,6 +1204,7 @@ impl Controller {
             self.refresh_sync_readiness();
         } else {
             self.sync_readiness = None;
+            self.association_readiness = AssociationReadiness::Unknown;
         }
         if screen == Screen::Notes {
             self.refresh_notes();
@@ -1224,10 +1355,25 @@ impl Controller {
     fn memory_library(&self) -> rescue_core::memory_library::MemoryLibrary {
         rescue_core::memory_library::MemoryLibrary::new(&self.root)
     }
+    fn sync_store(&self) -> rescue_core::memory_sync_state::SyncStateStore {
+        rescue_core::memory_sync_state::SyncStateStore::new(&self.root)
+    }
     fn refresh_sync_readiness(&mut self) {
         self.sync_readiness = self.memory_library().list().ok().map(|notes| {
             SyncReadinessFacts::from_notes(&notes, self.ui.project.as_ref().map(Project::id))
         });
+        self.association_readiness = if let Some(project) = self.ui.project.as_ref() {
+            match self
+                .store()
+                .and_then(|db| self.sync_store().association(db, project.id()))
+            {
+                Ok(Some(a)) => AssociationReadiness::Recorded(Box::new(a)),
+                Ok(None) => AssociationReadiness::NotRecorded,
+                Err(_) => AssociationReadiness::Unknown,
+            }
+        } else {
+            AssociationReadiness::NoProject
+        };
     }
     fn refresh_notes(&mut self) {
         let library = self.memory_library();
@@ -1316,6 +1462,8 @@ impl Controller {
             return;
         }
         self.tree_pending = false;
+        self.tree_request_id = None;
+        self.tree_snapshot = None;
         self.tree_report = None;
         self.tree_page = 0;
         let report = if status == 1 && !json.is_empty() && json.len() <= MAX_TREE_REPORT_JSON_BYTES
@@ -1339,6 +1487,40 @@ impl Controller {
         };
         self.tree_report = report;
         self.choose_screen(Screen::RemoteTreeResult);
+    }
+
+    fn finish_typed_remote_tree(
+        &mut self,
+        id: i64,
+        json: &str,
+        snapshot: Option<TypedTreeSnapshot>,
+        status: i32,
+    ) {
+        if self.screen != Screen::RemoteTreeWaiting
+            || self.tree_request_id != Some(id)
+            || !self.tree_pending
+        {
+            return;
+        }
+        let exact = status == 1
+            && json.len() <= MAX_TREE_REPORT_JSON_BYTES
+            && self
+                .tree_request
+                .as_ref()
+                .zip(snapshot.as_ref())
+                .is_some_and(|(request, snapshot)| {
+                    tree_report_from_snapshot(snapshot, request).as_ref()
+                        == serde_json::from_str::<PublicTreeReport>(json).ok().as_ref()
+                        && tree_report_from_snapshot(snapshot, request).is_some()
+                });
+        if exact {
+            self.finish_remote_tree(json, 1);
+            if self.tree_report.is_some() {
+                self.tree_snapshot = snapshot;
+            }
+        } else {
+            self.finish_remote_tree("", 2);
+        }
     }
 
     fn current_note_pick(&self, path: &str) -> Option<GitNotePick> {
@@ -2124,6 +2306,7 @@ impl Controller {
                         "remote refs changed; review again",
                     ));
                 }
+                self.tree_request_id = Some(next_public_note_request()?);
                 self.tree_pending = true;
                 self.choose_screen(Screen::RemoteTreeWaiting);
             }
@@ -2135,6 +2318,177 @@ impl Controller {
                     return Err(rescue_core::RescueError::Invalid("tree inspection closed"));
                 }
                 self.choose_screen(Screen::RemoteRefs);
+            }
+            Command::OpenVaultAssociation => {
+                if self.screen != Screen::RemoteTreeResult {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "open a verified typed tree snapshot",
+                    ));
+                }
+                let snapshot =
+                    self.tree_snapshot
+                        .as_ref()
+                        .ok_or(rescue_core::RescueError::Invalid(
+                            "re-inspect tree for typed snapshot review",
+                        ))?;
+                let request =
+                    self.tree_request
+                        .as_ref()
+                        .ok_or(rescue_core::RescueError::Invalid(
+                            "tree request unavailable",
+                        ))?;
+                if tree_report_from_snapshot(snapshot, request).as_ref()
+                    != self.tree_report.as_ref()
+                    || self.tree_report.is_none()
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "verified snapshot changed",
+                    ));
+                }
+                let db = self.store()?;
+                let project = db.load(self.project()?.id())?;
+                let expected = self
+                    .sync_store()
+                    .association(db, project.id())?
+                    .map(|a| a.revision());
+                let anchors = self
+                    .memory_library()
+                    .list()?
+                    .into_iter()
+                    .filter(|n| {
+                        n.provider_verified && n.project_ids.iter().any(|id| id == project.id())
+                    })
+                    .collect();
+                self.association_review = Some(LocalAssociationReview {
+                    project_id: project.id().to_owned(),
+                    expected_revision: expected,
+                    anchors,
+                    anchor_page: 0,
+                    review: None,
+                    digest: String::new(),
+                    ranges: vec![],
+                    viewed: vec![],
+                    review_page: 0,
+                    saved: None,
+                });
+                self.choose_screen(Screen::AssociationAnchor);
+            }
+            Command::AssociationAnchorPage(page) => {
+                if self.screen == Screen::AssociationAnchor
+                    && let Some(r) = self.association_review.as_mut()
+                {
+                    r.anchor_page = page.min(r.anchors.len().div_ceil(6).max(1) - 1);
+                }
+            }
+            Command::SelectAssociationAnchor(id) => {
+                if self.screen != Screen::AssociationAnchor {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "association anchor selection closed",
+                    ));
+                }
+                let r = self
+                    .association_review
+                    .as_ref()
+                    .ok_or(rescue_core::RescueError::Invalid("association unavailable"))?;
+                if !r.anchors.iter().any(|n| n.id == id) || self.project()?.id() != r.project_id {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "select a project-linked verified provider copy",
+                    ));
+                }
+                let snapshot = self
+                    .tree_snapshot
+                    .as_ref()
+                    .ok_or(rescue_core::RescueError::Invalid("snapshot unavailable"))?;
+                let review = self.sync_store().prepare_association(
+                    self.store()?,
+                    &r.project_id,
+                    id,
+                    snapshot,
+                    r.expected_revision,
+                )?;
+                let ranges = context_page_ranges(review.as_str());
+                let digest = review.digest().to_owned();
+                let mut viewed = vec![false; ranges.len()];
+                if let Some(first) = viewed.first_mut() {
+                    *first = true;
+                }
+                let r = self.association_review.as_mut().unwrap();
+                r.review = Some(review);
+                r.digest = digest;
+                r.ranges = ranges;
+                r.viewed = viewed;
+                r.review_page = 0;
+                self.choose_screen(Screen::AssociationReview);
+            }
+            Command::AssociationReviewPage(page) => {
+                if self.screen == Screen::AssociationReview
+                    && let Some(r) = self.association_review.as_mut()
+                    && page < r.ranges.len()
+                    && page.abs_diff(r.review_page) == 1
+                {
+                    r.review_page = page;
+                    r.viewed[page] = true;
+                }
+            }
+            Command::ConfirmAssociation => {
+                if self.screen != Screen::AssociationReview {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "association review closed",
+                    ));
+                }
+                let r =
+                    self.association_review
+                        .as_ref()
+                        .ok_or(rescue_core::RescueError::Invalid(
+                            "association review unavailable",
+                        ))?;
+                if r.viewed.is_empty()
+                    || !r.viewed.iter().all(|v| *v)
+                    || self.project()?.id() != r.project_id
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "view the whole current-project association review",
+                    ));
+                }
+                let r = self.association_review.as_mut().unwrap();
+                let review = r.review.take().ok_or(rescue_core::RescueError::Invalid(
+                    "association review unavailable",
+                ))?;
+                let digest = r.digest.clone();
+                let snapshot = self
+                    .tree_snapshot
+                    .as_ref()
+                    .ok_or(rescue_core::RescueError::Invalid("snapshot unavailable"))?;
+                match self.sync_store().confirm_association(
+                    self.store()?,
+                    review,
+                    snapshot,
+                    &digest,
+                ) {
+                    Ok(saved) => {
+                        self.association_review.as_mut().unwrap().saved = Some(saved);
+                        self.choose_screen(Screen::AssociationSaved);
+                    }
+                    Err(_) => {
+                        self.choose_screen(Screen::RemoteTreeResult);
+                        return Err(rescue_core::RescueError::Invalid(
+                            "association changed or not confirmed; check readiness and review again",
+                        ));
+                    }
+                }
+            }
+            Command::CancelAssociation => {
+                if !matches!(
+                    self.screen,
+                    Screen::AssociationAnchor
+                        | Screen::AssociationReview
+                        | Screen::AssociationSaved
+                ) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "association review closed",
+                    ));
+                }
+                self.choose_screen(Screen::RemoteTreeResult);
             }
             Command::ReviewPublicNote(path) => {
                 if self.screen != Screen::RemoteTreeResult {
@@ -3036,6 +3390,9 @@ impl Controller {
                         | Screen::RemoteTreeReview
                         | Screen::RemoteTreeWaiting
                         | Screen::RemoteTreeResult
+                        | Screen::AssociationAnchor
+                        | Screen::AssociationReview
+                        | Screen::AssociationSaved
                         | Screen::GitNoteRequest
                         | Screen::GitNoteWaiting
                         | Screen::GitNoteReview
@@ -3226,6 +3583,14 @@ impl Controller {
             Screen::GitSnapshot => self.git_page,
             Screen::RemoteRefs => self.remote_page,
             Screen::RemoteTreeResult => self.tree_page,
+            Screen::AssociationAnchor => self
+                .association_review
+                .as_ref()
+                .map_or(0, |r| r.anchor_page),
+            Screen::AssociationReview => self
+                .association_review
+                .as_ref()
+                .map_or(0, |r| r.review_page),
             Screen::GitNoteReview => self.git_note_review.as_ref().map_or(0, |r| r.page),
             Screen::ContextSelect => self.context_review.as_ref().map_or(0, |r| r.selection_page),
             Screen::ContextReview => self.context_review.as_ref().map_or(0, |r| r.review_page),
@@ -3268,6 +3633,9 @@ impl Controller {
             Screen::RemoteTreeReview => "Review Git tree inspection",
             Screen::RemoteTreeWaiting => "Git tree inspection",
             Screen::RemoteTreeResult => "Git tree result",
+            Screen::AssociationAnchor => "Choose vault association anchor",
+            Screen::AssociationReview => "Review vault association",
+            Screen::AssociationSaved => "Vault association saved",
             Screen::GitNoteRequest => "Review Git note request",
             Screen::GitNoteWaiting => "Public Git note retrieval",
             Screen::GitNoteReview => "Review downloaded Git note",
@@ -3547,6 +3915,17 @@ impl Controller {
                     }
                     Screen::RemoteTreeResult => {
                         p.text(&self.tree_notice);
+                        if self.tree_snapshot.is_some() && self.ui.project.is_some() {
+                            p.button(
+                                "Review project vault association",
+                                Command::OpenVaultAssociation,
+                            );
+                            p.secondary("Record only your assertion that a project-linked provider copy belongs with this historical Git snapshot.");
+                        } else if self.tree_report.is_some() {
+                            p.secondary(
+                                "Re-inspect a typed snapshot before reviewing a vault association.",
+                            );
+                        }
                         if let Some(report) = &self.tree_report {
                             p.secondary(format!("Root tree: {}", report.root_tree_id));
                             p.text(format!(
@@ -3607,6 +3986,89 @@ impl Controller {
                     },
                     Command::CancelRemoteTree,
                 );
+            }
+            Screen::AssociationAnchor | Screen::AssociationReview | Screen::AssociationSaved => {
+                p.heading("Vault association assertion");
+                p.secondary("Select a previously verified provider-relative private copy associated with this project, then review its association with the exact Git snapshot. This is your assertion, not proof of the actual vault identity, repository ownership, branch freshness, authentication or sync.");
+                if let Some(r) = &self.association_review {
+                    p.text(format!("Project: {}", r.project_id));
+                    if let Some(rev) = r.expected_revision {
+                        p.secondary(format!("Existing assertion revision {rev}; confirmation replaces it explicitly."));
+                    }
+                    if self.screen == Screen::AssociationAnchor {
+                        p.heading("Choose provider-copy anchor");
+                        if r.anchors.is_empty() {
+                            p.text("No verified provider-relative copies linked to this project. Import one from a selected vault folder, then explicitly associate it with this project first.");
+                        }
+                        let pages = r.anchors.len().div_ceil(6).max(1);
+                        p.secondary(format!("Anchors page {} of {pages}", r.anchor_page + 1));
+                        for n in r.anchors.iter().skip(r.anchor_page * 6).take(6) {
+                            p.button(
+                                format!(
+                                    "Copy {} · {} · {}",
+                                    n.id,
+                                    safe_context_text(&n.title),
+                                    safe_context_text(n.source_path.as_deref().unwrap_or(""))
+                                ),
+                                Command::SelectAssociationAnchor(n.id),
+                            );
+                        }
+                        if r.anchor_page > 0 {
+                            p.button(
+                                "Previous anchors",
+                                Command::AssociationAnchorPage(r.anchor_page - 1),
+                            );
+                        }
+                        if r.anchor_page + 1 < pages {
+                            p.button(
+                                "Next anchors",
+                                Command::AssociationAnchorPage(r.anchor_page + 1),
+                            );
+                        }
+                    } else if self.screen == Screen::AssociationReview {
+                        if let Some(review) = &r.review {
+                            p.heading(format!(
+                                "Review page {} of {}",
+                                r.review_page + 1,
+                                r.ranges.len()
+                            ));
+                            p.secondary("Exact metadata only; no note body, provider IDs or credentials. Review every page.");
+                            p.widgets.push(Widget::Text(
+                                safe_context_text(
+                                    &review.as_str()[r.ranges[r.review_page].clone()],
+                                ),
+                                6,
+                            ));
+                            if r.review_page > 0 {
+                                p.button(
+                                    "Previous review page",
+                                    Command::AssociationReviewPage(r.review_page - 1),
+                                );
+                            }
+                            if r.review_page + 1 < r.ranges.len() {
+                                p.button(
+                                    "Next review page",
+                                    Command::AssociationReviewPage(r.review_page + 1),
+                                );
+                            }
+                            if !r.viewed.is_empty() && r.viewed.iter().all(|v| *v) {
+                                p.button(
+                                    "Confirm local association assertion",
+                                    Command::ConfirmAssociation,
+                                );
+                            }
+                        }
+                    } else if let Some(saved) = &r.saved {
+                        p.heading("Local assertion recorded");
+                        p.text(format!(
+                            "Association revision {} · anchor copy {}",
+                            saved.revision(),
+                            saved.anchor_note_id()
+                        ));
+                        p.secondary("Nothing connected, transferred or authorized. The anchor and historical Git snapshot must be rechecked for a future plan.");
+                    }
+                }
+                p.button("Back to tree", Command::CancelAssociation);
             }
             Screen::GitNoteRequest
             | Screen::GitNoteWaiting
@@ -4227,6 +4689,42 @@ impl Controller {
                     "Not connected".into(),
                 ));
                 p.heading("Observed on this device");
+                match &self.association_readiness {
+                    AssociationReadiness::Recorded(a) => {
+                        let remote = a.remote();
+                        p.info(
+                            "Saved vault assertion",
+                            format!(
+                                "Revision {} · anchor copy {} · {}/{} · {:?}",
+                                a.revision(),
+                                a.anchor_note_id(),
+                                remote.owner(),
+                                remote.repo(),
+                                safe_context_text(remote.branch())
+                            ),
+                            "Local assertion",
+                        );
+                        p.secondary(format!(
+                            "Historical commit {} · {}",
+                            remote.commit_id(),
+                            if remote.is_public_fetch() {
+                                "Anonymous public shallow fetch"
+                            } else {
+                                "Caller-labelled local Git snapshot"
+                            }
+                        ));
+                        p.secondary("Not a live connection or proof of vault identity. Recheck anchor and snapshot before planning.");
+                    }
+                    AssociationReadiness::NotRecorded => {
+                        p.secondary("No project vault association assertion recorded.")
+                    }
+                    AssociationReadiness::NoProject => {
+                        p.secondary("Open a project to review its vault association assertion.")
+                    }
+                    AssociationReadiness::Unknown => {
+                        p.error("Association status unavailable. No connection assumed.")
+                    }
+                }
                 if let Some(facts) = &self.sync_readiness {
                     p.info(
                         "Private note copies",
@@ -4288,7 +4786,7 @@ impl Controller {
                 p.info("Context for simulated agents", "Task detail can prepare local reviewed context metadata; nothing is delivered to real agents.", "Simulation");
 
                 p.heading("Before actual vault synchronization");
-                p.step("1 · Verify the intended vault", "Not linked. Select a folder and confirm the actual vault identity; physical picker and Obsidian parity still unverified.", false, true);
+                p.step("1 · Verify the intended vault", "A reviewed local assertion can be recorded from a selected typed snapshot and provider-relative project copy. Actual vault identity, physical picker and Obsidian parity remain unverified.", false, true);
                 p.step("2 · Verify the intended repository", "Not authorized. Bind exact repository and branch to the vault, then verify authenticated access without storing credentials in notes.", false, false);
                 p.step("3 · Review a proposed change set", "Not available yet. Establish live revision and local status, compare exact changes, resolve conflicts explicitly.", false, false);
                 p.step("4 · Approve a write", "Not available yet. A future commit/push must be separately reviewed and confirmed. No automatic checkout, merge or push today.", false, false);
@@ -5227,6 +5725,8 @@ fn primary_action(cmd: &Command) -> bool {
             | Command::ApproveContext
             | Command::CheckRemote
             | Command::BeginRemoteTree
+            | Command::OpenVaultAssociation
+            | Command::ConfirmAssociation
             | Command::BeginPublicNote
             | Command::ApprovePublicNote
             | Command::BeginGitIndex(_)
@@ -5623,6 +6123,11 @@ mod jni_bridge {
                 SESSION.with(|slot| {
                     let mut current = slot.borrow_mut();
                     if let Some(old) = current.as_ref()
+                        && let Ok(mut registry) = TREE_WORKER.lock()
+                    {
+                        registry.discard_session(old.id);
+                    }
+                    if let Some(old) = current.as_ref()
                         && let Ok(mut registry) = NOTE_WORKER.lock()
                     {
                         registry.discard_session(old.id);
@@ -5666,11 +6171,17 @@ mod jni_bridge {
                             && s.controller.vault_pending.is_none();
                         let vault_was_pending = s.controller.vault_pending.is_some();
                         let tree = matches!(command, Command::BeginRemoteTree) && !s.controller.tree_pending;
-                        let tree_was_pending = s.controller.tree_pending;
+                        let tree_was_pending = s.controller.tree_request_id;
                         let note_launch = matches!(command, Command::BeginPublicNote) && s.controller.public_note_pending.is_none();
                         let note_was_pending = s.controller.public_note_pending;
                         s.controller.execute(command, value);
                         // Invalidate worker storage before UI render or Java discard.
+                        if let Some(id)=tree_was_pending && s.controller.tree_request_id!=Some(id) && let Ok(mut registry)=TREE_WORKER.lock(){registry.take(NoteWorkerToken{session,request:id});}
+                        if tree && let Some(id)=s.controller.tree_request_id {
+                            let registered=s.controller.tree_request.clone().is_some_and(|req|TREE_WORKER.lock().is_ok_and(|mut registry|registry.register(NoteWorkerToken{session,request:id},req)));
+                            if !registered {s.controller.finish_typed_remote_tree(id,"",None,2);}
+                        }
+
                         if let Some(id) = note_was_pending
                             && s.controller.public_note_pending != Some(id)
                             && let Ok(mut registry) = NOTE_WORKER.lock() {
@@ -5699,16 +6210,16 @@ mod jni_bridge {
                                 &[JValue::Object(repo_owner.as_ref()), JValue::Object(repo.as_ref()),
                                 JValue::Object(branch.as_ref()), JValue::Object(tip.as_ref()), JValue::Object(path.as_ref()), JValue::Object(blob.as_ref()), JValue::Long(id)])?.v()?;
                         }
-                        if tree_was_pending && !s.controller.tree_pending {
+                        if tree_was_pending.is_some() && !s.controller.tree_pending {
                             env.call_method(&activity, jni_str!("discardPublicTreeFetch"), jni_sig!("()V"), &[])?.v()?;
                         }
-                        if tree && s.controller.tree_pending && let Some(req) = &s.controller.tree_request {
+                        if tree && s.controller.tree_pending && let Some(id)=s.controller.tree_request_id && let Some(req) = &s.controller.tree_request {
                             let repo_owner = env.new_string(&req.owner)?;
                             let repo = env.new_string(&req.repo)?;
                             let branch = env.new_string(&req.branch)?;
                             let tip = env.new_string(&req.reviewed_oid)?;
-                            env.call_method(&activity, jni_str!("beginPublicTreeFetch"), jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
-                                &[JValue::Object(repo_owner.as_ref()), JValue::Object(repo.as_ref()), JValue::Object(branch.as_ref()), JValue::Object(tip.as_ref())])?.v()?;
+                            env.call_method(&activity, jni_str!("beginPublicTreeFetch"), jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;J)V"),
+                                &[JValue::Object(repo_owner.as_ref()), JValue::Object(repo.as_ref()), JValue::Object(branch.as_ref()), JValue::Object(tip.as_ref()),JValue::Long(id)])?.v()?;
                         }
                         if vault_was_pending && s.controller.vault_pending.is_none() {
                             env.call_method(
@@ -5891,6 +6402,8 @@ mod jni_bridge {
     pub extern "system" fn Java_dev_agentrescue_mobile_RescueActivity_nativeFetchPublicTree<'a>(
         mut owner: EnvUnowned<'a>,
         _activity: JObject<'a>,
+        session: jlong,
+        request_id: jlong,
         repo_owner: JString<'a>,
         repo: JString<'a>,
         branch: JString<'a>,
@@ -5904,7 +6417,37 @@ mod jni_bridge {
                     branch: branch.try_to_string(env)?,
                     reviewed_oid: reviewed_oid.try_to_string(env)?,
                 };
-                let json = fetch_public_tree_json(request).unwrap_or_default();
+                let token = NoteWorkerToken {
+                    session,
+                    request: request_id,
+                };
+                if !TREE_WORKER
+                    .lock()
+                    .is_ok_and(|mut registry| registry.start(token, &request))
+                {
+                    return env.new_string("");
+                }
+                let Ok(snapshot) = rescue_core::git_public_snapshot::fetch_public_git_snapshot(
+                    &request.owner,
+                    &request.repo,
+                    &request.branch,
+                    &request.reviewed_oid,
+                ) else {
+                    return env.new_string("");
+                };
+                let Some(report) = tree_report_from_snapshot(&snapshot, &request) else {
+                    return env.new_string("");
+                };
+                let Ok(json) = serde_json::to_string(&report) else {
+                    return env.new_string("");
+                };
+                if json.len() > MAX_TREE_REPORT_JSON_BYTES
+                    || !TREE_WORKER
+                        .lock()
+                        .is_ok_and(|mut registry| registry.publish(token, snapshot))
+                {
+                    return env.new_string("");
+                }
                 env.new_string(json)
             })
             .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
@@ -5914,14 +6457,24 @@ mod jni_bridge {
         mut owner: EnvUnowned<'a>,
         activity: JObject<'a>,
         session: jlong,
+        request_id: jlong,
         json: JString<'a>,
         status: jint,
     ) {
         owner
             .with_env(|env| -> jni::errors::Result<()> {
+                let token = NoteWorkerToken {
+                    session,
+                    request: request_id,
+                };
+                let snapshot = TREE_WORKER
+                    .lock()
+                    .ok()
+                    .and_then(|mut registry| registry.take(token));
                 SESSION.with(|slot| {
                     if let Some(s) = slot.borrow_mut().as_mut().filter(|s| {
                         s.id == session
+                            && s.controller.tree_request_id == Some(request_id)
                             && s.controller.tree_pending
                             && s.controller.screen == Screen::RemoteTreeWaiting
                     }) {
@@ -5930,7 +6483,8 @@ mod jni_bridge {
                         } else {
                             String::new()
                         };
-                        s.controller.finish_remote_tree(&json, status);
+                        s.controller
+                            .finish_typed_remote_tree(request_id, &json, snapshot, status);
                         render(env, &activity, s)?;
                     }
                     Ok(())
@@ -6153,9 +6707,18 @@ mod jni_bridge {
                     let mut current = slot.borrow_mut();
                     if let Some(s) = current.as_mut().filter(|s| s.id == session) {
                         let vault_was_pending = s.controller.vault_pending.is_some();
-                        let tree_was_pending = s.controller.tree_pending;
+                        let tree_was_pending = s.controller.tree_request_id;
                         let note_was_pending = s.controller.public_note_pending;
                         if s.controller.back() {
+                            if let Some(id) = tree_was_pending
+                                && s.controller.tree_request_id != Some(id)
+                                && let Ok(mut registry) = TREE_WORKER.lock()
+                            {
+                                registry.take(NoteWorkerToken {
+                                    session,
+                                    request: id,
+                                });
+                            }
                             if let Some(id) = note_was_pending
                                 && s.controller.public_note_pending != Some(id)
                                 && let Ok(mut registry) = NOTE_WORKER.lock()
@@ -6177,7 +6740,7 @@ mod jni_bridge {
                                 )?
                                 .v()?;
                             }
-                            if tree_was_pending && !s.controller.tree_pending {
+                            if tree_was_pending.is_some() && !s.controller.tree_pending {
                                 env.call_method(
                                     &activity,
                                     jni_str!("discardPublicTreeFetch"),
@@ -6256,6 +6819,9 @@ mod jni_bridge {
     ) {
         owner
             .with_env(|env| -> jni::errors::Result<()> {
+                if let Ok(mut registry) = TREE_WORKER.lock() {
+                    registry.discard_session(session);
+                }
                 if let Ok(mut registry) = NOTE_WORKER.lock() {
                     registry.discard_session(session);
                 }
@@ -7607,6 +8173,167 @@ mod tests {
         c.execute(cmd, value.into());
         assert!(c.error.is_empty(), "{}", c.error);
     }
+    fn typed_tree_fixture() -> (PublicTreeRequest, TypedTreeSnapshot) {
+        use rescue_core::git_fetch::{
+            decode_fetch_pack, prepare_branch_fetch, verify_fetch_envelope,
+        };
+        let refs = rescue_core::git_remote::parse_advertisement(include_bytes!(
+            "../../../rescue-core/tests/fixtures/upload-pack/advertisement.bin"
+        ))
+        .unwrap();
+        let req = prepare_branch_fetch(&refs, "main").unwrap();
+        let envelope = verify_fetch_envelope(
+            &req,
+            include_bytes!("../../../rescue-core/tests/fixtures/upload-pack/response.bin"),
+        )
+        .unwrap();
+        let pack = decode_fetch_pack(&req, &envelope).unwrap();
+        let request = PublicTreeRequest {
+            owner: "fixture-owner".into(),
+            repo: "fixture-repo".into(),
+            branch: "main".into(),
+            reviewed_oid: pack.wanted_commit().to_owned(),
+        };
+        let snapshot = TypedTreeSnapshot::from_local_snapshot(
+            pack,
+            &request.owner,
+            &request.repo,
+            &request.branch,
+            &request.reviewed_oid,
+        )
+        .unwrap();
+        (request, snapshot)
+    }
+    fn set_typed_tree(c: &mut Controller, request: PublicTreeRequest, snapshot: TypedTreeSnapshot) {
+        c.remote_target = Some(format!("{}/{}", request.owner, request.repo));
+        c.remote_report = Some(rescue_core::git_remote::RemoteRefs {
+            head: Some(request.reviewed_oid.clone()),
+            default_branch: Some(request.branch.clone()),
+            branches: std::collections::BTreeMap::from([(
+                request.branch.clone(),
+                request.reviewed_oid.clone(),
+            )]),
+        });
+        c.choose_screen(Screen::RemoteRefs);
+        command(c, Command::ReviewRemoteTree(request.branch.clone()), "");
+        command(c, Command::BeginRemoteTree, "");
+        let id = c.tree_request_id.unwrap();
+        let json = serde_json::to_string(&tree_report_from_snapshot(&snapshot, &request).unwrap())
+            .unwrap();
+        c.finish_typed_remote_tree(id, &json, Some(snapshot), 1);
+        assert!(c.tree_snapshot.is_some());
+    }
+
+    #[test]
+    fn typed_tree_worker_registry_and_callback_reject_discarded_or_mismatched_results() {
+        let (req, snapshot) = typed_tree_fixture();
+        let mut registry = TreeWorkerRegistry::default();
+        let old = NoteWorkerToken {
+            session: 1,
+            request: 1,
+        };
+        let next = NoteWorkerToken {
+            session: 2,
+            request: 2,
+        };
+        assert!(registry.register(old, req.clone()));
+        assert!(!registry.register(next, req.clone()));
+        assert!(registry.start(old, &req));
+        assert!(!registry.start(old, &req));
+        registry.discard_session(1);
+        assert!(registry.register(next, req.clone()));
+        assert!(!registry.publish(old, snapshot));
+        assert!(registry.take(old).is_none());
+        let (_, snapshot) = typed_tree_fixture();
+        assert!(registry.start(next, &req));
+        assert!(registry.publish(next, snapshot));
+        assert!(registry.take(next).is_some());
+        assert!(registry.take(next).is_none());
+    }
+
+    #[test]
+    fn association_requires_typed_tree_project_anchor_full_review_and_fresh_confirmation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Workspace");
+        let project = c.project().unwrap().id().to_owned();
+        let lib = c.memory_library();
+        let unlinked = lib
+            .commit_provider_import(
+                lib.prepare_provider_import(
+                    "com.example.documents",
+                    "root",
+                    "doc1",
+                    "Unlinked.md",
+                    b"# Unlinked",
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .0;
+        let anchor = lib
+            .commit_provider_import(
+                lib.prepare_provider_import(
+                    "com.example.documents",
+                    "root",
+                    "doc2",
+                    "Anchor.md",
+                    b"# Private fixture",
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .0;
+        lib.set_project_link(anchor, &project, false, true).unwrap();
+        let (request, snapshot) = typed_tree_fixture();
+        set_typed_tree(&mut c, request, snapshot);
+        command(&mut c, Command::OpenVaultAssociation, "");
+        assert_eq!(c.association_review.as_ref().unwrap().anchors.len(), 1);
+        c.execute(Command::SelectAssociationAnchor(unlinked), String::new());
+        assert!(!c.error.is_empty());
+        command(&mut c, Command::SelectAssociationAnchor(anchor), "");
+        let pages = c.association_review.as_ref().unwrap().ranges.len();
+        for page in 1..pages {
+            command(&mut c, Command::AssociationReviewPage(page), "");
+        }
+        command(&mut c, Command::ConfirmAssociation, "");
+        assert_eq!(c.screen, Screen::AssociationSaved);
+        let saved = c
+            .sync_store()
+            .association(c.store().unwrap(), &project)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.anchor_note_id(), anchor);
+        assert!(!saved.remote().is_public_fetch());
+        assert!(!format!("{:?}", c.presentation().widgets).contains("Private fixture"));
+        assert!(c.back());
+        command(&mut c, Command::OpenVaultAssociation, "");
+        command(&mut c, Command::SelectAssociationAnchor(anchor), "");
+        let pages = c.association_review.as_ref().unwrap().ranges.len();
+        for page in 1..pages {
+            command(&mut c, Command::AssociationReviewPage(page), "");
+        }
+        lib.set_project_link(anchor, &project, true, false).unwrap();
+        c.execute(Command::ConfirmAssociation, String::new());
+        assert!(!c.error.is_empty());
+        assert_eq!(c.screen, Screen::RemoteTreeResult);
+        assert_eq!(
+            c.sync_store()
+                .association(c.store().unwrap(), &project)
+                .unwrap()
+                .unwrap()
+                .revision(),
+            saved.revision()
+        );
+        command(&mut c, Command::Screen(Screen::SyncReadiness), "");
+        assert!(c.tree_snapshot.is_none());
+        let ready = format!("{:?}", c.presentation().widgets);
+        assert!(ready.contains("Saved vault assertion"));
+        assert!(ready.contains("No authenticated sync"));
+        assert!(ready.contains("Caller-labelled local Git snapshot"));
+    }
+
     #[test]
     fn memory_exposes_sync_readiness_without_claiming_connection() {
         let tmp = tempfile::tempdir().unwrap();
