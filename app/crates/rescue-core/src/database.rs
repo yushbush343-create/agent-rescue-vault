@@ -124,10 +124,14 @@ impl DatabaseStore {
         )?;
         c.busy_timeout(Duration::from_secs(2))?;
         c.pragma_update(None, "foreign_keys", true)?;
-        let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        let app: i64 = c.pragma_query_value(None, "application_id", |r| r.get(0))?;
+        // Read the header and schema in one consistent snapshot. Otherwise a
+        // concurrent initial creator may commit between user_version and
+        // application_id reads, making a valid database appear foreign.
+        let preflight = c.transaction()?;
+        let version: i64 = preflight.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let app: i64 = preflight.pragma_query_value(None, "application_id", |r| r.get(0))?;
         if version == 0 && app == 0 {
-            let count: i64 = c.query_row(
+            let count: i64 = preflight.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
                 [],
                 |r| r.get(0),
@@ -138,6 +142,7 @@ impl DatabaseStore {
         } else if !(1..=SCHEMA).contains(&version) || app != APP_ID {
             return Err(RescueError::Invalid("unknown database schema"));
         }
+        preflight.commit()?;
         c.pragma_update(None, "journal_mode", "DELETE")?;
         c.pragma_update(None, "synchronous", "EXTRA")?;
         // Schema initialization is itself transactional and incompatible DBs fail closed.

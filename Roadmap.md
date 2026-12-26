@@ -2,7 +2,7 @@
 The master development prompt supersedes the early 20-phase grouping. The prior checklist is retained below for traceability, not a second completion counter.
 
 - [ ] Phase 1 — Foundation (in progress)
-- [ ] Phase 2 — Task management
+- [ ] Phase 2 — Task management (in progress)
 - [ ] Phase 3 — Rescue engine
 - [ ] Phase 4 — Obsidian memory
 - [ ] Phase 5 — Agent connectivity
@@ -38,6 +38,14 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [x] QA12: 20 directly inspected reference compositions, dedicated stable-ID recovery queue and native UI refinement (host/build verified)
 - [ ] UI/UX overhaul acceptance: actual native screenshots and motion/accessibility QA (see [[UI-UX Design Overhaul Master Prompt]])
 - [ ] Physical Android workflow verification (QA6 launch succeeded, storage failed; QA7 corrective retest pending)
+
+## Phase 2 checkpoint
+- [x] Create and rename pending tasks, local SQLite persistence
+- [x] Dependency editor with cycle validation, stale revision protection and readiness-gated start/resume (QA13)
+- [x] Explicit simulated-agent picker and pending assignment release (QA13)
+- [x] Locally reported progress, status transitions and existing task activity history
+- [ ] Complete assignment/release history and explicit handoff recipient workflow
+- [ ] Physical Android end-to-end task management and usability verification
 
 See [[Master Development Prompt]], [[Project Status]], [[Architecture]].
 

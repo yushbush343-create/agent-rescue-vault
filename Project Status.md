@@ -123,3 +123,16 @@ QA12 package dev.agentrescue.mobile.qa12, 12/0.1.11, 2,327,125 bytes, SHA256
 e5b81c218ab20978c8f834576e3ad8c77da2534ed37f18900668d6ef9278f0de.
 Physical Android visual/interaction/animation acceptance still open, not a
 production-readiness claim; previous apps/data preserved. No new real provider.
+
+## QA13 — Phase 2 functionality with native UI
+Three continuing specialists reviewed task management and UI. Integrated
+revision-safe prerequisite editor, selected local agent assignment, release of
+pending ownership, readiness-gated start/resume, named prerequisite status, and
+native reported-progress track. Repaired a concurrent SQLite header preflight
+race seen in regression and rejected stale native action IDs. 126 Rust and 89
+JVM policy cases passed, both Clippy targets, APK packaging passed; 30 repeated
+catalog admission tests passed. New controller-derived editor previews inspected.
+QA13 13/0.1.12, dev.agentrescue.mobile.qa13; SHA256
+efcf1b706fc2786fa754560d9ea6ad03ba4f64dca665a35a1e203e35ba4aa9e6.
+Phase 2 in progress; physical Phase 1/2 acceptance, explicit handoff recipient,
+and complete assignment/history logging remain open. No production-ready claim.

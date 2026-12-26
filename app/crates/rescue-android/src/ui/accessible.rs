@@ -11,6 +11,8 @@ use std::path::PathBuf;
 enum Screen {
     Projects,
     Recovery,
+    Dependencies,
+    Assignment,
     Main,
     Settings,
     NewProject,
@@ -26,6 +28,12 @@ enum Command {
     OpenRecoveryTask(String),
     RecoveryPage(usize),
     ReturnRecovery,
+    ToggleDependency(String),
+    DependencyPage(usize),
+    SaveDependencies,
+    AssignSelected(String),
+    AssignmentPage(usize),
+    ReleaseAssigned,
     CreateProject,
     CreateTask,
     CreateAgent,
@@ -54,6 +62,8 @@ enum Widget {
     Step(String, String, bool, bool),
     InfoRow(String, String, String),
     Choice(String, Command, bool),
+    Check(String, Command, bool),
+    Progress(Option<u8>),
     SecondaryButton(String, Command),
     FocusRow(String, String, String),
 }
@@ -156,6 +166,8 @@ struct Controller {
     recovery_page: usize,
     detail_from_recovery: bool,
     confirmed_feedback: bool,
+    dependency_draft: Vec<String>,
+    editor_page: usize,
 }
 impl Controller {
     fn new(root: &Path, system_dark: bool) -> Self {
@@ -189,6 +201,8 @@ impl Controller {
             recovery_page: 0,
             detail_from_recovery: false,
             confirmed_feedback: false,
+            dependency_draft: Vec::new(),
+            editor_page: 0,
         };
         if screen == Screen::Projects {
             controller.refresh_catalog();
@@ -213,6 +227,7 @@ impl Controller {
             Screen::Projects => return false,
             Screen::Recovery => Command::Action(Action::Navigate(Route::Dashboard)),
             Screen::NewProject => Command::Screen(Screen::Projects),
+            Screen::Dependencies | Screen::Assignment => Command::Screen(Screen::Main),
             Screen::Settings => Command::Screen(self.settings_return),
             Screen::NewTask | Screen::NewAgent | Screen::RenameTask | Screen::Progress => {
                 Command::Screen(Screen::Main)
@@ -263,6 +278,13 @@ impl Controller {
             self.detail_from_recovery = false;
         }
         self.screen = screen;
+        self.dependency_draft.clear();
+        self.editor_page = 0;
+        if screen == Screen::Dependencies
+            && let Some((project, task)) = self.ui.project.as_ref().zip(self.ui.current_task())
+        {
+            self.dependency_draft = project.workflow().dependencies(task.id()).to_vec();
+        }
         if screen == Screen::Projects {
             self.refresh_catalog();
         }
@@ -369,14 +391,155 @@ impl Controller {
                 self.screen = Screen::Recovery;
                 self.detail_from_recovery = false;
             }
+            Command::ToggleDependency(id) => {
+                if self.screen != Screen::Dependencies {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "dependency editor closed",
+                    ));
+                }
+                let task = self
+                    .ui
+                    .current_task()
+                    .ok_or(rescue_core::RescueError::Invalid("no selected task"))?;
+                if id == task.id() || !self.project()?.tasks().iter().any(|t| t.id() == id) {
+                    return Err(rescue_core::RescueError::Invalid("invalid prerequisite"));
+                }
+                if let Some(i) = self.dependency_draft.iter().position(|x| x == &id) {
+                    self.dependency_draft.remove(i);
+                } else {
+                    if self.dependency_draft.len() >= rescue_core::tasks::MAX_DEPENDENCIES {
+                        return Err(rescue_core::RescueError::Invalid("dependency limit"));
+                    }
+                    self.dependency_draft.push(id);
+                }
+            }
+            Command::DependencyPage(page) | Command::AssignmentPage(page) => {
+                self.editor_page = page;
+            }
+            Command::SaveDependencies => {
+                if self.screen != Screen::Dependencies {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "dependency editor closed",
+                    ));
+                }
+                let original = self.project()?;
+                let revision = original.revision();
+                if self.edit_revision != Some(revision) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "draft stale; reopen editor",
+                    ));
+                }
+                let id = self
+                    .ui
+                    .current_task()
+                    .ok_or(rescue_core::RescueError::Invalid("no selected task"))?
+                    .id()
+                    .to_owned();
+                if self.store()?.load(original.id())?.revision() != revision {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "draft stale; reopen editor",
+                    ));
+                }
+                let mut candidate = original.clone();
+                candidate.set_dependencies(&id, &self.dependency_draft)?;
+                if candidate != *original {
+                    self.ui.project = Some(self.store()?.save(&candidate, Some(revision))?);
+                }
+                self.ui.status = "LOCAL CHECKPOINT SAVED";
+                self.choose_screen(Screen::Main);
+            }
+            Command::AssignSelected(agent) => {
+                if self.screen != Screen::Assignment {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "assignment editor closed",
+                    ));
+                }
+                let original = self.project()?;
+                let revision = original.revision();
+                if self.edit_revision != Some(revision) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "draft stale; reopen editor",
+                    ));
+                }
+                if !available_agents(original).any(|a| a.id() == agent) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "simulated agent unavailable",
+                    ));
+                }
+                let id = self
+                    .ui
+                    .current_task()
+                    .ok_or(rescue_core::RescueError::Invalid("no selected task"))?
+                    .id()
+                    .to_owned();
+                let mut candidate = original.clone();
+                candidate.assign(&id, &agent)?;
+                self.ui.project = Some(self.store()?.save(&candidate, Some(revision))?);
+                self.ui.status = "LOCAL CHECKPOINT SAVED";
+                self.choose_screen(Screen::Main);
+            }
+            Command::ReleaseAssigned => {
+                let original = self.project()?;
+                let task = self
+                    .ui
+                    .current_task()
+                    .ok_or(rescue_core::RescueError::Invalid("no selected task"))?;
+                if task.state() != TaskState::Pending {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "only pending assignment can be released",
+                    ));
+                }
+                let owner = original
+                    .agents()
+                    .assignee(task.id())
+                    .ok_or(rescue_core::RescueError::Invalid("no assigned agent"))?;
+                if !original
+                    .agents()
+                    .agent(owner)
+                    .is_some_and(|a| matches!(a.kind(), AgentKind::Simulated))
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "local simulator required",
+                    ));
+                }
+                let mut candidate = original.clone();
+                candidate.release_stopped(task.id(), owner)?;
+                self.ui.project = Some(self.store()?.save(&candidate, Some(original.revision()))?);
+                self.ui.status = "LOCAL CHECKPOINT SAVED";
+            }
             Command::Screen(Screen::Main) => {
+                if matches!(self.screen, Screen::Dependencies | Screen::Assignment) {
+                    self.ui.refresh();
+                }
                 if self.ui.route == Route::EditTitle {
                     self.ui
                         .activate(Action::TitleCancel, Layout::for_view(360, 640));
                 }
                 self.choose_screen(Screen::Main);
             }
-            Command::Screen(screen) => self.choose_screen(screen),
+            Command::Screen(screen) => {
+                if screen == Screen::Dependencies
+                    && !self
+                        .ui
+                        .current_task()
+                        .is_some_and(|t| t.state() == TaskState::Pending)
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "only pending tasks can edit prerequisites",
+                    ));
+                }
+                if screen == Screen::Assignment
+                    && !self
+                        .ui
+                        .details_actions()
+                        .iter()
+                        .flatten()
+                        .any(|(a, _)| *a == Action::Assign)
+                {
+                    return Err(rescue_core::RescueError::Invalid("assignment unavailable"));
+                }
+                self.choose_screen(screen);
+            }
             Command::Action(action) => {
                 if matches!(action, Action::Navigate(_) | Action::SelectTask(_)) {
                     self.detail_from_recovery = false;
@@ -527,6 +690,8 @@ impl Controller {
         let mut p = Presentation::new(match self.screen {
             Screen::Projects => "Projects",
             Screen::Recovery => "Recovery queue",
+            Screen::Dependencies => "Prerequisites",
+            Screen::Assignment => "Choose agent",
             Screen::Settings => "Settings",
             Screen::NewProject => "New project",
             Screen::NewTask => "New task",
@@ -660,6 +825,76 @@ impl Controller {
                     "Return to overview",
                     Command::Action(Action::Navigate(Route::Dashboard)),
                 );
+            }
+            Screen::Dependencies | Screen::Assignment => {
+                let Some(project) = self.ui.project.as_ref() else {
+                    p.error("Workspace unavailable");
+                    return p;
+                };
+                let Some(task) = self.ui.current_task() else {
+                    p.error("Task unavailable");
+                    return p;
+                };
+                p.secondary(task.title());
+                if self.screen == Screen::Dependencies {
+                    p.empty(format!("{} selected", self.dependency_draft.len()));
+                    p.text("Select tasks that must finish before this task can start.");
+                    let candidates = project
+                        .tasks()
+                        .iter()
+                        .filter(|t| t.id() != task.id())
+                        .collect::<Vec<_>>();
+                    let pages = candidates.len().div_ceil(6).max(1);
+                    let page = self.editor_page.min(pages - 1);
+                    if candidates.is_empty() {
+                        p.secondary("Create another task first to add a prerequisite.");
+                    }
+                    for t in candidates.iter().skip(page * 6).take(6) {
+                        p.widgets.push(Widget::Check(
+                            format!("{} · {:?} · {}", t.title(), t.state(), t.id()),
+                            Command::ToggleDependency(t.id().to_owned()),
+                            self.dependency_draft.contains(&t.id().to_owned()),
+                        ));
+                    }
+                    if pages > 1 {
+                        p.secondary(format!("Page {} of {}", page + 1, pages));
+                    }
+                    if page > 0 {
+                        p.button("Previous page", Command::DependencyPage(page - 1));
+                    }
+                    if page + 1 < pages {
+                        p.button("Next page", Command::DependencyPage(page + 1));
+                    }
+                    p.button("Save prerequisites", Command::SaveDependencies);
+                } else {
+                    p.text(
+                        "Select an available local simulator. Assignment does not start execution.",
+                    );
+                    let agents = available_agents(project).collect::<Vec<_>>();
+                    let pages = agents.len().div_ceil(6).max(1);
+                    let page = self.editor_page.min(pages - 1);
+                    if agents.is_empty() {
+                        p.secondary("No idle simulated agent available.");
+                    }
+                    for a in agents.iter().skip(page * 6).take(6) {
+                        p.row(
+                            a.name(),
+                            format!("{:?} · {}", a.role(), a.id()),
+                            "Idle simulator",
+                            Command::AssignSelected(a.id().to_owned()),
+                        );
+                    }
+                    if pages > 1 {
+                        p.secondary(format!("Page {} of {}", page + 1, pages));
+                    }
+                    if page > 0 {
+                        p.button("Previous page", Command::AssignmentPage(page - 1));
+                    }
+                    if page + 1 < pages {
+                        p.button("Next page", Command::AssignmentPage(page + 1));
+                    }
+                }
+                p.button("Cancel", Command::Screen(Screen::Main));
             }
             Screen::Settings => {
                 p.secondary("App preferences");
@@ -842,10 +1077,13 @@ impl Controller {
                             p.empty(task.title());
                             p.widgets.push(Widget::FocusRow(format!("{:?}",task.state()),task.id().to_owned(),"Task state".to_owned()));
                             p.secondary(format!("Assignee: {}",project.agents().assignee(task.id()).and_then(|id|project.agents().agent(id)).map(|a|a.name()).unwrap_or("Unassigned")));
-                            p.secondary(format!("Dependencies: {}",if project.workflow().dependencies(task.id()).is_empty(){"None".into()}else{project.workflow().dependencies(task.id()).join(", ")}));
-                            p.info("Reported progress", "Local estimate, not verified execution",task.reported_progress().map(|v|format!("{v}%")).unwrap_or("Not reported".into()));
-                            if task.state()==TaskState::Pending {p.button("Rename task",Command::Screen(Screen::RenameTask));}
+                            let blocked=unfinished_count(project,task);
+                            if matches!(task.state(),TaskState::Pending|TaskState::Interrupted) {
+                                p.info("Readiness", if blocked==0 {"All prerequisites completed".to_owned()}else{format!("{blocked} unfinished prerequisite{}",if blocked==1{""}else{"s"})}, if blocked==0{"Ready"}else{"Waiting"});
+                            }
+                            p.widgets.push(Widget::Progress(task.reported_progress()));
                             for (action,label) in self.ui.details_actions().into_iter().flatten(){
+                                if action==Action::Assign {p.button("Choose simulated agent",Command::Screen(Screen::Assignment));continue;}
                                 p.action(match label {
                                     "ASSIGN SIM AGENT" => "Assign simulated agent",
                                     "START SIMULATION" => "Start simulation",
@@ -858,6 +1096,18 @@ impl Controller {
                             }
                             if task.state()==TaskState::Running && project.agents().assignee(task.id()).and_then(|id|project.agents().agent(id)).is_some_and(|a|matches!(a.kind(),AgentKind::Simulated)) {
                                 p.button("Report simulation progress",Command::Screen(Screen::Progress));
+                            }
+                            p.heading("Prerequisites");
+                            let deps=project.workflow().dependencies(task.id());
+                            if deps.is_empty(){p.secondary("None required");}
+                            for id in deps.iter().take(12) {
+                                if let Some(dep)=project.tasks().iter().find(|t|t.id()==id){p.info(dep.title(),dep.id(),format!("{:?}",dep.state()));}
+                            }
+                            if deps.len()>12{p.secondary(format!("{} prerequisites total",deps.len()));}
+                            if task.state()==TaskState::Pending {
+                                p.button("Edit prerequisites",Command::Screen(Screen::Dependencies));
+                                p.button("Rename task",Command::Screen(Screen::RenameTask));
+                                if project.agents().assignee(task.id()).and_then(|id|project.agents().agent(id)).is_some_and(|a|matches!(a.kind(),AgentKind::Simulated)){ p.button("Release assignment",Command::ReleaseAssigned); }
                             }
                             p.action("Save local checkpoint",Action::Checkpoint);
                             if let Some(r)=&self.ui.last_handoff {
@@ -893,6 +1143,30 @@ impl Controller {
     }
 }
 
+fn unfinished_count(project: &Project, task: &rescue_core::Task) -> usize {
+    project
+        .workflow()
+        .dependencies(task.id())
+        .iter()
+        .filter(|id| {
+            !project
+                .tasks()
+                .iter()
+                .any(|t| t.id() == id.as_str() && t.state() == TaskState::Completed)
+        })
+        .count()
+}
+fn available_agents(project: &Project) -> impl Iterator<Item = &rescue_core::agents::Agent> {
+    project.agents().agents().iter().filter(|a| {
+        matches!(a.kind(), AgentKind::Simulated)
+            && a.status() == AgentStatus::Idle
+            && !project
+                .agents()
+                .assignments()
+                .iter()
+                .any(|x| x.agent() == a.id())
+    })
+}
 fn task_detail(project: &Project, task: &rescue_core::Task) -> String {
     let owner = project
         .agents()
@@ -904,7 +1178,14 @@ fn task_detail(project: &Project, task: &rescue_core::Task) -> String {
         .reported_progress()
         .map(|v| format!(" · {v}% reported"))
         .unwrap_or_default();
-    format!("{owner}{progress}")
+    let blocked = unfinished_count(project, task);
+    let readiness =
+        if blocked > 0 && matches!(task.state(), TaskState::Pending | TaskState::Interrupted) {
+            format!(" · waiting on {blocked}")
+        } else {
+            String::new()
+        };
+    format!("{owner}{progress}{readiness}")
 }
 
 fn activity_label(kind: &rescue_core::tasks::ActivityKind) -> String {
@@ -928,8 +1209,13 @@ fn primary_action(cmd: &Command) -> bool {
             | Command::RenameTask
             | Command::SaveProgress
             | Command::Screen(
-                Screen::NewProject | Screen::NewTask | Screen::NewAgent | Screen::Recovery
+                Screen::NewProject
+                    | Screen::NewTask
+                    | Screen::NewAgent
+                    | Screen::Recovery
+                    | Screen::Assignment
             )
+            | Command::SaveDependencies
             | Command::Action(Action::Start | Action::Assign | Action::Complete)
     )
 }
@@ -1005,6 +1291,35 @@ mod jni_bridge {
                     )?
                     .v()?;
                     env.delete_local_ref(label);
+                }
+                Widget::Check(label, cmd, selected) => {
+                    let index = s
+                        .first_action
+                        .checked_add(s.commands.len() as jint)
+                        .ok_or(jni::errors::Error::NullPtr("action counter overflow"))?;
+                    s.commands.push(cmd);
+                    let label = env.new_string(label)?;
+                    env.call_method(
+                        activity,
+                        jni_str!("addCheck"),
+                        jni_sig!("(ILjava/lang/String;Z)V"),
+                        &[
+                            JValue::Int(index),
+                            JValue::Object(label.as_ref()),
+                            JValue::Bool(selected),
+                        ],
+                    )?
+                    .v()?;
+                    env.delete_local_ref(label);
+                }
+                Widget::Progress(value) => {
+                    env.call_method(
+                        activity,
+                        jni_str!("addProgress"),
+                        jni_sig!("(I)V"),
+                        &[JValue::Int(value.map(i32::from).unwrap_or(-1))],
+                    )?
+                    .v()?;
                 }
                 Widget::FocusRow(title, detail, badge) => {
                     let title = env.new_string(title)?;
@@ -1284,8 +1599,9 @@ mod jni_bridge {
                 SESSION.with(|slot| {
                     let mut current = slot.borrow_mut();
                     if let Some(s) = current.as_mut().filter(|s| s.id == session)
-                        && let Some(command) = usize::try_from(index.saturating_sub(s.first_action))
-                            .ok()
+                        && let Some(command) = index
+                            .checked_sub(s.first_action)
+                            .and_then(|offset| usize::try_from(offset).ok())
                             .and_then(|i| s.commands.get(i))
                             .cloned()
                     {
@@ -1441,6 +1757,8 @@ mod tests {
                     }
                     Widget::Event(t,d,seq) => writeln!(out,"<div class=event><strong>{}</strong><small>{}</small><em>{}</em></div>",escape(&t),escape(&d),escape(&seq)),
                     Widget::Choice(t,_,selected) => writeln!(out,"<div class='row'><strong>{}</strong><small>{}</small></div>",escape(&t),if selected{"Selected"}else{"Not selected"}),
+                    Widget::Check(t,cmd,selected)=>{assert!(matches!(cmd,Command::ToggleDependency(_)));writeln!(out,"<div class=row><strong>{}</strong><small>{}</small></div>",escape(&t),if selected{"Checked"}else{"Unchecked"})},
+                    Widget::Progress(v)=>writeln!(out,"<div class=row><strong>Reported progress</strong><small>{}</small></div>",v.map(|n|format!("{n}%")).unwrap_or("Not reported".into())),
                     Widget::Toolbar(t,_) => { assert_eq!(t,"Settings"); Ok(()) },
                     Widget::Step(t,d,done,active) => writeln!(out,"<div class='step {}'><strong>{}</strong><small>{}</small></div>",if done{"done"}else if active{"active"}else{""},escape(&t),escape(&d)),
                 }.unwrap();
@@ -1473,7 +1791,14 @@ mod tests {
         command(&mut c, Command::Screen(Screen::RenameTask), "");
         dump(c.presentation(), "Rename task", &mut out);
         command(&mut c, Command::Screen(Screen::Main), "");
-        command(&mut c, Command::Action(Action::Assign), "");
+        command(&mut c, Command::Screen(Screen::Dependencies), "");
+        dump(c.presentation(), "Dependency editor", &mut out);
+        command(&mut c, Command::ToggleDependency("task-2".into()), "");
+        dump(c.presentation(), "Prerequisite selected", &mut out);
+        assert!(c.back());
+        command(&mut c, Command::Screen(Screen::Assignment), "");
+        dump(c.presentation(), "Agent picker", &mut out);
+        command(&mut c, Command::AssignSelected("sim-1".into()), "");
         command(&mut c, Command::Action(Action::Start), "");
         command(&mut c, Command::Screen(Screen::Progress), "");
         dump(c.presentation(), "Report progress", &mut out);
@@ -1497,6 +1822,99 @@ mod tests {
         if let Some(path) = std::env::var_os("AGENT_RESCUE_HOST_FIXTURES") {
             std::fs::write(path, out).unwrap();
         }
+    }
+    #[test]
+    fn dependency_draft_stale_save_keeps_other_writer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Tasks");
+        for name in ["Prerequisite", "Dependent"] {
+            command(&mut c, Command::Screen(Screen::NewTask), "");
+            command(&mut c, Command::CreateTask, name);
+        }
+        command(&mut c, Command::Action(Action::SelectTask(1)), "");
+        command(&mut c, Command::Screen(Screen::Dependencies), "");
+        command(&mut c, Command::ToggleDependency("task-1".into()), "");
+        let mut external = c.project().unwrap().clone();
+        let rev = external.revision();
+        external.rename_task("task-1", "External edit").unwrap();
+        c.store().unwrap().save(&external, Some(rev)).unwrap();
+        c.execute(Command::SaveDependencies, String::new());
+        assert!(!c.error.is_empty());
+        assert_eq!(c.screen, Screen::Dependencies);
+        let persisted = c.store().unwrap().load(external.id()).unwrap();
+        assert_eq!(persisted.tasks()[0].title(), "External edit");
+        assert!(persisted.workflow().dependencies("task-2").is_empty());
+        assert!(c.back());
+    }
+    #[test]
+    fn dependency_editor_assignment_and_readiness() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Tasks");
+        for name in ["First", "Second"] {
+            command(&mut c, Command::Screen(Screen::NewAgent), "");
+            command(&mut c, Command::CreateAgent, name);
+        }
+        for name in ["Prepare assets", "Export model"] {
+            command(&mut c, Command::Screen(Screen::NewTask), "");
+            command(&mut c, Command::CreateTask, name);
+        }
+        command(&mut c, Command::Action(Action::SelectTask(1)), "");
+        command(&mut c, Command::Screen(Screen::Dependencies), "");
+        assert!(c.presentation().widgets.iter().any(
+            |w| matches!(w,Widget::Check(_,Command::ToggleDependency(id),false) if id=="task-1")
+        ));
+        command(&mut c, Command::ToggleDependency("task-1".into()), "");
+        command(&mut c, Command::SaveDependencies, "");
+        assert_eq!(
+            c.project().unwrap().workflow().dependencies("task-2"),
+            ["task-1"]
+        );
+        let rev = c.project().unwrap().revision();
+        command(&mut c, Command::Screen(Screen::Dependencies), "");
+        command(&mut c, Command::SaveDependencies, "");
+        assert_eq!(c.project().unwrap().revision(), rev);
+        command(&mut c, Command::Screen(Screen::Assignment), "");
+        command(&mut c, Command::AssignSelected("sim-2".into()), "");
+        assert_eq!(
+            c.project().unwrap().agents().assignee("task-2"),
+            Some("sim-2")
+        );
+        assert!(
+            !c.ui
+                .details_actions()
+                .iter()
+                .flatten()
+                .any(|(a, _)| *a == Action::Start)
+        );
+        command(&mut c, Command::ReleaseAssigned, "");
+        assert!(c.project().unwrap().agents().assignee("task-2").is_none());
+        command(&mut c, Command::Action(Action::SelectTask(0)), "");
+        command(&mut c, Command::Screen(Screen::Dependencies), "");
+        command(&mut c, Command::ToggleDependency("task-2".into()), "");
+        let before = c.project().unwrap().revision();
+        c.execute(Command::SaveDependencies, String::new());
+        assert!(!c.error.is_empty());
+        assert_eq!(c.project().unwrap().revision(), before);
+        assert!(c.back());
+        command(&mut c, Command::Screen(Screen::Assignment), "");
+        command(&mut c, Command::AssignSelected("sim-1".into()), "");
+        command(&mut c, Command::Action(Action::Start), "");
+        command(&mut c, Command::Action(Action::Complete), "");
+        command(&mut c, Command::Action(Action::SelectTask(1)), "");
+        command(&mut c, Command::Screen(Screen::Assignment), "");
+        command(&mut c, Command::AssignSelected("sim-2".into()), "");
+        assert!(
+            c.ui.details_actions()
+                .iter()
+                .flatten()
+                .any(|(a, _)| *a == Action::Start)
+        );
+        let saved = c.store().unwrap().load(c.project().unwrap().id()).unwrap();
+        assert_eq!(saved.workflow().dependencies("task-2"), ["task-1"]);
     }
     #[test]
     fn recovery_queue_filters_paginates_and_returns_by_stable_id() {
@@ -1855,6 +2273,8 @@ mod tests {
                 | Widget::InfoRow(..)
                 | Widget::FocusRow(..)
                 | Widget::Choice(..)
+                | Widget::Check(..)
+                | Widget::Progress(..)
                 | Widget::SecondaryButton(..) => {
                     panic!("unexpected form widget")
                 }

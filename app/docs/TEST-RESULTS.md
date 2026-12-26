@@ -73,3 +73,11 @@
 - JVM: 53 layout and 36 motion policy cases pass. 14 Rust-controller fixture screens rendered in browser at 360px, no horizontal overflow; detail/overview scroll vertically. Actual Android layout or interaction is not inferred from this separate HTML renderer.
 - Native ARM64 build, Java/D8, v2/v3 signed APK, launcher, exact DEX/native payload, 16KiB alignment and CRC checks pass. Package dev.agentrescue.mobile.qa12, version 12/0.1.11, 2,327,125 bytes, SHA256 e5b81c218ab20978c8f834576e3ad8c77da2534ed37f18900668d6ef9278f0de.
 - Actual native runtime screenshot, TalkBack, IME and device frame timing remain unverified (no device/emulator). QA12 isolated from QA11 because previous ephemeral signing key unavailable. No claim physical acceptance or production quality score.
+
+## QA13 — Phase 2 task management slice
+- 126 locked Rust test entries passed, zero failures/skips; host and ARM64 Clippy passed.
+- Dependency editor fixtures cover saved prerequisites, no-op save, cycle rejection, stale revision, cancellation, assignment selection, release, and readiness before/after prerequisite completion.
+- Existing concurrent catalog admission test failed once during integration. Fixed inconsistent SQLite preflight header/schema reads by reading them in one snapshot; full suite passed and 30 repeated targeted concurrency runs passed.
+- JVM layout/motion policy: 53 + 36 cases pass. Browser-rendered 3 new editor views from actual controller fixtures were inspected; this is not a native Android render.
+- QA13 signed debug APK, package dev.agentrescue.mobile.qa13 version 13/0.1.12, 2,355,797 bytes. SHA256 efcf1b706fc2786fa754560d9ea6ad03ba4f64dca665a35a1e203e35ba4aa9e6. ARM64, DEX/native payload, v2/v3 signatures and 16KiB alignment verified by build script.
+- Physical device, TalkBack, IME and motion performance still pending; no real provider connected. The existing simulated handoff still selects an idle recipient automatically; explicit recipient picker and complete assignment history remain follow-up. Earlier QA installs remain intact.

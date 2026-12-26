@@ -295,7 +295,7 @@ impl Ui {
             .iter()
             .find(|a| {
                 matches!(a.kind(), AgentKind::Simulated)
-                    && matches!(a.status(), AgentStatus::Idle | AgentStatus::Completed)
+                    && a.status() == AgentStatus::Idle
                     && !p
                         .agents()
                         .assignments()
@@ -316,15 +316,21 @@ impl Ui {
             return [None, None]; // this offline UI never controls real providers
         }
         let available = Self::idle_agent(p).is_some();
+        let ready = p
+            .workflow()
+            .check_transition(p.tasks(), task.id(), TaskState::Running)
+            .is_ok();
         let primary = match (task.state(), assignee) {
             (TaskState::Pending | TaskState::Interrupted, None) if available => {
                 Some((Action::Assign, "ASSIGN SIM AGENT"))
             }
-            (TaskState::Pending, Some(a)) if a.status() == AgentStatus::Idle => {
+            (TaskState::Pending, Some(a)) if ready && a.status() == AgentStatus::Idle => {
                 Some((Action::Start, "START SIMULATION"))
             }
             (TaskState::Interrupted, Some(a))
-                if a.status() == AgentStatus::Idle || a.status() == AgentStatus::Recovering =>
+                if ready
+                    && (a.status() == AgentStatus::Idle
+                        || a.status() == AgentStatus::Recovering) =>
             {
                 Some((Action::Start, "RESUME SIMULATION"))
             }

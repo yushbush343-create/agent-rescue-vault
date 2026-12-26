@@ -315,7 +315,7 @@ public final class RescueActivity extends Activity {
         input.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
         input.setInputType(numeric?InputType.TYPE_CLASS_NUMBER:InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         input.setTextColor(foreground);input.setHintTextColor(secondary);input.setBackground(interactive(panel,border,6));
-        input.setTextSize(17);input.setText(value);input.setHint(numeric?"0–100":"Enter name");
+        input.setTextSize(17);input.setText(value);input.setHint(numeric?"0–100":title);
         input.setMinHeight(dp(56));input.setPadding(dp(14),dp(12),dp(14),dp(12));
         fieldLabel.setLabelFor(input.getId());
         content.addView(fieldLabel,new LinearLayout.LayoutParams(-1,-2));space(content,8);
@@ -446,6 +446,27 @@ public final class RescueActivity extends Activity {
         body.addView(heading,new LinearLayout.LayoutParams(-1,-2));space(body,5);
         body.addView(label(detail,14,secondary,false),new LinearLayout.LayoutParams(-1,-2));
         row.addView(body,new LinearLayout.LayoutParams(0,-2,1));content.addView(row,new LinearLayout.LayoutParams(-1,-2));
+    }
+    private void addCheck(int action,String title,boolean selected){
+        android.widget.CheckBox option=new android.widget.CheckBox(this);
+        option.setText(title);option.setTextColor(foreground);option.setTextSize(15);option.setChecked(selected);
+        option.setMinHeight(dp(56));option.setPadding(dp(10),dp(8),dp(10),dp(8));
+        option.setButtonTintList(ColorStateList.valueOf(selected?accent:secondary));
+        option.setBackground(interactive(selected?mutedPanel:bg,0,8));option.setOnClickListener(click(action));
+        content.addView(option,new LinearLayout.LayoutParams(-1,-2));divider(content);
+    }
+    private void addProgress(int value){
+        LinearLayout row=vertical();row.setPadding(0,dp(12),0,dp(12));
+        row.addView(label("Reported progress",14,foreground,true));
+        if(value<0){row.addView(label("Not reported",14,secondary,false));}
+        else{
+            space(row,6);row.addView(label(value+"% · local estimate",17,accent,true));space(row,8);
+            android.widget.ProgressBar bar=new android.widget.ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);
+            bar.setMax(100);bar.setProgress(Math.min(100,value));bar.setProgressTintList(ColorStateList.valueOf(accent));
+            bar.setProgressBackgroundTintList(ColorStateList.valueOf(mutedPanel));bar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            row.addView(bar,new LinearLayout.LayoutParams(-1,dp(8)));
+        }
+        content.addView(row,new LinearLayout.LayoutParams(-1,-2));divider(content);
     }
     private void addChoice(int action,String title,boolean selected){
         android.widget.RadioButton option=new android.widget.RadioButton(this);
