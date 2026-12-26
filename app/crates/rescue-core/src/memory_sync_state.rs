@@ -179,6 +179,122 @@ enum PlanKind {
     LocalPlanOnly,
 }
 
+/// Explicit selection: either one exact local private copy, or a path to
+/// observe in the immutable remote snapshot and private copy catalog. A path
+/// selection never silently chooses a local note or reads the source provider.
+#[derive(Clone, PartialEq, Eq)]
+pub enum SyncPlanSelection {
+    LocalCopy(u64),
+    RemotePath(String),
+}
+
+/// Read-only classification of observed snapshots, never an instruction to
+/// update/delete a source. Missing/only categories refer to these observations
+/// (not live source state, history, or an inferred intentional deletion).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncNoteChangeKind {
+    Identical,
+    Different,
+    LocalCopyOnly,
+    RemoteSnapshotOnly,
+    MissingFromObservations,
+    UnknownRemoteIneligible,
+    UnknownLocalUnselected,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct SyncNoteComparison {
+    path: String,
+    kind: SyncNoteChangeKind,
+    local_note_id: Option<u64>,
+    local_blob_id: Option<String>,
+    local_byte_count: Option<usize>,
+    remote_blob_id: Option<String>,
+    remote_byte_count: Option<usize>,
+}
+impl SyncNoteComparison {
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+    pub fn kind(&self) -> SyncNoteChangeKind {
+        self.kind
+    }
+    pub fn local_note_id(&self) -> Option<u64> {
+        self.local_note_id
+    }
+    pub fn local_blob_id(&self) -> Option<&str> {
+        self.local_blob_id.as_deref()
+    }
+    pub fn local_byte_count(&self) -> Option<usize> {
+        self.local_byte_count
+    }
+    pub fn remote_blob_id(&self) -> Option<&str> {
+        self.remote_blob_id.as_deref()
+    }
+    pub fn remote_byte_count(&self) -> Option<usize> {
+        self.remote_byte_count
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncComparisonCounts {
+    pub identical: usize,
+    pub different: usize,
+    pub local_copy_only: usize,
+    pub remote_snapshot_only: usize,
+    pub missing_from_observations: usize,
+    pub unknown_remote_ineligible: usize,
+    pub unknown_local_unselected: usize,
+}
+impl SyncComparisonCounts {
+    fn from_rows(rows: &[SyncNoteComparison]) -> Self {
+        let mut counts = Self::default();
+        for row in rows {
+            let count = match row.kind {
+                SyncNoteChangeKind::Identical => &mut counts.identical,
+                SyncNoteChangeKind::Different => &mut counts.different,
+                SyncNoteChangeKind::LocalCopyOnly => &mut counts.local_copy_only,
+                SyncNoteChangeKind::RemoteSnapshotOnly => &mut counts.remote_snapshot_only,
+                SyncNoteChangeKind::MissingFromObservations => {
+                    &mut counts.missing_from_observations
+                }
+                SyncNoteChangeKind::UnknownRemoteIneligible => {
+                    &mut counts.unknown_remote_ineligible
+                }
+                SyncNoteChangeKind::UnknownLocalUnselected => &mut counts.unknown_local_unselected,
+            };
+            *count += 1;
+        }
+        counts
+    }
+    fn validate(&self, local_count: usize) -> Result<()> {
+        let parts = [
+            self.identical,
+            self.different,
+            self.local_copy_only,
+            self.remote_snapshot_only,
+            self.missing_from_observations,
+            self.unknown_remote_ineligible,
+            self.unknown_local_unselected,
+        ];
+        if parts.iter().any(|n| *n > MAX_SYNC_PLAN_NOTES) {
+            return Err(invalid("invalid sync comparison receipt counts"));
+        }
+        let total = parts.iter().sum::<usize>();
+        let definite_local = self.identical + self.different + self.local_copy_only;
+        if total == 0
+            || total > MAX_SYNC_PLAN_NOTES
+            || local_count < definite_local
+            || local_count > definite_local + self.unknown_remote_ineligible
+        {
+            return Err(invalid("invalid sync comparison receipt counts"));
+        }
+        Ok(())
+    }
+}
+
 /// Historical scope review receipt, not a grant or evidence of any sync work.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -193,6 +309,8 @@ pub struct SyncPlanReceipt {
     public_fetch: bool,
     note_ids: Vec<u64>,
     digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    comparison_counts: Option<SyncComparisonCounts>,
 }
 impl SyncPlanReceipt {
     pub fn sequence(&self) -> u64 {
@@ -219,17 +337,24 @@ impl SyncPlanReceipt {
     pub fn digest(&self) -> &str {
         &self.digest
     }
+    pub fn comparison_counts(&self) -> Option<SyncComparisonCounts> {
+        self.comparison_counts
+    }
     fn validate(&self) -> Result<()> {
         validate_id(&self.project_id)?;
+        if let Some(counts) = self.comparison_counts {
+            counts.validate(self.note_ids.len())?;
+        } else if self.note_ids.is_empty() {
+            return Err(invalid("legacy sync receipt requires selected copies"));
+        }
         if self.sequence == 0
             || self.association_revision == 0
             || self.project_revision == 0
             || !hex(&self.database_scope, 64)
             || !hex(&self.digest, 64)
             || !oid(&self.remote_commit)
-            || self.note_ids.is_empty()
             || self.note_ids.len() > MAX_SYNC_PLAN_NOTES
-            || self.note_ids[0] == 0
+            || self.note_ids.first() == Some(&0)
             || self.note_ids.windows(2).any(|w| w[0] >= w[1])
         {
             return Err(invalid("invalid sync plan receipt"));
@@ -328,11 +453,17 @@ pub struct SyncPlanReview {
     project_revision: u64,
     project_binding: String,
     note_ids: Vec<u64>,
+    selections: Vec<SyncPlanSelection>,
+    comparisons: Vec<SyncNoteComparison>,
     note_bindings: Vec<String>,
     preview: String,
     digest: String,
 }
 impl SyncPlanReview {
+    /// Stable exact path order. Blob IDs are private review metadata only.
+    pub fn comparisons(&self) -> &[SyncNoteComparison] {
+        &self.comparisons
+    }
     pub fn as_str(&self) -> &str {
         &self.preview
     }
@@ -494,6 +625,27 @@ impl SyncStateStore {
         remote: &VerifiedPublicGitSnapshot,
         note_ids: &[u64],
     ) -> Result<SyncPlanReview> {
+        if note_ids.is_empty() || note_ids.len() > MAX_SYNC_PLAN_NOTES {
+            return Err(invalid("select one to eight plan copies"));
+        }
+        let selections = note_ids
+            .iter()
+            .copied()
+            .map(SyncPlanSelection::LocalCopy)
+            .collect::<Vec<_>>();
+        self.prepare_comparison_plan(db, project_id, association_revision, remote, &selections)
+    }
+
+    /// Select exact copies and/or explicit path probes. A remote-only or
+    /// missing observation is not a grant to import, write, or delete.
+    pub fn prepare_comparison_plan(
+        &self,
+        db: &DatabaseStore,
+        project_id: &str,
+        association_revision: u64,
+        remote: &VerifiedPublicGitSnapshot,
+        selections: &[SyncPlanSelection],
+    ) -> Result<SyncPlanReview> {
         let root = self.root()?;
         let _lock = Self::lock(&root)?;
         let (s, key) = Self::load(&root)?;
@@ -505,7 +657,7 @@ impl SyncStateStore {
             project_id,
             association_revision,
             remote,
-            note_ids,
+            selections,
         )
     }
     /// Records only the reviewed plan scope after all validated observations
@@ -531,12 +683,13 @@ impl SyncStateStore {
             &review.association.project_id,
             review.association.revision,
             remote,
-            &review.note_ids,
+            &review.selections,
         )?;
         if fresh.digest != review.digest
             || fresh.association != review.association
             || fresh.project_binding != review.project_binding
             || fresh.note_bindings != review.note_bindings
+            || fresh.comparisons != review.comparisons
         {
             return Err(invalid("sync plan review stale"));
         }
@@ -551,6 +704,7 @@ impl SyncStateStore {
             public_fetch: fresh.association.remote.public_fetch,
             note_ids: fresh.note_ids,
             digest: fresh.digest,
+            comparison_counts: Some(SyncComparisonCounts::from_rows(&fresh.comparisons)),
         };
         if let Some(old) = s.receipts.iter().find(|r| r.digest == receipt.digest) {
             let mut expected = receipt.clone();
@@ -679,15 +833,10 @@ fn plan_review(
     id: &str,
     revision: u64,
     remote: &VerifiedPublicGitSnapshot,
-    ids: &[u64],
+    selections: &[SyncPlanSelection],
 ) -> Result<SyncPlanReview> {
-    if ids.is_empty() || ids.len() > MAX_SYNC_PLAN_NOTES {
-        return Err(invalid("select one to eight plan copies"));
-    }
-    let mut note_ids = ids.to_vec();
-    note_ids.sort_unstable();
-    if note_ids.windows(2).any(|x| x[0] == x[1]) {
-        return Err(invalid("duplicate sync plan copy"));
+    if selections.is_empty() || selections.len() > MAX_SYNC_PLAN_NOTES {
+        return Err(invalid("select one to eight sync comparison observations"));
     }
     let association = s
         .associations
@@ -701,11 +850,9 @@ fn plan_review(
     {
         return Err(invalid("sync source scope or reviewed snapshot changed"));
     }
-    let mut read_ids = note_ids.clone();
-    read_ids.push(association.anchor_note_id);
-    read_ids.sort_unstable();
-    read_ids.dedup();
-    let (_, notes) = MemoryLibrary::new(root).context_notes(id, &read_ids)?;
+    // One atomic bounded local catalog read. The absence of a copy here is
+    // never proof of absence in the original device vault.
+    let (_, notes) = MemoryLibrary::new(root).project_notes_snapshot(id)?;
     let anchor = notes
         .iter()
         .find(|n| n.id == association.anchor_note_id)
@@ -714,36 +861,111 @@ fn plan_review(
         return Err(invalid("sync anchor changed; re-associate"));
     }
     let mut paths = BTreeSet::new();
-    let mut note_bindings = vec![];
-    let mut items = vec![];
-    for id in &note_ids {
-        let note = notes
-            .iter()
-            .find(|n| n.id == *id)
-            .ok_or(invalid("sync copy unavailable"))?;
-        let path = note
-            .source_path
-            .as_deref()
-            .ok_or(invalid("sync copy missing path"))?;
-        if !note.same_provider_vault(anchor) || !paths.insert(path) {
-            return Err(invalid(
-                "sync copies must share anchor vault and distinct exact paths",
-            ));
+    let mut note_ids = Vec::new();
+    let mut note_bindings = Vec::new();
+    let mut comparisons = Vec::new();
+    let snapshot = remote.snapshot();
+    for selection in selections {
+        let (path, local) = match selection {
+            SyncPlanSelection::LocalCopy(note_id) => {
+                let note = notes
+                    .iter()
+                    .find(|n| n.id == *note_id)
+                    .ok_or(invalid("sync copy unavailable"))?;
+                let path = note
+                    .source_path
+                    .as_deref()
+                    .ok_or(invalid("sync copy missing path"))?;
+                if !note.same_provider_vault(anchor) {
+                    return Err(invalid("sync copies must share anchor vault"));
+                }
+                note_ids.push(note.id);
+                note_bindings.push(note_binding(key, note)?);
+                (path, Some(note))
+            }
+            SyncPlanSelection::RemotePath(path) => {
+                crate::memory_library::validate_source_path(path)?;
+                (path.as_str(), None)
+            }
+        };
+        if !paths.insert(path) {
+            return Err(invalid("duplicate exact sync comparison path"));
         }
-        note_bindings.push(note_binding(key, note)?);
-        items.push(serde_json::json!({"id":id,"path":path,"bytes":note.body.len()}));
+        let remote_note = snapshot
+            .markdown()
+            .binary_search_by(|entry| entry.path().cmp(path))
+            .ok()
+            .map(|index| &snapshot.markdown()[index]);
+        let remote_blob_id = remote_note.map(|entry| entry.object_id().to_owned());
+        let remote_byte_count = remote_note.map(|entry| entry.byte_count());
+        let excluded = snapshot.is_excluded_markdown_path(path);
+        let (kind, local_note_id, local_blob_id, local_byte_count) = if let Some(note) = local {
+            let body = note.body.as_bytes();
+            let mut hash = gix_hash::hasher(gix_hash::Kind::Sha1);
+            hash.update(format!("blob {}\0", body.len()).as_bytes());
+            hash.update(body);
+            let local_id = hash
+                .try_finalize()
+                .map_err(|_| invalid("sync copy object hash failed"))?
+                .to_string();
+            let kind = if let Some(remote_id) = &remote_blob_id {
+                if *remote_id == local_id {
+                    SyncNoteChangeKind::Identical
+                } else {
+                    SyncNoteChangeKind::Different
+                }
+            } else if excluded {
+                SyncNoteChangeKind::UnknownRemoteIneligible
+            } else {
+                SyncNoteChangeKind::LocalCopyOnly
+            };
+            (kind, Some(note.id), Some(local_id), Some(body.len()))
+        } else {
+            // Detect known copies in the asserted vault at this exact path.
+            // Do not implicitly choose among them; bind presence/metadata so
+            // a newly linked, removed or changed copy invalidates the review.
+            let mut has_unselected = false;
+            for note in &notes {
+                if note.source_path.as_deref() == Some(path) && note.same_provider_vault(anchor) {
+                    has_unselected = true;
+                    note_bindings.push(note_binding(key, note)?);
+                }
+            }
+            let kind = if has_unselected {
+                SyncNoteChangeKind::UnknownLocalUnselected
+            } else if excluded {
+                SyncNoteChangeKind::UnknownRemoteIneligible
+            } else if remote_note.is_some() {
+                SyncNoteChangeKind::RemoteSnapshotOnly
+            } else {
+                SyncNoteChangeKind::MissingFromObservations
+            };
+            (kind, None, None, None)
+        };
+        comparisons.push(SyncNoteComparison {
+            path: path.to_owned(),
+            kind,
+            local_note_id,
+            local_blob_id,
+            local_byte_count,
+            remote_blob_id,
+            remote_byte_count,
+        });
     }
+    comparisons.sort_by(|a, b| a.path.cmp(&b.path));
+    note_ids.sort_unstable();
+    note_bindings.sort_unstable();
     if project_state(db, key, id)? != (scope, project_revision, project_binding.clone()) {
         return Err(invalid("project changed during sync plan review"));
     }
     let preview = serde_json::to_string_pretty(&serde_json::json!({
         "kind":"local_plan_only","project_id":id,"association_revision":revision,
         "project_revision":project_revision,"remote":association.remote,
-        "selected_copies":items,"warning":"Scope review only; no source changes, synchronization, or upload."
+        "comparisons":comparisons,"warning":"Historical verified Git tree versus explicitly selected private project copies. Only/missing describes these observations, never live source absence, deletion, ancestry, or permission to write. Unselected local copies and ineligible remote paths are unknown. No source changes, synchronization, or upload."
     }))?;
     let digest = mac(
         key,
-        b"agent-rescue/sync-plan-review/v1\0",
+        b"agent-rescue/sync-plan-review/v2\0",
         &[
             root_scope(root, key)?.as_bytes(),
             &serde_json::to_vec(&association)?,
@@ -757,6 +979,8 @@ fn plan_review(
         project_revision,
         project_binding,
         note_ids,
+        selections: selections.to_vec(),
+        comparisons,
         note_bindings,
         preview,
         digest,

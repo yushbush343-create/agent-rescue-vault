@@ -617,6 +617,28 @@ impl MemoryLibrary {
         Ok((identity, note))
     }
 
+    /// Bounded private project-copy catalog for a scope review. Absence in
+    /// this local catalog does not establish absence at the source provider.
+    pub(crate) fn project_notes_snapshot(
+        &self,
+        project_id: &str,
+    ) -> Result<(ContextLibraryIdentity, Vec<LibraryNote>)> {
+        crate::validate_id(project_id)?;
+        let root = self.checked_root()?;
+        let _lock = self.lock(&root)?;
+        let identity = ContextLibraryIdentity::capture(&root)?;
+        let notes = self
+            .load(&root)?
+            .notes
+            .into_iter()
+            .filter(|note| note.project_ids.iter().any(|id| id == project_id))
+            .collect();
+        if ContextLibraryIdentity::capture(&root)? != identity {
+            return Err(RescueError::Invalid("private memory root changed"));
+        }
+        Ok((identity, notes))
+    }
+
     /// Resolve explicit context selections against one locked, validated snapshot.
     /// Caller validates the bounded, sorted, unique selection first.
     pub(crate) fn context_notes(

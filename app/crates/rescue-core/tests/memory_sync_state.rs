@@ -344,3 +344,311 @@ fn removed_anchor_and_key_loss_cannot_silently_reauthorize() {
     assert!(store.receipts(&db, "project").is_err());
     assert!(!dir.path().join(".memory-sync-key").exists());
 }
+
+#[test]
+fn reviewed_comparisons_are_exact_copy_and_snapshot_observations_not_actions() {
+    use rescue_core::memory_sync_state::{SyncNoteChangeKind as K, SyncPlanSelection};
+    let (dir, anchor, selected, _) = fixture();
+    let db = DatabaseStore::new(dir.path());
+    let store = SyncStateStore::new(dir.path());
+    let lib = MemoryLibrary::new(dir.path());
+    let remote = remote("owner");
+    let association = store
+        .prepare_association(&db, "project", anchor, &remote, None)
+        .unwrap();
+    let digest = association.digest().to_owned();
+    let association = store
+        .confirm_association(&db, association, &remote, &digest)
+        .unwrap();
+    let selections = [
+        SyncPlanSelection::LocalCopy(selected),
+        SyncPlanSelection::RemotePath("Note.md".into()),
+        SyncPlanSelection::RemotePath("Missing.md".into()),
+    ];
+    let plan = store
+        .prepare_comparison_plan(&db, "project", association.revision(), &remote, &selections)
+        .unwrap();
+    assert_eq!(
+        plan.comparisons()
+            .iter()
+            .map(|r| r.kind())
+            .collect::<Vec<_>>(),
+        [
+            K::MissingFromObservations,
+            K::RemoteSnapshotOnly,
+            K::LocalCopyOnly
+        ]
+    );
+    assert_eq!(
+        plan.comparisons()[1].remote_blob_id(),
+        Some("796e90dba6761fd6e44aed9b91fa535a6fb42872")
+    );
+    assert_eq!(plan.comparisons()[2].local_note_id(), Some(selected));
+    assert!(!plan.as_str().contains("private contents"));
+    let digest = plan.digest().to_owned();
+    let receipt = store.confirm_plan(&db, plan, &remote, &digest).unwrap();
+    let counts = receipt.comparison_counts().unwrap();
+    assert_eq!(counts.remote_snapshot_only, 1);
+    assert_eq!(counts.local_copy_only, 1);
+    assert_eq!(counts.missing_from_observations, 1);
+    let note = lib
+        .prepare_provider_import(
+            "com.example.docs",
+            "opaque-root",
+            "note-doc",
+            "Note.md",
+            b"fixture note\n",
+        )
+        .unwrap();
+    let same = lib.commit_provider_import(note).unwrap().0;
+    lib.set_project_link(same, "project", false, true).unwrap();
+    let note = lib
+        .prepare_provider_import(
+            "com.example.docs",
+            "opaque-root",
+            "note-doc",
+            "Note.md",
+            b"different",
+        )
+        .unwrap();
+    let changed = lib.commit_provider_import(note).unwrap().0;
+    lib.set_project_link(changed, "project", false, true)
+        .unwrap();
+    for (id, expected) in [(same, K::Identical), (changed, K::Different)] {
+        let plan = store
+            .prepare_plan(&db, "project", association.revision(), &remote, &[id])
+            .unwrap();
+        let row = &plan.comparisons()[0];
+        assert_eq!(row.kind(), expected);
+        assert_eq!(row.local_note_id(), Some(id));
+        assert_eq!(
+            row.remote_blob_id(),
+            Some("796e90dba6761fd6e44aed9b91fa535a6fb42872")
+        );
+    }
+    let plan = store
+        .prepare_comparison_plan(
+            &db,
+            "project",
+            association.revision(),
+            &remote,
+            &[SyncPlanSelection::RemotePath("Note.md".into())],
+        )
+        .unwrap();
+    assert_eq!(plan.comparisons()[0].kind(), K::UnknownLocalUnselected);
+}
+
+#[test]
+fn remote_only_plan_is_stale_if_matching_local_copy_appears_or_is_relinked() {
+    use rescue_core::memory_sync_state::SyncPlanSelection;
+    let (dir, anchor, _, _) = fixture();
+    let db = DatabaseStore::new(dir.path());
+    let store = SyncStateStore::new(dir.path());
+    let lib = MemoryLibrary::new(dir.path());
+    let remote = remote("owner");
+    let association = store
+        .prepare_association(&db, "project", anchor, &remote, None)
+        .unwrap();
+    let digest = association.digest().to_owned();
+    let association = store
+        .confirm_association(&db, association, &remote, &digest)
+        .unwrap();
+    let select = [SyncPlanSelection::RemotePath("Note.md".into())];
+    let before = store
+        .prepare_comparison_plan(&db, "project", association.revision(), &remote, &select)
+        .unwrap();
+    let digest = before.digest().to_owned();
+    let note = lib
+        .prepare_provider_import(
+            "com.example.docs",
+            "opaque-root",
+            "note-doc",
+            "Note.md",
+            b"matching local path",
+        )
+        .unwrap();
+    let id = lib.commit_provider_import(note).unwrap().0;
+    lib.set_project_link(id, "project", false, true).unwrap();
+    assert!(store.confirm_plan(&db, before, &remote, &digest).is_err());
+    let before = store
+        .prepare_comparison_plan(&db, "project", association.revision(), &remote, &select)
+        .unwrap();
+    let digest = before.digest().to_owned();
+    lib.set_project_link(id, "project", true, false).unwrap();
+    assert!(store.confirm_plan(&db, before, &remote, &digest).is_err());
+    let plan = store
+        .prepare_comparison_plan(&db, "project", association.revision(), &remote, &select)
+        .unwrap();
+    let digest = plan.digest().to_owned();
+    let receipt = store.confirm_plan(&db, plan, &remote, &digest).unwrap();
+    assert!(receipt.note_ids().is_empty());
+    assert_eq!(receipt.comparison_counts().unwrap().remote_snapshot_only, 1);
+}
+
+#[test]
+fn ineligible_remote_path_is_unknown_not_local_only_or_missing() {
+    use rescue_core::memory_sync_state::{SyncNoteChangeKind as K, SyncPlanSelection};
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let result = Command::new("git")
+            .current_dir(repo.path())
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{args:?}");
+        result.stdout
+    };
+    git(&["init", "-q", "-b", "main", "--object-format=sha1"]);
+    git(&["config", "user.name", "Fixture"]);
+    git(&["config", "user.email", "fixture@example.invalid"]);
+    std::fs::write(repo.path().join("Notes.md"), [0xff]).unwrap();
+    std::fs::create_dir(repo.path().join("Directory.md")).unwrap();
+    std::fs::write(repo.path().join("Directory.md/Child.md"), "# Notes").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "fixture"]);
+    let wanted = String::from_utf8(git(&["rev-parse", "HEAD"]))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let mut child = Command::new("git")
+        .current_dir(repo.path())
+        .args(["pack-objects", "--stdout", "--revs", "--window=0"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(&mut child.stdin.as_mut().unwrap(), "{wanted}").unwrap();
+    drop(child.stdin.take());
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let mut response = b"0008NAK\n".to_vec();
+    response.extend(output.stdout);
+    let refs = rescue_core::git_remote::RemoteRefs {
+        head: None,
+        default_branch: None,
+        branches: [("main".into(), wanted.clone())].into(),
+    };
+    let request = prepare_branch_fetch(&refs, "main").unwrap();
+    let pack = decode_fetch_pack(
+        &request,
+        &verify_fetch_envelope(&request, &response).unwrap(),
+    )
+    .unwrap();
+    let remote =
+        VerifiedPublicGitSnapshot::from_local_snapshot(pack, "owner", "repo", "main", &wanted)
+            .unwrap();
+    let (dir, anchor, selected, _) = fixture();
+    let db = DatabaseStore::new(dir.path());
+    let store = SyncStateStore::new(dir.path());
+    let review = store
+        .prepare_association(&db, "project", anchor, &remote, None)
+        .unwrap();
+    let digest = review.digest().to_owned();
+    let assoc = store
+        .confirm_association(&db, review, &remote, &digest)
+        .unwrap();
+    let plan = store
+        .prepare_comparison_plan(
+            &db,
+            "project",
+            assoc.revision(),
+            &remote,
+            &[
+                SyncPlanSelection::LocalCopy(selected),
+                SyncPlanSelection::RemotePath("Directory.md".into()),
+            ],
+        )
+        .unwrap();
+    assert!(
+        plan.comparisons()
+            .iter()
+            .all(|r| r.kind() == K::UnknownRemoteIneligible && r.remote_blob_id().is_none())
+    );
+    let digest = plan.digest().to_owned();
+    let receipt = store.confirm_plan(&db, plan, &remote, &digest).unwrap();
+    assert_eq!(
+        receipt
+            .comparison_counts()
+            .unwrap()
+            .unknown_remote_ineligible,
+        2
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_scope_receipt_without_comparison_counts_keeps_original_mac_compatibility() {
+    use std::os::unix::fs::MetadataExt;
+    fn mac(key: &[u8; 32], domain: &[u8], fields: &[&[u8]]) -> String {
+        let mut hash = blake3::Hasher::new_keyed(key);
+        hash.update(domain);
+        for field in fields {
+            hash.update(&(field.len() as u64).to_le_bytes());
+            hash.update(field);
+        }
+        hash.finalize().to_hex().to_string()
+    }
+    let (dir, anchor, selected, _) = fixture();
+    let db = DatabaseStore::new(dir.path());
+    let store = SyncStateStore::new(dir.path());
+    let remote = remote("owner");
+    let review = store
+        .prepare_association(&db, "project", anchor, &remote, None)
+        .unwrap();
+    let digest = review.digest().to_owned();
+    let assoc = store
+        .confirm_association(&db, review, &remote, &digest)
+        .unwrap();
+    let plan = store
+        .prepare_plan(&db, "project", assoc.revision(), &remote, &[selected])
+        .unwrap();
+    let digest = plan.digest().to_owned();
+    store.confirm_plan(&db, plan, &remote, &digest).unwrap();
+    let file = dir.path().join(".memory-sync-state.json");
+    let raw = std::fs::read_to_string(&file).unwrap();
+    let mut snapshot = raw
+        .split_once(",\"snapshot\":")
+        .unwrap()
+        .1
+        .strip_suffix('}')
+        .unwrap()
+        .to_owned();
+    let idx = snapshot.find(",\"comparison_counts\":{").unwrap();
+    let end = idx + snapshot[idx..].find('}').unwrap() + 1;
+    snapshot.replace_range(idx..end, "");
+    let key: [u8; 32] = std::fs::read(dir.path().join(".memory-sync-key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let meta = std::fs::metadata(&root).unwrap();
+    let scope = mac(
+        &key,
+        b"agent-rescue/sync-library-scope/v1\0",
+        &[
+            root.as_os_str().as_encoded_bytes(),
+            &meta.dev().to_le_bytes(),
+            &meta.ino().to_le_bytes(),
+        ],
+    );
+    let tag = mac(
+        &key,
+        b"agent-rescue/sync-state-store/v1\0",
+        &[scope.as_bytes(), snapshot.as_bytes()],
+    );
+    std::fs::write(
+        &file,
+        format!("{{\"mac\":\"{tag}\",\"snapshot\":{snapshot}}}"),
+    )
+    .unwrap();
+    let old = store.receipts(&db, "project").unwrap();
+    assert_eq!(old.len(), 1);
+    assert!(old[0].comparison_counts().is_none());
+    assert_eq!(old[0].note_ids(), &[selected]);
+}
