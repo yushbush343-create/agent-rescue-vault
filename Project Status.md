@@ -513,3 +513,14 @@ completion.
   SHA256 a6e8505607cbde837a48376589e9d969865ab3697491e6b65200692083ad1086.
   ARM64 Clippy, JNI symbol inventory, ELF 16 KiB alignment, ZIP alignment and
   CRC checks, and v2/v3 APK signatures passed. Debuggable preview only.
+
+## QA27 — Phase 4 follow-up, wave 1
+Six specialists implemented scoped credentialed Git-read foundations (opt-in,
+no live auth), local bounded checkout/index inspection, explicit private vault
+association and metadata-only review receipts, one-shot Android credential and
+association policies, sync-readiness UI, and stale review fault regressions.
+Integrated 373 Rust all-feature tests, 419 JVM cases and API35 compilation;
+host formatting and strict Clippy passed. No live authenticated requests, real
+checkout mutation, automatic source changes, provider connection, or physical
+Android verification. QA26 approved code published to main at commit 8cd529f
+with exact tested file trees.

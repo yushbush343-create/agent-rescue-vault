@@ -208,3 +208,15 @@ as QA25 wave3, SHA256
 a6e8505607cbde837a48376589e9d969865ab3697491e6b65200692083ad1086.
 ARM64 Clippy, JNI, 16 KiB ELF and ZIP alignment, CRC, v2/v3 signatures and
 manifest identity passed. Debug preview only; no device/runtime claim.
+
+## QA27 integrated wave 1
+- Six specialists delivered independently verified commits, then all were integrated.
+- 373 locked workspace Rust entries passed with all features, including four
+  compile-fail doctests; zero failures/ignored; strict host Clippy and formatting.
+- 419 JVM policy cases passed across eight harnesses, plus API35 bridge compilation.
+- Checkout inspection exercised actual temporary SHA-1/SHA-256 Git repositories;
+  raw tracked bytes and index conflicts are observations, not a clean-status proof.
+- Credentialed Git read transport is opt-in, fully synthetic/mock tested only.
+  No real credential, private repository, authenticated request, or remote write.
+- Reviewed associations and sync-plan receipts stay app-private; the selected
+  public/local Git snapshot is historical evidence, not a live checkout or sync.
