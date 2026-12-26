@@ -1,5 +1,9 @@
 //! User-selected Markdown copies in app-private storage; no source URI or Git sync.
-use crate::{RescueError, Result, open_regular};
+use crate::{
+    RescueError, Result,
+    memory_provider::{self, ProviderEvidence},
+    open_regular,
+};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -21,6 +25,10 @@ pub struct LibraryNote {
     pub source_path: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_evidence: Option<ProviderEvidence>,
+    #[serde(skip)]
+    verified_copy: Option<blake3::Hash>,
 }
 #[derive(Clone, PartialEq, Eq)]
 pub struct NoteSummary {
@@ -29,8 +37,43 @@ pub struct NoteSummary {
     pub byte_count: usize,
     pub source_path: Option<String>,
     pub project_ids: Vec<String>,
+    /// Verified at the local snapshot boundary, not a live source check.
+    pub provider_verified: bool,
 }
 impl LibraryNote {
+    fn copy_digest(&self) -> blake3::Hash {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&self.id.to_le_bytes());
+        let path = self.source_path.as_deref().unwrap_or("");
+        hasher.update(&(path.len() as u64).to_le_bytes());
+        hasher.update(path.as_bytes());
+        hasher.update(self.body.as_bytes());
+        hasher.finalize()
+    }
+    /// True only for an unchanged object returned by a validated library,
+    /// not for raw deserialization or arbitrary externally supplied metadata.
+    pub fn provider_verified(&self) -> bool {
+        self.provider_evidence.is_some()
+            && self.verified_copy.is_some_and(|h| h == self.copy_digest())
+    }
+    pub fn same_provider_vault(&self, other: &Self) -> bool {
+        self.provider_verified()
+            && other.provider_verified()
+            && self
+                .provider_evidence
+                .as_ref()
+                .zip(other.provider_evidence.as_ref())
+                .is_some_and(|(a, b)| a.same_vault(b))
+    }
+    pub fn same_provider_document(&self, other: &Self) -> bool {
+        self.provider_verified()
+            && other.provider_verified()
+            && self
+                .provider_evidence
+                .as_ref()
+                .zip(other.provider_evidence.as_ref())
+                .is_some_and(|(a, b)| a.same_document(b))
+    }
     pub fn summary(&self) -> NoteSummary {
         let fallback = format!("Imported note {}", self.id);
         let title = self
@@ -53,6 +96,7 @@ impl LibraryNote {
             byte_count: self.body.len(),
             source_path: self.source_path.clone(),
             project_ids: self.project_ids.clone(),
+            provider_verified: self.provider_verified(),
         }
     }
 }
@@ -83,7 +127,7 @@ fn validate_body(body: &str) -> Result<()> {
     }
     Ok(())
 }
-/// A user-entered label only, never used for filesystem access.
+/// A vault-relative label, never used for filesystem access in Rust.
 pub fn validate_source_path(path: &str) -> Result<()> {
     if path.len() > 256 || !path.ends_with(".md") || path.split('/').any(|part| {
         part.is_empty() || part.starts_with('.') || part.trim() != part
@@ -105,6 +149,9 @@ impl Snapshot {
             if let Some(path) = &n.source_path {
                 validate_source_path(path)?;
             }
+            if n.provider_evidence.is_some() && n.source_path.is_none() {
+                return Err(RescueError::Invalid("provider note requires a source path"));
+            }
             if n.project_ids.len() > 16 || n.project_ids.windows(2).any(|pair| pair[0] >= pair[1]) {
                 return Err(RescueError::Invalid(
                     "memory project link quota or ordering",
@@ -124,7 +171,43 @@ impl Snapshot {
         }
         Ok(())
     }
+    fn verify_provider_evidence(&mut self, root: &Path) -> Result<()> {
+        if self
+            .notes
+            .iter()
+            .any(|note| note.provider_evidence.is_some())
+        {
+            let key = memory_provider::load_key(root)?;
+            for note in &mut self.notes {
+                if let Some(evidence) = &note.provider_evidence {
+                    let path = note.source_path.as_deref().ok_or(RescueError::Integrity)?;
+                    evidence.verify(&key, note.id, path, &note.body)?;
+                    note.verified_copy = Some(note.copy_digest());
+                }
+            }
+        }
+        Ok(())
+    }
 }
+
+/// Ephemeral, exact review of bytes supplied by the trusted platform's
+/// active read-only selected-tree traversal. This is not provider
+/// authentication, a live vault view, or permission to access a URI.
+/// It cannot be deserialized or cloned, and committing consumes it.
+pub struct ProviderImportReview {
+    path: String,
+    body: String,
+    evidence: ProviderEvidence,
+}
+impl ProviderImportReview {
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+    pub fn markdown(&self) -> &str {
+        &self.body
+    }
+}
+
 pub struct MemoryLibrary {
     root: PathBuf,
 }
@@ -181,12 +264,28 @@ impl MemoryLibrary {
         if bytes.len() > MAX_STORE_BYTES {
             return Err(RescueError::Invalid("memory storage byte quota"));
         }
-        let s: Snapshot = serde_json::from_slice(&bytes)?;
+        let mut s: Snapshot = serde_json::from_slice(&bytes)?;
         s.validate()?;
+        s.verify_provider_evidence(root)?;
         Ok(s)
     }
     fn save(&self, root: &Path, s: &Snapshot) -> Result<()> {
         s.validate()?;
+        // Validate evidence before any persisted mutation; project tags and
+        // removal are orthogonal to the immutable reviewed path and bytes.
+        if s.notes.iter().any(|note| note.provider_evidence.is_some()) {
+            let key = memory_provider::load_key(root)?;
+            for note in &s.notes {
+                if let Some(evidence) = &note.provider_evidence {
+                    evidence.verify(
+                        &key,
+                        note.id,
+                        note.source_path.as_deref().ok_or(RescueError::Integrity)?,
+                        &note.body,
+                    )?;
+                }
+            }
+        }
         let bytes = serde_json::to_vec(s)?;
         if bytes.len() > MAX_STORE_BYTES {
             return Err(RescueError::Invalid("memory storage byte quota"));
@@ -216,11 +315,11 @@ impl MemoryLibrary {
         let root = self.checked_root()?;
         let _lock = self.lock(&root)?;
         let mut s = self.load(&root)?;
-        if let Some(n) = s
-            .notes
-            .iter()
-            .find(|n| n.body == body && n.source_path.as_deref() == source_path)
-        {
+        if let Some(n) = s.notes.iter().find(|n| {
+            n.provider_evidence.is_none()
+                && n.body == body
+                && n.source_path.as_deref() == source_path
+        }) {
             return Ok((n.id, false));
         }
         let id = s.next_id;
@@ -233,10 +332,83 @@ impl MemoryLibrary {
             body: body.into(),
             source_path: source_path.map(str::to_owned),
             project_ids: Vec::new(),
+            provider_evidence: None,
+            verified_copy: None,
         });
         self.save(&root, &s)?;
         Ok((id, true))
     }
+    /// Only the active trusted platform callback may supply provider-relative
+    /// identity. Do not invoke this with user-entered IDs or arbitrary URIs.
+    /// Validates and retains the exact note for explicit user review; does not
+    /// import the note or persist any provider identifiers.
+    pub fn prepare_provider_import(
+        &self,
+        authority: &str,
+        root_id: &str,
+        document_id: &str,
+        relative_path: &str,
+        bytes: &[u8],
+    ) -> Result<ProviderImportReview> {
+        validate_source_path(relative_path)?;
+        if relative_path.split('/').count() > 16 || bytes.len() > MAX_NOTE_BYTES {
+            return Err(RescueError::Invalid("provider note path or byte quota"));
+        }
+        let body = std::str::from_utf8(bytes)
+            .map_err(|_| RescueError::Invalid("Markdown copy must be UTF-8"))?;
+        validate_body(body)?;
+        memory_provider::validate_ids(authority, root_id, document_id)?;
+        let root = self.checked_root()?;
+        let _lock = self.lock(&root)?;
+        // Existing verified notes must validate before a key can be created.
+        self.load(&root)?;
+        let key = memory_provider::load_or_create_key(&root)?;
+        let evidence =
+            ProviderEvidence::prepare(&key, authority, root_id, document_id, relative_path, body)?;
+        Ok(ProviderImportReview {
+            path: relative_path.to_owned(),
+            body: body.to_owned(),
+            evidence,
+        })
+    }
+
+    /// Caller must verify active session/review approval, then consume the
+    /// exact reviewed copy. Never rereads or writes the original document.
+    pub fn commit_provider_import(&self, mut review: ProviderImportReview) -> Result<(u64, bool)> {
+        let root = self.checked_root()?;
+        let _lock = self.lock(&root)?;
+        let mut s = self.load(&root)?;
+        let key = memory_provider::load_key(&root)?;
+        review
+            .evidence
+            .verify(&key, 0, &review.path, &review.body)?;
+        if let Some(existing) = s.notes.iter().find(|note| {
+            note.body == review.body
+                && note.source_path.as_deref() == Some(review.path.as_str())
+                && note
+                    .provider_evidence
+                    .as_ref()
+                    .is_some_and(|e| e.same_document(&review.evidence))
+        }) {
+            return Ok((existing.id, false));
+        }
+        let id = s.next_id;
+        s.next_id = id
+            .checked_add(1)
+            .ok_or(RescueError::Invalid("memory note ID overflow"))?;
+        review.evidence.bind(&key, id, &review.path, &review.body);
+        s.notes.push(LibraryNote {
+            id,
+            body: review.body,
+            source_path: Some(review.path),
+            project_ids: Vec::new(),
+            provider_evidence: Some(review.evidence),
+            verified_copy: None,
+        });
+        self.save(&root, &s)?;
+        Ok((id, true))
+    }
+
     /// Associate a private copy with a project identifier, not a file path.
     /// Caller must verify project existence; expected state prevents stale toggles.
     pub fn set_project_link(

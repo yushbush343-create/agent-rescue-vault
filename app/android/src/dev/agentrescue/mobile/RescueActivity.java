@@ -363,6 +363,11 @@ public final class RescueActivity extends Activity {
     // Rust decides what is presented; Android handles keyboard, widgets and drawing.
     private void beginScreen(boolean isDark, String title, String destinationKey, long revision, boolean confirmed) {
         dark=isDark;
+        if("Select context notes".equals(title)||"Review exact context".equals(title)){
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        }else{
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        }
         boolean same=destinationKey.equals(displayedKey);
         pendingKey=destinationKey;committedFeedback=confirmed;resetMotion(feedbackTarget);feedbackTarget=null;
         restoreY=same&&scroll!=null?scroll.getScrollY():0;
@@ -482,6 +487,19 @@ public final class RescueActivity extends Activity {
             error.setPadding(dp(12),dp(12),dp(12),dp(12));
             error.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
             content.addView(error,new LinearLayout.LayoutParams(-1,-2));space(content,8);
+            return;
+        }
+        if(role==6){
+            TextView exact=label(value,15,foreground,false);
+            exact.setTypeface(Typeface.MONOSPACE);
+            exact.setTextDirection(View.TEXT_DIRECTION_LTR);
+            exact.setHorizontallyScrolling(false);
+            exact.setMaxLines(Integer.MAX_VALUE);
+            exact.setAutoLinkMask(0);
+            exact.setPadding(dp(10),dp(10),dp(10),dp(10));
+            exact.setBackground(surface(panel,0,6));
+            content.addView(exact,new LinearLayout.LayoutParams(-1,-2));
+            space(content,8);
             return;
         }
         if(role==2){space(content,16);}

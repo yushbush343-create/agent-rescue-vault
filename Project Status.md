@@ -357,3 +357,26 @@ Six specialists integrated after QA24 remote main 913835a.
   .md path ambiguity. Integrated 201 Rust tests passed; 134 JVM policy cases
   and Java API35 compilation passed. No device test. Next wave integrates
   further object validation, CLI planning, provenance and context workflow.
+
+## QA25 development — swarm wave 2/7
+- Bounded anonymous smart-HTTP upload-pack transport after explicit reviewed
+  SHA-1 branch and a fresh ref check. No redirects or repository credentials,
+  15 s per request, 2 MiB pack cap. Genuine fixture-decoded non-delta objects
+  verify exact inflated length/zlib bounds, canonical IDs and wanted commit;
+  delta objects deliberately reject, graph/path completeness not yet proven.
+  An actual live pack transfer remains unverified in this wave.
+- Read-only reconciliation CLI accepts explicit bounded file observations or
+  caller-confirmed known absence; rejects unsafe paths/types, never writes
+  notes, repository or task state, never prints note content.
+- Keyed local provider-relative provenance and reviewed copy binding; raw
+  IDs/URIs never stored, legacy manual labels distinct, missing/corrupt key
+  fails closed. Actual SAF UI picker integration pending.
+- Simulated task owner context selection and exact paginated local-only review
+  on native controller with safe Unicode display and stale checks; no provider
+  delivery. Context receipt store now exists (metadata only, bounded 128,
+  atomic and locked) but native history integration pending.
+- Independent genuine Git/adversarial tests verify wrong-tip packs rejected
+  by decoder and note/recipient boundaries; device acceptance checklist added.
+- Integrated 238 Rust tests passed, 134 JVM policy tests from unchanged policy
+  helpers, Java API35 compilation, host Clippy and formatting passed.
+  Wave1 ARM64 Clippy passed; new architecture/device acceptance remains open.

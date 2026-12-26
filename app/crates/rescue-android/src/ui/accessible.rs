@@ -21,6 +21,9 @@ enum Screen {
     CompareResult,
     RemoveNote,
     ExportReview,
+    ContextSelect,
+    ContextReview,
+    ContextApproved,
     Recovery,
     Dependencies,
     Assignment,
@@ -70,6 +73,12 @@ enum Command {
     ClearHistorySearch,
     HistoryPage(usize),
     ReviewExport,
+    OpenContext,
+    SelectContextNote(u64),
+    ContextSelectPage(usize),
+    PrepareContext,
+    ContextReviewPage(usize),
+    ApproveContext,
     BeginExport,
     OpenRecoveryTask(String),
     RecoveryPage(usize),
@@ -203,6 +212,76 @@ impl Presentation {
     }
 }
 
+// Session-only selection and exact JSON review. No package survives approval.
+struct LocalContextReview {
+    project_id: String,
+    project_name: String,
+    task_id: String,
+    recipient_id: String,
+    task_name: String,
+    recipient_name: String,
+    candidates: Vec<rescue_core::memory_library::NoteSummary>,
+    selected: Vec<u64>,
+    selection_page: usize,
+    preview: Option<rescue_core::memory_context::ContextPreview>,
+    ranges: Vec<std::ops::Range<usize>>,
+    viewed: Vec<bool>,
+    review_page: usize,
+}
+fn context_page_ranges(document: &str) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while start < document.len() {
+        let mut end = (start + 600).min(document.len());
+        while !document.is_char_boundary(end) {
+            end -= 1;
+        }
+        ranges.push(start..end);
+        start = end;
+    }
+    ranges
+}
+// Display potentially deceptive format characters via explicit, reversible
+// notation. Literal marker brackets are themselves escaped, so no text can
+// impersonate a marker. The underlying preview and digest stay unchanged.
+fn safe_context_text(text: &str) -> String {
+    let mut visible = String::new();
+    for ch in text.chars() {
+        let cp = ch as u32;
+        if (ch.is_control() && ch != '\n')
+            || matches!(cp,
+                0x00ad | 0x034f | 0x0600..=0x0605 | 0x061c | 0x06dd | 0x070f |
+                0x0890..=0x0891 | 0x08e2 | 0x115f..=0x1160 | 0x17b4..=0x17b5 |
+                0x180b..=0x180f | 0x200b..=0x200f | 0x2028..=0x202e |
+                0x2060..=0x206f | 0x27e6..=0x27e7 | 0x3164 | 0xfe00..=0xfe0f |
+                0xfeff | 0xffa0 | 0xfff9..=0xfffb | 0x110bd | 0x110cd |
+                0x13430..=0x13455 | 0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a |
+                0xe0001 | 0xe0020..=0xe007f | 0xe0100..=0xe01ef)
+        {
+            visible.push_str(&format!("⟦U+{cp:04X}⟧"));
+        } else {
+            visible.push(ch);
+        }
+    }
+    visible
+}
+fn simulated_context_recipient<'a>(
+    project: &'a Project,
+    task: &rescue_core::Task,
+) -> Option<&'a rescue_core::agents::Agent> {
+    if !matches!(
+        task.state(),
+        TaskState::Pending | TaskState::Running | TaskState::Interrupted
+    ) {
+        return None;
+    }
+    project
+        .agents()
+        .assignee(task.id())
+        .and_then(|id| project.agents().agent(id))
+        .filter(|agent| matches!(agent.kind(), AgentKind::Simulated))
+}
+
 struct Controller {
     ui: Ui,
     screen: Screen,
@@ -259,6 +338,7 @@ struct Controller {
     notes_notice: String,
     history_page: usize,
     export_preview: Option<rescue_core::memory_export::HistoryExportPreview>,
+    context_review: Option<LocalContextReview>,
     // 0 idle, 1 awaiting picker, 2 exact bytes issued to platform.
     export_stage: u8,
     export_notice: String,
@@ -330,6 +410,7 @@ impl Controller {
             notes_notice: String::new(),
             history_page: 0,
             export_preview: None,
+            context_review: None,
             export_stage: 0,
             export_notice: String::new(),
         };
@@ -393,6 +474,9 @@ impl Controller {
                 }
                 Command::Screen(Screen::Memory)
             }
+            Screen::ContextSelect | Screen::ContextReview | Screen::ContextApproved => {
+                Command::Screen(Screen::Main)
+            }
             Screen::Recovery => Command::Action(Action::Navigate(Route::Dashboard)),
             Screen::NewProject => Command::Screen(Screen::Projects),
             Screen::Dependencies | Screen::Assignment | Screen::Handoff => {
@@ -452,6 +536,9 @@ impl Controller {
         }
         if screen == Screen::CheckpointSummary {
             self.checkpoint_summary.clear();
+        }
+        if !matches!(screen, Screen::ContextSelect | Screen::ContextReview) {
+            self.context_review = None;
         }
         if self.screen == Screen::ExportReview && screen != Screen::ExportReview {
             self.export_preview = None;
@@ -783,6 +870,181 @@ impl Controller {
     }
     fn apply(&mut self, cmd: Command) -> rescue_core::Result<()> {
         match cmd {
+            Command::OpenContext => {
+                if self.screen != Screen::Main
+                    || !matches!(self.ui.route, Route::Detail | Route::EditTitle)
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "open assigned task details first",
+                    ));
+                }
+                let current = self.store()?.load(self.project()?.id())?;
+                let task_id = self
+                    .ui
+                    .current_task()
+                    .ok_or(rescue_core::RescueError::Invalid("task unavailable"))?
+                    .id();
+                let task = current
+                    .tasks()
+                    .iter()
+                    .find(|t| t.id() == task_id)
+                    .ok_or(rescue_core::RescueError::Invalid("task unavailable"))?;
+                let recipient = simulated_context_recipient(&current, task).ok_or(
+                    rescue_core::RescueError::Invalid("unfinished simulated assignment required"),
+                )?;
+                let candidates = self
+                    .memory_library()
+                    .list()?
+                    .into_iter()
+                    .filter(|n| n.project_ids.iter().any(|id| id == current.id()))
+                    .collect();
+                self.context_review = Some(LocalContextReview {
+                    project_id: current.id().to_owned(),
+                    project_name: current.title().to_owned(),
+                    task_id: task.id().to_owned(),
+                    recipient_id: recipient.id().to_owned(),
+                    task_name: task.title().to_owned(),
+                    recipient_name: recipient.name().to_owned(),
+                    candidates,
+                    selected: vec![],
+                    selection_page: 0,
+                    preview: None,
+                    ranges: vec![],
+                    viewed: vec![],
+                    review_page: 0,
+                });
+                self.choose_screen(Screen::ContextSelect);
+            }
+            Command::SelectContextNote(id) => {
+                if self.screen != Screen::ContextSelect {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "context selection closed",
+                    ));
+                }
+                let review =
+                    self.context_review
+                        .as_mut()
+                        .ok_or(rescue_core::RescueError::Invalid(
+                            "context selection unavailable",
+                        ))?;
+                if let Some(index) = review.selected.iter().position(|&item| item == id) {
+                    review.selected.remove(index);
+                } else {
+                    if !review.candidates.iter().any(|note| note.id == id)
+                        || review.selected.len() >= rescue_core::memory_context::MAX_CONTEXT_NOTES
+                    {
+                        return Err(rescue_core::RescueError::Invalid(
+                            "select at most eight project notes",
+                        ));
+                    }
+                    review.selected.push(id);
+                }
+            }
+            Command::ContextSelectPage(page) => {
+                if self.screen == Screen::ContextSelect
+                    && let Some(r) = self.context_review.as_mut()
+                {
+                    r.selection_page = page.min(r.candidates.len().div_ceil(6).max(1) - 1);
+                }
+            }
+            Command::PrepareContext => {
+                if self.screen != Screen::ContextSelect {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "context selection closed",
+                    ));
+                }
+                let review =
+                    self.context_review
+                        .as_ref()
+                        .ok_or(rescue_core::RescueError::Invalid(
+                            "context selection unavailable",
+                        ))?;
+                let project = self.store()?.load(self.project()?.id())?;
+                if review.project_id != project.id()
+                    || self.ui.current_task().map(|t| t.id()) != Some(review.task_id.as_str())
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "selected task changed; cancel and reopen",
+                    ));
+                }
+                let preview = rescue_core::memory_context::ContextPreview::prepare(
+                    &project,
+                    &self.memory_library(),
+                    &review.task_id,
+                    &review.recipient_id,
+                    &review.selected,
+                )?;
+                let task = project
+                    .tasks()
+                    .iter()
+                    .find(|t| t.id() == review.task_id)
+                    .ok_or(rescue_core::RescueError::Invalid("task unavailable"))?;
+                let recipient = simulated_context_recipient(&project, task)
+                    .ok_or(rescue_core::RescueError::Invalid("recipient unavailable"))?;
+                let r = self.context_review.as_mut().unwrap();
+                r.project_name = project.title().to_owned();
+                r.task_name = task.title().to_owned();
+                r.recipient_name = recipient.name().to_owned();
+                r.ranges = context_page_ranges(preview.as_str());
+                r.viewed = vec![false; r.ranges.len()];
+                r.viewed[0] = true;
+                r.review_page = 0;
+                r.preview = Some(preview);
+                self.choose_screen(Screen::ContextReview);
+            }
+            Command::ContextReviewPage(page) => {
+                if self.screen == Screen::ContextReview
+                    && let Some(r) = self.context_review.as_mut()
+                    && page < r.ranges.len()
+                    && page.abs_diff(r.review_page) == 1
+                {
+                    r.review_page = page;
+                    r.viewed[page] = true;
+                }
+            }
+            Command::ApproveContext => {
+                if self.screen != Screen::ContextReview {
+                    return Err(rescue_core::RescueError::Invalid("context review closed"));
+                }
+                let r = self
+                    .context_review
+                    .as_ref()
+                    .ok_or(rescue_core::RescueError::Invalid(
+                        "context review unavailable",
+                    ))?;
+                if r.viewed.is_empty() || !r.viewed.iter().all(|viewed| *viewed) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "view every page before approval",
+                    ));
+                }
+                // Consume the entire session review even on stale/failed confirmation.
+                let review = self.context_review.take().unwrap();
+                let result = (|| {
+                    let project = self.store()?.load(self.project()?.id())?;
+                    if self.ui.current_task().map(|t| t.id()) != Some(review.task_id.as_str()) {
+                        return Err(rescue_core::RescueError::Invalid("task changed"));
+                    }
+                    let preview =
+                        review
+                            .preview
+                            .as_ref()
+                            .ok_or(rescue_core::RescueError::Invalid(
+                                "context review unavailable",
+                            ))?;
+                    // Exact local artifact is deliberately dropped, never stored or delivered.
+                    preview
+                        .confirm(&project, &self.memory_library(), preview.digest())
+                        .map(drop)
+                })();
+                if result.is_err() {
+                    self.ui.refresh();
+                    self.choose_screen(Screen::Main);
+                    return Err(rescue_core::RescueError::Invalid(
+                        "context changed or unavailable; open a new review",
+                    ));
+                }
+                self.choose_screen(Screen::ContextApproved);
+            }
             Command::SearchNotes => {
                 if self.screen != Screen::Notes {
                     return Err(rescue_core::RescueError::Invalid("notes closed"));
@@ -1452,6 +1714,14 @@ impl Controller {
                 self.choose_screen(Screen::Main);
             }
             Command::Screen(screen) => {
+                if matches!(
+                    screen,
+                    Screen::ContextSelect | Screen::ContextReview | Screen::ContextApproved
+                ) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "use the explicit context workflow",
+                    ));
+                }
                 if screen == Screen::Dependencies
                     && !self
                         .ui
@@ -1632,6 +1902,8 @@ impl Controller {
             Screen::Notes => self.notes_page,
             Screen::GitSnapshot => self.git_page,
             Screen::RemoteRefs => self.remote_page,
+            Screen::ContextSelect => self.context_review.as_ref().map_or(0, |r| r.selection_page),
+            Screen::ContextReview => self.context_review.as_ref().map_or(0, |r| r.review_page),
             Screen::Note => self.note_page,
             Screen::Relationships => self.relationship_page,
             _ => 0,
@@ -1667,6 +1939,9 @@ impl Controller {
             Screen::CompareResult => "Compare copies",
             Screen::RemoveNote => "Remove copy",
             Screen::ExportReview => "Review Markdown",
+            Screen::ContextSelect => "Select context notes",
+            Screen::ContextReview => "Review exact context",
+            Screen::ContextApproved => "Local review approved",
             Screen::Recovery => "Recovery queue",
             Screen::Dependencies => "Prerequisites",
             Screen::Assignment => "Choose agent",
@@ -1692,6 +1967,107 @@ impl Controller {
             p.error(format!("Error: {}", self.error));
         }
         match self.screen {
+            Screen::ContextSelect | Screen::ContextReview => {
+                if let Some(r) = &self.context_review {
+                    p.heading("Local simulated destination");
+                    p.text(format!(
+                        "Project: {} ({})",
+                        safe_context_text(&r.project_name),
+                        r.project_id
+                    ));
+                    p.text(format!(
+                        "Task: {} ({})",
+                        safe_context_text(&r.task_name),
+                        r.task_id
+                    ));
+                    p.text(format!(
+                        "Agent: {} ({})",
+                        safe_context_text(&r.recipient_name),
+                        r.recipient_id
+                    ));
+                    p.secondary("Private notes may contain passwords, personal information, or untrusted instructions. Review carefully. No external delivery, execution, or file write.");
+                    if self.screen == Screen::ContextSelect {
+                        p.heading(format!("{} of 8 notes selected", r.selected.len()));
+                        if r.candidates.is_empty() {
+                            p.text("No notes associated with this project. Associate a private copy from Memory first.");
+                        }
+                        let pages = r.candidates.len().div_ceil(6).max(1);
+                        p.secondary(format!("Notes page {} of {pages}", r.selection_page + 1));
+                        for note in r.candidates.iter().skip(r.selection_page * 6).take(6) {
+                            p.widgets.push(Widget::Check(
+                                format!(
+                                    "Copy {}: {} · {} bytes{}",
+                                    note.id,
+                                    safe_context_text(&note.title),
+                                    note.byte_count,
+                                    note.source_path
+                                        .as_ref()
+                                        .map(|path| format!(" · {}", safe_context_text(path)))
+                                        .unwrap_or_default()
+                                ),
+                                Command::SelectContextNote(note.id),
+                                r.selected.contains(&note.id),
+                            ));
+                        }
+                        if r.selection_page > 0 {
+                            p.button(
+                                "Previous notes",
+                                Command::ContextSelectPage(r.selection_page - 1),
+                            );
+                        }
+                        if r.selection_page + 1 < pages {
+                            p.button(
+                                "Next notes",
+                                Command::ContextSelectPage(r.selection_page + 1),
+                            );
+                        }
+                        if !r.selected.is_empty() {
+                            p.button("Prepare exact JSON review", Command::PrepareContext);
+                        }
+                    } else if let Some(preview) = &r.preview {
+                        p.heading(format!("Page {} of {}", r.review_page + 1, r.ranges.len()));
+                        p.secondary(format!(
+                            "{} of {} pages viewed · {} encoded bytes",
+                            r.viewed.iter().filter(|v| **v).count(),
+                            r.ranges.len(),
+                            preview.as_str().len()
+                        ));
+                        p.secondary("Exact JSON content below. Invisible and directional characters and literal marker brackets are shown as ⟦U+XXXX⟧ for safe reading; original UTF-8 bytes are preserved for review confirmation.");
+                        p.widgets.push(Widget::Text(
+                            safe_context_text(&preview.as_str()[r.ranges[r.review_page].clone()]),
+                            6,
+                        ));
+                        if r.review_page > 0 {
+                            p.button(
+                                "Previous review page",
+                                Command::ContextReviewPage(r.review_page - 1),
+                            );
+                        }
+                        if r.review_page + 1 < r.ranges.len() {
+                            p.button(
+                                "Next review page",
+                                Command::ContextReviewPage(r.review_page + 1),
+                            );
+                        }
+                        if r.viewed.iter().all(|v| *v) {
+                            p.button(
+                                "Approve local review (no delivery)",
+                                Command::ApproveContext,
+                            );
+                        } else {
+                            p.secondary("View every page before approving.");
+                        }
+                    }
+                } else {
+                    p.text("Context selection unavailable.");
+                }
+                p.button("Cancel and discard context", Command::Screen(Screen::Main));
+            }
+            Screen::ContextApproved => {
+                p.heading("Review confirmed locally");
+                p.text("The exact package was revalidated, then discarded. No context sent to an agent or provider, no saved approval, and no files changed.");
+                p.button("Return to task", Command::Screen(Screen::Main));
+            }
             Screen::RemoteRefs => {
                 p.heading("Check a public GitHub repository");
                 p.secondary("Anonymous read-only HTTPS request for Git refs only. No credentials, fetch, push, or local repository modifications. The remote can change after the check.");
@@ -2734,6 +3110,9 @@ impl Controller {
                                 p.button("Write recovery checkpoint",Command::Screen(Screen::CheckpointSummary));
                             }
                             p.button("Checkpoint history",Command::ReviewCheckpoint);
+                            if simulated_context_recipient(project, task).is_some() {
+                                p.button("Prepare local context from project notes", Command::OpenContext);
+                            }
                             if task.state()==TaskState::Running && project.agents().assignee(task.id()).and_then(|id|project.agents().agent(id)).is_some_and(|a|matches!(a.kind(),AgentKind::Simulated)&&a.status()==AgentStatus::Working){
                                 p.button("Mark stopped local simulation for recovery",Command::RecoverStoppedLocal);
                             }
@@ -2881,6 +3260,8 @@ fn primary_action(cmd: &Command) -> bool {
                     | Screen::Recovery
                     | Screen::Assignment
             )
+            | Command::PrepareContext
+            | Command::ApproveContext
             | Command::CheckRemote
             | Command::BeginGitIndex(_)
             | Command::BeginImportPath
@@ -3619,6 +4000,174 @@ mod jni_bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn context_task(root: &Path) -> Controller {
+        let mut c = Controller::new(root, true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Context workspace");
+        command(&mut c, Command::Screen(Screen::NewAgent), "");
+        command(&mut c, Command::CreateAgent, "Simulator");
+        command(&mut c, Command::Screen(Screen::NewTask), "");
+        command(&mut c, Command::CreateTask, "Task review");
+        command(&mut c, Command::Action(Action::SelectTask(0)), "");
+        command(&mut c, Command::Screen(Screen::Assignment), "");
+        command(&mut c, Command::AssignSelected("sim-1".into()), "");
+        c
+    }
+
+    #[test]
+    fn exact_context_reviews_every_page_and_discards_local_artifact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = context_task(tmp.path());
+        let project = c.project().unwrap().id().to_owned();
+        let body = format!(
+            "# Selected fixture\n{}\nCANARY \u{202e} ⟦",
+            "漢字🙂".repeat(150)
+        );
+        let note = c.memory_library().import(body.as_bytes()).unwrap().0;
+        c.memory_library()
+            .set_project_link(note, &project, false, true)
+            .unwrap();
+        let unrelated = c.memory_library().import(b"# Unrelated note").unwrap().0;
+        let before = c.project().unwrap().revision();
+        command(&mut c, Command::OpenContext, "");
+        assert!(
+            !c.context_review
+                .as_ref()
+                .unwrap()
+                .candidates
+                .iter()
+                .any(|n| n.id == unrelated)
+        );
+        c.execute(Command::SelectContextNote(unrelated), String::new());
+        assert!(!c.error.is_empty());
+        command(&mut c, Command::SelectContextNote(note), "");
+        command(&mut c, Command::PrepareContext, "");
+        let review = c.context_review.as_ref().unwrap();
+        assert!(review.ranges.len() > 2);
+        let exact = review.preview.as_ref().unwrap().as_str().to_owned();
+        let ranges = review.ranges.clone();
+        let actual = ranges
+            .iter()
+            .map(|range| &exact[range.clone()])
+            .collect::<String>();
+        assert_eq!(actual, exact);
+        c.execute(Command::ApproveContext, String::new());
+        assert!(!c.error.is_empty());
+        assert_eq!(c.screen, Screen::ContextReview);
+        command(&mut c, Command::ContextReviewPage(ranges.len() - 1), "");
+        assert_eq!(c.context_review.as_ref().unwrap().review_page, 0);
+        let mut rendered = String::new();
+        for page in 0..ranges.len() {
+            if page > 0 {
+                command(&mut c, Command::ContextReviewPage(page), "");
+            }
+            for w in c.presentation().widgets {
+                if let Widget::Text(text, 6) = w {
+                    rendered.push_str(&text);
+                }
+            }
+        }
+        assert_eq!(rendered, safe_context_text(&exact));
+        assert!(!rendered.contains('\u{202e}'));
+        assert!(rendered.contains("⟦U+202E⟧"));
+        assert!(rendered.contains("⟦U+27E6⟧"));
+        assert!(
+            c.presentation()
+                .widgets
+                .iter()
+                .any(|w| matches!(w, Widget::Button(_, Command::ApproveContext)))
+        );
+        command(&mut c, Command::ApproveContext, "");
+        assert_eq!(c.screen, Screen::ContextApproved);
+        assert!(c.context_review.is_none());
+        assert!(!format!("{:?}", c.presentation().widgets).contains("CANARY"));
+        assert_eq!(
+            c.store().unwrap().load(&project).unwrap().revision(),
+            before
+        );
+        let reopened = Controller::new(tmp.path(), true);
+        assert!(reopened.context_review.is_none());
+    }
+
+    #[test]
+    fn context_approval_revalidates_project_and_note_association_and_cancel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = context_task(tmp.path());
+        let project = c.project().unwrap().id().to_owned();
+        let note = c.memory_library().import(b"# Context note").unwrap().0;
+        c.memory_library()
+            .set_project_link(note, &project, false, true)
+            .unwrap();
+        for mode in 0..3 {
+            command(&mut c, Command::OpenContext, "");
+            command(&mut c, Command::SelectContextNote(note), "");
+            command(&mut c, Command::PrepareContext, "");
+            if mode == 0 {
+                assert!(c.back());
+                assert!(c.context_review.is_none());
+                continue;
+            }
+            let page_count = c.context_review.as_ref().unwrap().ranges.len();
+            for i in 1..page_count {
+                command(&mut c, Command::ContextReviewPage(i), "");
+            }
+            if mode == 1 {
+                c.memory_library()
+                    .set_project_link(note, &project, true, false)
+                    .unwrap();
+            } else {
+                let mut fresh = c.store().unwrap().load(&project).unwrap();
+                let revision = fresh.revision();
+                fresh.add_task("other", "Other writer").unwrap();
+                c.store().unwrap().save(&fresh, Some(revision)).unwrap();
+            }
+            c.execute(Command::ApproveContext, String::new());
+            assert!(!c.error.is_empty());
+            assert_eq!(c.screen, Screen::Main);
+            assert!(c.context_review.is_none());
+            if mode == 1 {
+                c.memory_library()
+                    .set_project_link(note, &project, false, true)
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn context_note_selection_is_explicit_and_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = context_task(tmp.path());
+        let project = c.project().unwrap().id().to_owned();
+        let notes = (0..9)
+            .map(|i| {
+                let id = c
+                    .memory_library()
+                    .import(format!("# Note {i}").as_bytes())
+                    .unwrap()
+                    .0;
+                c.memory_library()
+                    .set_project_link(id, &project, false, true)
+                    .unwrap();
+                id
+            })
+            .collect::<Vec<_>>();
+        command(&mut c, Command::OpenContext, "");
+        assert!(c.context_review.as_ref().unwrap().selected.is_empty());
+        for note in notes.iter().take(8) {
+            command(&mut c, Command::SelectContextNote(*note), "");
+        }
+        c.execute(Command::SelectContextNote(notes[8]), String::new());
+        assert!(!c.error.is_empty());
+        assert_eq!(c.context_review.as_ref().unwrap().selected.len(), 8);
+        command(&mut c, Command::ContextSelectPage(usize::MAX), "");
+        assert_eq!(c.context_review.as_ref().unwrap().selection_page, 1);
+        command(&mut c, Command::SelectContextNote(notes[0]), "");
+        command(&mut c, Command::SelectContextNote(notes[8]), "");
+        assert_eq!(c.context_review.as_ref().unwrap().selected.len(), 8);
+        assert!(c.back());
+        assert!(c.context_review.is_none());
+    }
+
     #[test]
     fn abandoned_remote_does_not_block_navigation_or_reuse_inflight_request() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3918,7 +4467,7 @@ mod tests {
                     }
                     Widget::Event(t,d,seq) => writeln!(out,"<div class=event><strong>{}</strong><small>{}</small><em>{}</em></div>",escape(&t),escape(&d),escape(&seq)),
                     Widget::Choice(t,_,selected) => writeln!(out,"<div class='row'><strong>{}</strong><small>{}</small></div>",escape(&t),if selected{"Selected"}else{"Not selected"}),
-                    Widget::Check(t,cmd,selected)=>{assert!(matches!(cmd,Command::ToggleDependency(_)));writeln!(out,"<div class=row><strong>{}</strong><small>{}</small></div>",escape(&t),if selected{"Checked"}else{"Unchecked"})},
+                    Widget::Check(t,cmd,selected)=>{assert!(matches!(cmd,Command::ToggleDependency(_) | Command::SelectContextNote(_)));writeln!(out,"<div class=row><strong>{}</strong><small>{}</small></div>",escape(&t),if selected{"Checked"}else{"Unchecked"})},
                     Widget::ContextInput(label,value)=>writeln!(out,"<label>{}<textarea readonly>{}</textarea></label>",escape(&label),escape(&value)),
                     Widget::Progress(v)=>writeln!(out,"<div class=row><strong>Reported progress</strong><small>{}</small></div>",v.map(|n|format!("{n}%")).unwrap_or("Not reported".into())),
                     Widget::Toolbar(t,_) => { assert_eq!(t,"Settings"); Ok(()) },
@@ -4055,6 +4604,25 @@ mod tests {
         command(&mut c, Command::Screen(Screen::Assignment), "");
         dump(c.presentation(), "Agent picker", &mut out);
         command(&mut c, Command::AssignSelected("sim-1".into()), "");
+        let project = c.project().unwrap().id().to_owned();
+        c.memory_library()
+            .set_project_link(1, &project, false, true)
+            .unwrap();
+        command(&mut c, Command::OpenContext, "");
+        dump(c.presentation(), "Context / select", &mut out);
+        command(&mut c, Command::SelectContextNote(1), "");
+        dump(c.presentation(), "Context / selected", &mut out);
+        command(&mut c, Command::PrepareContext, "");
+        dump(c.presentation(), "Context / exact preview", &mut out);
+        let pages = c.context_review.as_ref().unwrap().ranges.len();
+        for page in 1..pages {
+            command(&mut c, Command::ContextReviewPage(page), "");
+        }
+        dump(c.presentation(), "Context / ready for approval", &mut out);
+        command(&mut c, Command::ApproveContext, "");
+        dump(c.presentation(), "Context / local approval", &mut out);
+        assert!(c.back());
+
         command(&mut c, Command::Action(Action::Start), "");
         command(&mut c, Command::Screen(Screen::Progress), "");
         dump(c.presentation(), "Report progress", &mut out);

@@ -8,5 +8,8 @@ rust-version.workspace = true
 blake3.workspace = true
 rescue-core = { path = "../rescue-core", features = ["remote-https"] }
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true

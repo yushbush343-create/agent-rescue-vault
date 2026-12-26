@@ -22,3 +22,39 @@ objects. The existing Gitoxide gix-hash dependency validates the pack checksum;
 no new dependency or embedded copy of Git source is used. A matching checksum
 does not validate the fork/parent relationships, decompression bounds, resolved
 deltas, individual object IDs, the wanted tip, or paths.
+
+## Delta fixture
+`delta-response.bin` is a second whole-history Git 2.56.1 upload-pack response:
+two commits, two trees, an empty blob, a normal blob and one ref-delta blob.
+`git index-pack --strict` and `git verify-pack -v` accepted the extracted pack
+with one delta chain of length one. The current decoder explicitly rejects that
+pack, since delta application and expanded result budgets are not supported yet.
+
+Regenerate in a different empty scratch repository:
+```sh
+git init -q --object-format=sha1 --initial-branch=main
+python3 -c 'print("".join(f"Test line {i:04d} shared material and content for fixture object\n" for i in range(700)),end="")' >Note.md
+git add Note.md
+GIT_AUTHOR_DATE=2020-01-01T00:00:00Z GIT_COMMITTER_DATE=2020-01-01T00:00:00Z \
+  git -c user.name=Fixture -c user.email=fixture@example.invalid \
+  -c commit.gpgsign=false commit -qm initial
+sed -i 's/Test line 0345/Changed line 0345/' Note.md
+touch Empty.md
+git add Note.md Empty.md
+GIT_AUTHOR_DATE=2020-01-01T00:01:00Z GIT_COMMITTER_DATE=2020-01-01T00:01:00Z \
+  git -c user.name=Fixture -c user.email=fixture@example.invalid \
+  -c commit.gpgsign=false commit -qm update
+oid=$(git rev-parse HEAD)
+printf '%s\n' "$oid" >delta-oid.txt
+printf '0032want %s\n00000009done\n' "$oid" | git upload-pack --stateless-rpc . >delta-response.bin
+```
+
+## Decoder provenance and constraints
+Wave 2 uses the pinned [flate2 1.1.11](https://github.com/rust-lang/flate2-rs)
+(MIT OR Apache-2.0), selecting its Rust backend `miniz_oxide` rather than linking
+an Android platform zlib. Existing Gitoxide gix-hash computes SHA1 object IDs.
+This uses library APIs, not transplanted Git code. The decoder validates exact
+non-delta compression boundaries, declared sizes and object count with bounded
+allocations, and requires the computed wanted object ID to identify a commit.
+It does not parse commit/tree/tag payload semantics, validate reachable graph
+closure, authorize content, or perform filesystem extraction/checkout.

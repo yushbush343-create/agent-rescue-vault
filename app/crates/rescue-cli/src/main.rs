@@ -2,14 +2,119 @@ use rescue_core::memory_export::{render_task_history, write_new_markdown};
 use rescue_core::{Project, TaskState, database::DatabaseStore as Store};
 use std::path::{Path, PathBuf};
 fn usage() -> &'static str {
-    "usage: rescue-cli <store-dir> <projects | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | check-public-remote OWNER REPO>"
+    "usage: rescue-cli <store-dir> <projects | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | check-public-remote OWNER REPO | reconcile-note VAULT_ID NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE> (each reconciliation SOURCE: absent or file:PATH; Unix only)"
 }
+/// Read only a caller-selected regular snapshot. Missing or inaccessible
+/// files are errors, never evidence of a deleted note. The input is not
+/// authenticated as a real Git snapshot, nor are separate copies atomic.
+#[cfg(unix)]
+fn note_source(source: &str) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
+    use rescue_core::note_reconciliation::MAX_RECONCILIATION_NOTE_BYTES as MAX;
+    use std::{
+        fs,
+        io::Read,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+    if source == "absent" {
+        return Ok(None);
+    }
+    let path = source
+        .strip_prefix("file:")
+        .filter(|p| !p.is_empty())
+        .ok_or("note source must be absent or file:PATH")?;
+    // Check before opening to avoid touching a known device, socket or pipe.
+    // The descriptor checks below are still required after a path race.
+    let selected = fs::symlink_metadata(path)?;
+    if !selected.is_file() {
+        return Err("note snapshot must be a regular file, not a symlink".into());
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let before = file.metadata()?;
+    if !before.is_file()
+        || before.len() > MAX as u64
+        || selected.dev() != before.dev()
+        || selected.ino() != before.ino()
+    {
+        return Err("note snapshot must be a bounded regular file".into());
+    }
+    let mut bytes = Vec::new();
+    (&file).take(MAX as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX {
+        return Err("note snapshot exceeds byte quota".into());
+    }
+    let after = file.metadata()?;
+    // Detect ordinary concurrent writes/truncation; this is not a file-system
+    // transaction or proof of Git identity.
+    if after.len() != before.len()
+        || after.len() != bytes.len() as u64
+        || after.mtime() != before.mtime()
+        || after.mtime_nsec() != before.mtime_nsec()
+        || after.ctime() != before.ctime()
+        || after.ctime_nsec() != before.ctime_nsec()
+    {
+        return Err("note snapshot changed while reading; select stable copies".into());
+    }
+    Ok(Some(bytes))
+}
+
+#[cfg(not(unix))]
+fn note_source(_source: &str) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
+    Err("safe note snapshot reads are supported on Unix only".into())
+}
+
 fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let [root, command, rest @ ..] = args else {
         return Err(usage().into());
     };
     let store = Store::new(PathBuf::from(root));
     let project = match (command.as_str(), rest) {
+        (
+            "reconcile-note",
+            [
+                vault,
+                note_path,
+                base_rev,
+                base_source,
+                local_rev,
+                local_source,
+                remote_rev,
+                remote_source,
+            ],
+        ) => {
+            use rescue_core::note_reconciliation::{NoteIdentity, NoteVersion, plan};
+            let identity = NoteIdentity {
+                vault_id: vault,
+                path: note_path,
+            };
+            let base = note_source(base_source)?;
+            let local = note_source(local_source)?;
+            let remote = note_source(remote_source)?;
+            let result = plan(
+                &NoteVersion {
+                    identity,
+                    revision: base_rev,
+                    content: base.as_deref(),
+                },
+                &NoteVersion {
+                    identity,
+                    revision: local_rev,
+                    content: local.as_deref(),
+                },
+                &NoteVersion {
+                    identity,
+                    revision: remote_rev,
+                    content: remote.as_deref(),
+                },
+            )?;
+            println!(
+                "Read-only selected note snapshots (not live Git status or verified ancestry)"
+            );
+            println!("{:?}", result.kind());
+            return Ok(());
+        }
         ("check-public-remote", [owner, repo]) => {
             let bytes = rescue_core::git_remote::fetch_public_advertisement(owner, repo)?;
             let refs = rescue_core::git_remote::parse_advertisement(&bytes)?;

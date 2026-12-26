@@ -140,6 +140,15 @@ impl ContextPreview {
         &self.digest
     }
 
+    pub(crate) fn receipt_scope(&self) -> (&str, &str, &str, &[u64]) {
+        (
+            &self.project_id,
+            &self.task_id,
+            &self.recipient_id,
+            &self.note_ids,
+        )
+    }
+
     /// Confirm the exact reviewed payload against the caller's freshly loaded
     /// current project and a new atomic read of the private note library.
     /// Any changed payload or project snapshot requires a new review.
