@@ -132,6 +132,83 @@ impl DatabaseStore {
             inode: metadata.ino(),
         })
     }
+    /// Validate one existing project and bind its database identity without
+    /// creating, migrating or importing anything. Only the app's current
+    /// rollback-journal format is supported by this read-only observer.
+    pub(crate) fn existing_project_identity(&self, id: &str) -> Result<ContextDatabaseIdentity> {
+        use std::io::Read;
+        validate_id(id)?;
+        let identity = self.context_identity()?;
+        let root = &identity.canonical_root;
+        let path = root.join(DB_NAME);
+        // Refuse WAL or stale/in-progress rollback sidecars instead of letting
+        // SQLite recovery create or update private storage during a listing.
+        let sidecars_absent = || -> Result<()> {
+            for name in [
+                "agent-rescue.sqlite3-journal",
+                "agent-rescue.sqlite3-wal",
+                "agent-rescue.sqlite3-shm",
+            ] {
+                match fs::symlink_metadata(root.join(name)) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                    Ok(_) => {
+                        return Err(RescueError::Invalid(
+                            "database sidecar present; retry read-only listing later",
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        };
+        sidecars_absent()?;
+        let mut file = crate::open_regular(fs::OpenOptions::new().read(true), &path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = file.metadata()?;
+            if metadata.nlink() != 1
+                || metadata.dev() != identity.device
+                || metadata.ino() != identity.inode
+            {
+                return Err(RescueError::Invalid("unsafe or changed database identity"));
+            }
+        }
+        let mut header = [0u8; 20];
+        file.read_exact(&mut header)?;
+        if &header[..16] != b"SQLite format 3\0" || header[18..20] != [1, 1] {
+            return Err(RescueError::Invalid(
+                "read-only listing requires rollback journal database",
+            ));
+        }
+        let mut c = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        c.busy_timeout(Duration::from_secs(2))?;
+        c.pragma_update(None, "trusted_schema", false)?;
+        let tx = c.transaction()?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let app: i64 = tx.pragma_query_value(None, "application_id", |r| r.get(0))?;
+        if version != SCHEMA || app != APP_ID {
+            return Err(RescueError::Invalid(
+                "read-only listing requires current database schema",
+            ));
+        }
+        Self::read(&tx, id)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "project not found"))?;
+        tx.commit()?;
+        sidecars_absent()?;
+        if self.context_identity()? != identity {
+            return Err(RescueError::Invalid(
+                "database identity changed during read-only listing",
+            ));
+        }
+        Ok(identity)
+    }
+
     fn connect(&self) -> Result<Connection> {
         fs::create_dir_all(&self.root)?;
         // Android may expose its trusted internal storage through /data/user/0,

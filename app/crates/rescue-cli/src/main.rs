@@ -2,7 +2,7 @@ use rescue_core::memory_export::{render_task_history, write_new_markdown};
 use rescue_core::{Project, TaskState, database::DatabaseStore as Store};
 use std::path::{Path, PathBuf};
 fn usage() -> &'static str {
-    "usage: rescue-cli <store-dir> <projects | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | inspect-git-checkout CHECKOUT sha1|sha256 [--show-paths] | check-public-remote OWNER REPO | inspect-public-pack OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-tree-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-shallow-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-shallow-tree-response ADVERTISEMENT_FILE RESPONSE_FILE BRANCH REVIEWED_SHA1 | inspect-public-note OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | inspect-pack-shallow-note-response ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | compare-pack-shallow-snapshots OWNER REPO BRANCH BEFORE_AD BEFORE_RESPONSE BEFORE_SHA1 AFTER_AD AFTER_RESPONSE AFTER_SHA1 | plan-pack-shallow-note-write ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH OLD_COMMIT PATH OLD_BLOB REPLACEMENT_FILE AUTHOR_METADATA_FILE MESSAGE_FILE | verify-pack-shallow-note-receive-report ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH OLD_COMMIT PATH OLD_BLOB REPLACEMENT_FILE AUTHOR_METADATA_FILE MESSAGE_FILE REVIEWED_PLAN_DIGEST RECEIVE_AD_FILE REPORT_FILE | reconcile-note VAULT_ID NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE> (each reconciliation SOURCE: absent or file:PATH; author metadata file: four UTF-8 lines name/email/Unix seconds/timezone; Unix file reads only)"
+    "usage: rescue-cli <store-dir> <projects | list-sync-attempts PROJECT_ID [--show-details] | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | inspect-git-checkout CHECKOUT sha1|sha256 [--show-paths] | check-public-remote OWNER REPO | inspect-public-pack OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-tree-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-shallow-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-shallow-tree-response ADVERTISEMENT_FILE RESPONSE_FILE BRANCH REVIEWED_SHA1 | inspect-public-note OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | inspect-pack-shallow-note-response ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | compare-pack-shallow-snapshots OWNER REPO BRANCH BEFORE_AD BEFORE_RESPONSE BEFORE_SHA1 AFTER_AD AFTER_RESPONSE AFTER_SHA1 | plan-pack-shallow-note-write ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH OLD_COMMIT PATH OLD_BLOB REPLACEMENT_FILE AUTHOR_METADATA_FILE MESSAGE_FILE | verify-pack-shallow-note-receive-report ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH OLD_COMMIT PATH OLD_BLOB REPLACEMENT_FILE AUTHOR_METADATA_FILE MESSAGE_FILE REVIEWED_PLAN_DIGEST RECEIVE_AD_FILE REPORT_FILE | reconcile-note VAULT_ID NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE> (each reconciliation SOURCE: absent or file:PATH; author metadata file: four UTF-8 lines name/email/Unix seconds/timezone; Unix file reads only)"
 }
 /// Read only a caller-selected regular snapshot. Missing or inaccessible
 /// files are errors, never evidence of a deleted note. The input is not
@@ -375,6 +375,66 @@ fn local_note_write_plan(
             message,
         },
     )?)
+}
+
+/// Only journal metadata is returned; no paths, payloads, remote labels,
+/// digests, author details, or credentials are printed. Optional detail
+/// rows are newest-first and bounded independently of complete counts.
+fn print_sync_attempts(
+    records: &[rescue_core::memory_sync_state::SyncAttemptRecord],
+    show_details: bool,
+) {
+    use rescue_core::memory_sync_state::{SyncAttemptEvidence as E, SyncAttemptStatus as S};
+    const MAX_DETAILS: usize = 20;
+    println!("Read-only historical journal, not live remote verification or proof of execution");
+    println!(
+        "A private journal lock file may be created; no attempt, key or project is initialized"
+    );
+    println!("Retained attempts: {}", records.len());
+    for kind in [
+        S::Planned,
+        S::NotSent,
+        S::Rejected,
+        S::Uncertain,
+        S::ReportAccepted,
+        S::VerifiedRef,
+    ] {
+        println!(
+            "{kind:?}: {}",
+            records.iter().filter(|r| r.status() == kind).count()
+        );
+    }
+    for kind in [
+        E::LocalPlan,
+        E::LocalSimulation,
+        E::LocalRehearsalReport,
+        E::LocalSnapshotReconciled,
+        E::AuthenticatedTransport,
+        E::AuthenticatedRefVerified,
+    ] {
+        println!(
+            "{kind:?}: {}",
+            records.iter().filter(|r| r.evidence() == kind).count()
+        );
+    }
+    if !show_details {
+        return;
+    }
+    for record in records.iter().take(MAX_DETAILS) {
+        println!("Sequence: {}", record.sequence());
+        println!("Revision: {}", record.revision());
+        println!("Association revision: {}", record.association_revision());
+        println!("Status: {:?}", record.status());
+        println!("Evidence: {:?}", record.evidence());
+        println!(
+            "Historical observed tip: {}",
+            record.observed_tip().unwrap_or("none")
+        );
+    }
+    let remaining = records.len().saturating_sub(MAX_DETAILS);
+    if remaining > 0 {
+        println!("{remaining} additional attempt records not displayed");
+    }
 }
 
 fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -753,6 +813,17 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 .join(", ");
                 println!("{:?}: {stages}", entry.path);
             }
+            return Ok(());
+        }
+        ("list-sync-attempts", [project_id, options @ ..]) => {
+            let show_details = match options {
+                [] => false,
+                [option] if option == "--show-details" => true,
+                _ => return Err("sync journal accepts only optional --show-details".into()),
+            };
+            let journal = rescue_core::memory_sync_state::SyncStateStore::new(root);
+            let records = journal.attempts_read_only(&store, project_id)?;
+            print_sync_attempts(&records, show_details);
             return Ok(());
         }
         ("projects", []) => {

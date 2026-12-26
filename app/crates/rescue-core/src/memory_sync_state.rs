@@ -773,10 +773,18 @@ impl SyncStateStore {
         Ok(file)
     }
     fn load(root: &Path) -> Result<(Snapshot, Key)> {
+        match Self::load_existing(root)? {
+            Some(state) => Ok(state),
+            None => Ok((Snapshot::default(), create_or_read_key(root)?)),
+        }
+    }
+
+    /// Missing state never initializes a key through this path.
+    fn load_existing(root: &Path) -> Result<Option<(Snapshot, Key)>> {
         let file = match open_regular(OpenOptions::new().read(true), &root.join(STATE)) {
             Ok(file) => file,
             Err(RescueError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok((Snapshot::default(), create_or_read_key(root)?));
+                return Ok(None);
             }
             Err(e) => return Err(e),
         };
@@ -793,7 +801,7 @@ impl SyncStateStore {
         if binding(root, &key, &e.snapshot)? != e.mac {
             return Err(RescueError::Integrity);
         }
-        Ok((e.snapshot, key))
+        Ok(Some((e.snapshot, key)))
     }
     fn save(root: &Path, key: &Key, snapshot: Snapshot) -> Result<()> {
         snapshot.validate()?;
@@ -1084,6 +1092,41 @@ impl SyncStateStore {
             .any(|a| a.project_id == project_id && a.database_scope != scope)
         {
             return Err(invalid("sync attempt database scope mismatch"));
+        }
+        Ok(state
+            .attempts
+            .into_iter()
+            .rev()
+            .filter(|a| a.project_id == project_id && a.database_scope == scope)
+            .map(SyncAttemptRecord)
+            .collect())
+    }
+
+    /// Metadata-only existing journal read for CLI inspection. It uses the
+    /// same private lock and authenticated snapshot as `attempts`, but never
+    /// initializes a sync key or invokes database creation/import/migration.
+    /// A read lock file may be created in the explicitly selected private root.
+    pub fn attempts_read_only(
+        &self,
+        db: &DatabaseStore,
+        project_id: &str,
+    ) -> Result<Vec<SyncAttemptRecord>> {
+        let root = self.root()?;
+        let _lock = Self::lock(&root)?;
+        let identity = db.existing_project_identity(project_id)?;
+        let Some((state, key)) = Self::load_existing(&root)? else {
+            return Ok(vec![]);
+        };
+        let scope = identity.scope_fingerprint(&key);
+        if state
+            .attempts
+            .iter()
+            .any(|a| a.project_id == project_id && a.database_scope != scope)
+        {
+            return Err(invalid("sync attempt database scope mismatch"));
+        }
+        if db.context_identity()? != identity {
+            return Err(invalid("sync database identity changed"));
         }
         Ok(state
             .attempts
