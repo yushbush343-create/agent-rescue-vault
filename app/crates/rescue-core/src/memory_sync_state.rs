@@ -391,12 +391,27 @@ pub enum SyncAttemptEvidence {
     LocalSimulation,
     LocalRehearsalReport,
     LocalSnapshotReconciled,
-    /// Reserved for a future sealed authenticated adapter outcome.
+    /// Potential dispatch or sealed authenticated transport report, never an
+    /// independently verified ref by itself.
     AuthenticatedTransport,
-    /// Reserved for a future sealed independently verified ref observation.
+    /// A separately requested sealed ref read that did not observe the reviewed new tip.
+    AuthenticatedRefRead,
+    /// Sealed independent observation of the reviewed new ref (not causal proof).
     AuthenticatedRefVerified,
 }
 
+/// Independent read result reported by the sealed transport. No arbitrary
+/// caller-supplied tip is stored or interpreted as verified ref evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncRefObservation {
+    NotAttempted,
+    MatchesReviewedNew,
+    MatchesReviewedOld,
+    DifferentTip,
+    MissingBranch,
+    Unavailable,
+}
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AttemptRecordData {
@@ -415,6 +430,10 @@ struct AttemptRecordData {
     status: SyncAttemptStatus,
     evidence: SyncAttemptEvidence,
     observed_tip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path_binding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ref_observation: Option<SyncRefObservation>,
 }
 /// A validated historical journal record. No public deserialization or
 /// constructor can forge a remote-verified status; only the MAC'd store
@@ -469,6 +488,9 @@ impl SyncAttemptRecord {
     pub fn observed_tip(&self) -> Option<&str> {
         self.0.observed_tip.as_deref()
     }
+    pub fn ref_observation(&self) -> Option<SyncRefObservation> {
+        self.0.ref_observation
+    }
 }
 
 impl AttemptRecordData {
@@ -512,30 +534,83 @@ impl AttemptRecordData {
                 .iter()
                 .any(|s| crate::git_remote::is_credential_shaped_git_label(s))
             || self.observed_tip.as_ref().is_some_and(|s| !oid(s))
+            || self.path_binding.as_ref().is_some_and(|s| !hex(s, 64))
         {
             return Err(invalid("invalid sync attempt metadata"));
         }
+        use SyncRefObservation as O;
         let valid = match (self.status, self.evidence) {
-            (S::Planned, E::LocalPlan) => self.revision == 1 && self.observed_tip.is_none(),
-            (S::NotSent, E::LocalPlan) => self.revision > 1 && self.observed_tip.is_none(),
+            (S::Planned, E::LocalPlan) => {
+                self.revision == 1 && self.observed_tip.is_none() && self.ref_observation.is_none()
+            }
+            (S::NotSent, E::LocalPlan) => {
+                self.revision > 1 && self.observed_tip.is_none() && self.ref_observation.is_none()
+            }
             (S::Uncertain, E::LocalSimulation | E::LocalRehearsalReport)
             | (S::ReportAccepted | S::Rejected, E::LocalRehearsalReport) => {
-                self.revision > 1 && self.observed_tip.is_none()
+                self.revision > 1 && self.observed_tip.is_none() && self.ref_observation.is_none()
             }
             (S::NotSent, E::LocalSnapshotReconciled) => {
                 self.revision > 2
+                    && self.ref_observation.is_none()
                     && self
                         .observed_tip
                         .as_deref()
                         .is_some_and(|tip| tip == self.old_oid || tip == self.new_oid)
             }
-            // No public transition currently creates these reserved outcomes.
-            (
-                S::NotSent | S::Rejected | S::Uncertain | S::ReportAccepted,
-                E::AuthenticatedTransport,
-            ) => self.revision > 1 && self.observed_tip.is_none(),
+            // Write-ahead uncertainty survives a lost process/ticket. Actual
+            // result evidence can only be applied by the sealed transport API.
+            (S::Uncertain, E::AuthenticatedTransport) => {
+                self.revision > 1
+                    && self.path_binding.is_some()
+                    && (match self.ref_observation {
+                        None
+                        | Some(
+                            O::NotAttempted | O::DifferentTip | O::MissingBranch | O::Unavailable,
+                        ) => self.observed_tip.is_none(),
+                        Some(O::MatchesReviewedOld) => {
+                            self.observed_tip.as_deref() == Some(self.old_oid.as_str())
+                        }
+                        Some(O::MatchesReviewedNew) => false,
+                    })
+            }
+            (S::Rejected, E::AuthenticatedTransport) => {
+                self.revision > 2
+                    && self.path_binding.is_some()
+                    && self.ref_observation == Some(O::NotAttempted)
+                    && self.observed_tip.is_none()
+            }
+            (S::ReportAccepted, E::AuthenticatedTransport) => {
+                self.revision > 2
+                    && self.path_binding.is_some()
+                    && (match self.ref_observation {
+                        Some(O::MatchesReviewedOld) => {
+                            self.observed_tip.as_deref() == Some(self.old_oid.as_str())
+                        }
+                        Some(
+                            O::DifferentTip | O::MissingBranch | O::Unavailable | O::NotAttempted,
+                        ) => self.observed_tip.is_none(),
+                        _ => false,
+                    })
+            }
+            (S::Uncertain | S::ReportAccepted, E::AuthenticatedRefRead) => {
+                self.revision > 2
+                    && self.path_binding.is_some()
+                    && match self.ref_observation {
+                        Some(O::MatchesReviewedOld) => {
+                            self.observed_tip.as_deref() == Some(self.old_oid.as_str())
+                        }
+                        Some(O::DifferentTip | O::MissingBranch | O::Unavailable) => {
+                            self.observed_tip.is_none()
+                        }
+                        _ => false,
+                    }
+            }
             (S::VerifiedRef, E::AuthenticatedRefVerified) => {
-                self.revision > 1 && self.observed_tip.as_deref() == Some(self.new_oid.as_str())
+                self.revision > 2
+                    && self.path_binding.is_some()
+                    && self.ref_observation == Some(O::MatchesReviewedNew)
+                    && self.observed_tip.as_deref() == Some(self.new_oid.as_str())
             }
             _ => false,
         };
@@ -552,16 +627,74 @@ impl AttemptRecordData {
 pub struct JournaledSyncIntent {
     record: SyncAttemptRecord,
     intent: ApprovedGitWriteIntent,
+    #[cfg(feature = "authenticated-git")]
+    dispatch_scope: SyncPlanReview,
 }
 impl JournaledSyncIntent {
     pub fn record(&self) -> &SyncAttemptRecord {
         &self.record
     }
+    /// Detach an inert artifact for LOCAL diagnostics only. This is not a
+    /// journaled authenticated dispatch; cancelling the record cannot revoke
+    /// already detached bytes. A real adapter must consume the original
+    /// JournaledSyncIntent via begin_authenticated_attempt instead.
     pub fn into_parts(self) -> (SyncAttemptRecord, ApprovedGitWriteIntent) {
         (self.record, self.intent)
     }
 }
 
+/// One-shot write-ahead ticket of an exact scoped plan. Not a permission or
+/// credential. No public constructor, Clone/Debug/Serialize/Deserialize.
+#[cfg(feature = "authenticated-git")]
+pub struct SyncDispatchTicket {
+    record: SyncAttemptRecord,
+    path: String,
+    binding: String,
+}
+/// Durable uncertainty has already been recorded. No network call is made by
+/// arming. Dropping this leaves a blocking uncertainty for read reconciliation;
+/// a future execution wrapper must consume it with separately authorized scope.
+#[cfg(feature = "authenticated-git")]
+pub struct ArmedAuthenticatedSyncAttempt {
+    ticket: SyncDispatchTicket,
+    intent: ApprovedGitWriteIntent,
+}
+#[cfg(feature = "authenticated-git")]
+impl ArmedAuthenticatedSyncAttempt {
+    pub fn record(&self) -> &SyncAttemptRecord {
+        &self.ticket.record
+    }
+    pub fn into_parts(self) -> (SyncDispatchTicket, ApprovedGitWriteIntent) {
+        (self.ticket, self.intent)
+    }
+}
+/// Separate one-shot read-only reconciliation ticket for an unresolved
+/// authenticated attempt. The selected path is ephemeral and checked against
+/// its keyed binding; neither pathname nor credentials are persisted.
+#[cfg(feature = "authenticated-git")]
+pub struct SyncReconciliationTicket {
+    record: SyncAttemptRecord,
+    path: String,
+    binding: String,
+}
+#[cfg(feature = "authenticated-git")]
+impl SyncReconciliationTicket {
+    pub fn record(&self) -> &SyncAttemptRecord {
+        &self.record
+    }
+    /// Scope for a separately authorized one-shot read grant only.
+    pub fn read_scope(&self) -> crate::git_authenticated_write_transport::GitWriteScope<'_> {
+        crate::git_authenticated_write_transport::GitWriteScope {
+            owner: self.record.owner(),
+            repo: self.record.repo(),
+            branch: self.record.branch(),
+            path: &self.path,
+            reviewed_old_oid: self.record.old_oid(),
+            reviewed_new_oid: self.record.new_oid(),
+            approved_digest: self.record.plan_digest(),
+        }
+    }
+}
 fn first_attempt_sequence() -> u64 {
     1
 }
@@ -695,6 +828,7 @@ impl AssociationReview {
 }
 /// Review only the exact selected plan scope. No note bodies or upload
 /// payloads are included. Scope must never authorize execution.
+#[cfg_attr(feature = "authenticated-git", derive(Clone))]
 pub struct SyncPlanReview {
     association: VaultSyncAssociation,
     project_revision: u64,
@@ -1041,6 +1175,8 @@ impl SyncStateStore {
         if state.attempts.len() >= MAX_SYNC_ATTEMPTS {
             return Err(invalid("sync attempt history quota; no automatic eviction"));
         }
+        #[cfg(feature = "authenticated-git")]
+        let dispatch_scope = draft.scope.clone();
         let record = AttemptRecordData {
             sequence: state.next_attempt,
             revision: 1,
@@ -1057,6 +1193,12 @@ impl SyncStateStore {
             status: SyncAttemptStatus::Planned,
             evidence: SyncAttemptEvidence::LocalPlan,
             observed_tip: None,
+            path_binding: Some(attempt_path_binding(
+                &key,
+                draft.plan.digest(),
+                draft.plan.path(),
+            )),
+            ref_observation: None,
         };
         if state
             .attempts
@@ -1078,7 +1220,306 @@ impl SyncStateStore {
         Ok(JournaledSyncIntent {
             record: SyncAttemptRecord(record),
             intent,
+            #[cfg(feature = "authenticated-git")]
+            dispatch_scope,
         })
+    }
+
+    /// Freshly revalidate exact local association/anchor/copy against its
+    /// historical Git snapshot, consume the journal-owned inert intent, and
+    /// durably mark potential dispatch before it can leave this boundary.
+    /// This is not authorization to send or proof of a live remote lease.
+    #[cfg(feature = "authenticated-git")]
+    pub fn begin_authenticated_attempt(
+        &self,
+        db: &DatabaseStore,
+        start: JournaledSyncIntent,
+        remote: &VerifiedPublicGitSnapshot,
+    ) -> Result<ArmedAuthenticatedSyncAttempt> {
+        let root = self.root()?;
+        let _lock = Self::lock(&root)?;
+        let (mut state, key) = Self::load(&root)?;
+        let index = state
+            .attempts
+            .iter()
+            .position(|a| a == &start.record.0)
+            .ok_or(invalid(
+                "planned authenticated attempt changed or unavailable",
+            ))?;
+        require_planned(&state.attempts[index])?;
+        let original = &start.dispatch_scope;
+        let fresh = plan_review(
+            &root,
+            &state,
+            &key,
+            db,
+            &original.association.project_id,
+            original.association.revision,
+            remote,
+            &original.selections,
+        )?;
+        if fresh.digest != original.digest
+            || fresh.association != original.association
+            || fresh.project_binding != original.project_binding
+            || fresh.note_bindings != original.note_bindings
+            || fresh.comparisons != original.comparisons
+            || fresh.association.database_scope != start.record.0.database_scope
+        {
+            return Err(invalid("authenticated attempt local review became stale"));
+        }
+        let row = replacement_row(&fresh)?;
+        let copy = replacement_copy(&root, &key, db, &fresh)?;
+        let intent = &start.intent;
+        let update = intent.intent();
+        let blob = intent
+            .objects()
+            .iter()
+            .find(|o| o.kind() == GitWriteObjectKind::Blob)
+            .ok_or(invalid("authenticated attempt replacement blob missing"))?;
+        let record = &mut state.attempts[index];
+        if record.project_id != fresh.association.project_id
+            || record.association_revision != fresh.association.revision
+            || record.owner != update.owner()
+            || record.repo != update.repo()
+            || record.branch != update.branch()
+            || record.old_oid != update.old_oid()
+            || record.new_oid != update.new_oid()
+            || record.plan_digest != intent.digest()
+            || intent.path() != row.path()
+            || row.local_blob_id() != Some(intent.new_blob_id())
+            || row.remote_blob_id() != Some(intent.old_blob_id())
+            || copy.body.as_bytes() != blob.as_bytes()
+            || update.force()
+            || update.create()
+            || update.delete()
+            || record.path_binding.as_deref()
+                != Some(attempt_path_binding(&key, intent.digest(), intent.path()).as_str())
+        {
+            return Err(invalid(
+                "authenticated attempt does not match exact reviewed intent",
+            ));
+        }
+        record.status = SyncAttemptStatus::Uncertain;
+        record.evidence = SyncAttemptEvidence::AuthenticatedTransport;
+        record.revision = record
+            .revision
+            .checked_add(1)
+            .ok_or(invalid("sync attempt revision exhausted"))?;
+        record.validate()?;
+        let record = SyncAttemptRecord(record.clone());
+        let path = intent.path().to_owned();
+        let binding = dispatch_ticket_binding(&root, &key, &record, &path)?;
+        Self::save(&root, &key, state)?;
+        Ok(ArmedAuthenticatedSyncAttempt {
+            ticket: SyncDispatchTicket {
+                record,
+                path,
+                binding,
+            },
+            intent: start.intent,
+        })
+    }
+
+    /// Consume one sealed write outcome and its exact write-ahead ticket.
+    /// Unknown/old/missing/different/unavailable observations never authorize
+    /// retry; even report acceptance remains blocking until exact new ref is
+    /// independently observed. No causal attribution to this write is claimed.
+    #[cfg(feature = "authenticated-git")]
+    pub fn record_authenticated_write_outcome(
+        &self,
+        db: &DatabaseStore,
+        ticket: SyncDispatchTicket,
+        outcome: crate::git_authenticated_write_transport::AuthenticatedGitWriteOutcome,
+    ) -> Result<SyncAttemptRecord> {
+        use crate::git_authenticated_write_transport::{
+            GitWriteRefObservation as O, GitWriteReport as R,
+        };
+        let root = self.root()?;
+        let _lock = Self::lock(&root)?;
+        let (mut state, key) = Self::load(&root)?;
+        let (scope, _, _) = project_state(db, &key, ticket.record.project_id())?;
+        if scope != ticket.record.0.database_scope
+            || dispatch_ticket_binding(&root, &key, &ticket.record, &ticket.path)? != ticket.binding
+        {
+            return Err(invalid("authenticated attempt ticket scope mismatch"));
+        }
+        let attempt = state
+            .attempts
+            .iter_mut()
+            .find(|a| *a == &ticket.record.0)
+            .ok_or(invalid("authenticated attempt ticket stale or replayed"))?;
+        if attempt.status != SyncAttemptStatus::Uncertain
+            || attempt.evidence != SyncAttemptEvidence::AuthenticatedTransport
+            || attempt.ref_observation.is_some()
+            || attempt.owner != outcome.owner()
+            || attempt.repo != outcome.repo()
+            || attempt.branch != outcome.branch()
+            || attempt.old_oid != outcome.old_oid()
+            || attempt.new_oid != outcome.new_oid()
+            || attempt.plan_digest != outcome.approved_digest()
+            || ticket.path != outcome.path()
+            || attempt.path_binding.as_deref()
+                != Some(
+                    attempt_path_binding(&key, outcome.approved_digest(), outcome.path()).as_str(),
+                )
+        {
+            return Err(invalid("sealed authenticated outcome scope mismatch"));
+        }
+        let observation = map_ref_observation(outcome.observation());
+        match (outcome.report(), outcome.observation()) {
+            (R::Unknown, O::NotAttempted) => attempt.status = SyncAttemptStatus::Uncertain,
+            (R::ReportedRejected, O::NotAttempted) => attempt.status = SyncAttemptStatus::Rejected,
+            (R::ReportedAccepted, O::MatchesReviewedNew) => {
+                attempt.status = SyncAttemptStatus::VerifiedRef;
+                attempt.evidence = SyncAttemptEvidence::AuthenticatedRefVerified;
+                attempt.observed_tip = Some(attempt.new_oid.clone());
+            }
+            (R::ReportedAccepted, other) => {
+                attempt.status = SyncAttemptStatus::ReportAccepted;
+                if other == O::MatchesReviewedOld {
+                    attempt.observed_tip = Some(attempt.old_oid.clone());
+                }
+            }
+            _ => {
+                return Err(invalid(
+                    "unsupported authenticated outcome report combination",
+                ));
+            }
+        }
+        attempt.ref_observation = Some(observation);
+        attempt.revision = attempt
+            .revision
+            .checked_add(1)
+            .ok_or(invalid("sync attempt revision exhausted"))?;
+        attempt.validate()?;
+        let record = SyncAttemptRecord(attempt.clone());
+        Self::save(&root, &key, state)?;
+        Ok(record)
+    }
+
+    /// Prepare an explicitly requested separate read-only reconciliation.
+    /// Caller must authorize and perform a fresh sealed read after receiving
+    /// this ticket, never use it for remote write approval or automatic retry.
+    /// No network request or journal mutation occurs in this method.
+    #[cfg(feature = "authenticated-git")]
+    pub fn begin_authenticated_reconciliation(
+        &self,
+        db: &DatabaseStore,
+        project_id: &str,
+        sequence: u64,
+        expected_revision: u64,
+        path: &str,
+    ) -> Result<SyncReconciliationTicket> {
+        crate::memory_library::validate_source_path(path)?;
+        let root = self.root()?;
+        let _lock = Self::lock(&root)?;
+        let (state, key) = Self::load(&root)?;
+        let (scope, _, _) = project_state(db, &key, project_id)?;
+        let attempt = state
+            .attempts
+            .iter()
+            .find(|a| {
+                a.sequence == sequence
+                    && a.project_id == project_id
+                    && a.database_scope == scope
+                    && a.revision == expected_revision
+            })
+            .ok_or(invalid("reconciliation attempt scope or revision changed"))?;
+        if !matches!(
+            attempt.status,
+            SyncAttemptStatus::Uncertain | SyncAttemptStatus::ReportAccepted
+        ) || !matches!(
+            attempt.evidence,
+            SyncAttemptEvidence::AuthenticatedTransport | SyncAttemptEvidence::AuthenticatedRefRead
+        ) || attempt.path_binding.as_deref()
+            != Some(attempt_path_binding(&key, &attempt.plan_digest, path).as_str())
+        {
+            return Err(invalid(
+                "reconciliation requires unresolved authenticated attempt and exact path",
+            ));
+        }
+        let record = SyncAttemptRecord(attempt.clone());
+        let binding = reconciliation_ticket_binding(&root, &key, &record, path)?;
+        Ok(SyncReconciliationTicket {
+            record,
+            path: path.to_owned(),
+            binding,
+        })
+    }
+
+    /// Consume exact sealed read-only ref observation. Old/different/missing
+    /// or unavailable remains blocked. Only the reviewed new tip clears the
+    /// uncertainty as VerifiedRef; even that is observation, not causality.
+    #[cfg(feature = "authenticated-git")]
+    pub fn record_authenticated_reconciliation(
+        &self,
+        db: &DatabaseStore,
+        ticket: SyncReconciliationTicket,
+        outcome: crate::git_authenticated_transport::AuthenticatedGitReconciliation,
+    ) -> Result<SyncAttemptRecord> {
+        use crate::git_authenticated_write_transport::GitWriteRefObservation as O;
+        let root = self.root()?;
+        let _lock = Self::lock(&root)?;
+        let (mut state, key) = Self::load(&root)?;
+        let (scope, _, _) = project_state(db, &key, ticket.record.project_id())?;
+        if scope != ticket.record.0.database_scope
+            || reconciliation_ticket_binding(&root, &key, &ticket.record, &ticket.path)?
+                != ticket.binding
+        {
+            return Err(invalid(
+                "authenticated reconciliation ticket scope mismatch",
+            ));
+        }
+        let attempt = state
+            .attempts
+            .iter_mut()
+            .find(|a| *a == &ticket.record.0)
+            .ok_or(invalid("authenticated reconciliation stale or replayed"))?;
+        if !matches!(
+            attempt.status,
+            SyncAttemptStatus::Uncertain | SyncAttemptStatus::ReportAccepted
+        ) || !matches!(
+            attempt.evidence,
+            SyncAttemptEvidence::AuthenticatedTransport | SyncAttemptEvidence::AuthenticatedRefRead
+        ) || attempt.owner != outcome.owner()
+            || attempt.repo != outcome.repo()
+            || attempt.branch != outcome.branch()
+            || attempt.old_oid != outcome.old_oid()
+            || attempt.new_oid != outcome.new_oid()
+            || attempt.plan_digest != outcome.approved_digest()
+            || ticket.path != outcome.path()
+            || attempt.path_binding.as_deref()
+                != Some(
+                    attempt_path_binding(&key, outcome.approved_digest(), outcome.path()).as_str(),
+                )
+        {
+            return Err(invalid("sealed reconciliation observation scope mismatch"));
+        }
+        match outcome.observation() {
+            O::MatchesReviewedNew => {
+                attempt.status = SyncAttemptStatus::VerifiedRef;
+                attempt.evidence = SyncAttemptEvidence::AuthenticatedRefVerified;
+                attempt.observed_tip = Some(attempt.new_oid.clone());
+            }
+            O::MatchesReviewedOld => {
+                attempt.evidence = SyncAttemptEvidence::AuthenticatedRefRead;
+                attempt.observed_tip = Some(attempt.old_oid.clone());
+            }
+            O::DifferentTip | O::MissingBranch | O::Unavailable => {
+                attempt.evidence = SyncAttemptEvidence::AuthenticatedRefRead;
+                attempt.observed_tip = None;
+            }
+            O::NotAttempted => return Err(invalid("no independent reconciliation observation")),
+        }
+        attempt.ref_observation = Some(map_ref_observation(outcome.observation()));
+        attempt.revision = attempt
+            .revision
+            .checked_add(1)
+            .ok_or(invalid("sync attempt revision exhausted"))?;
+        attempt.validate()?;
+        let record = SyncAttemptRecord(attempt.clone());
+        Self::save(&root, &key, state)?;
+        Ok(record)
     }
 
     pub fn attempts(&self, db: &DatabaseStore, project_id: &str) -> Result<Vec<SyncAttemptRecord>> {
@@ -1600,6 +2041,61 @@ fn plan_review(
         digest,
     })
 }
+fn attempt_path_binding(key: &Key, plan_digest: &str, path: &str) -> String {
+    mac(
+        key,
+        b"agent-rescue/sync-attempt-path/v1\0",
+        &[plan_digest.as_bytes(), path.as_bytes()],
+    )
+}
+#[cfg(feature = "authenticated-git")]
+fn dispatch_ticket_binding(
+    root: &Path,
+    key: &Key,
+    record: &SyncAttemptRecord,
+    path: &str,
+) -> Result<String> {
+    Ok(mac(
+        key,
+        b"agent-rescue/sync-dispatch-ticket/v1\0",
+        &[
+            root_scope(root, key)?.as_bytes(),
+            &serde_json::to_vec(&record.0)?,
+            path.as_bytes(),
+        ],
+    ))
+}
+#[cfg(feature = "authenticated-git")]
+fn reconciliation_ticket_binding(
+    root: &Path,
+    key: &Key,
+    record: &SyncAttemptRecord,
+    path: &str,
+) -> Result<String> {
+    Ok(mac(
+        key,
+        b"agent-rescue/sync-reconciliation-ticket/v1\0",
+        &[
+            root_scope(root, key)?.as_bytes(),
+            &serde_json::to_vec(&record.0)?,
+            path.as_bytes(),
+        ],
+    ))
+}
+#[cfg(feature = "authenticated-git")]
+fn map_ref_observation(
+    value: crate::git_authenticated_write_transport::GitWriteRefObservation,
+) -> SyncRefObservation {
+    use crate::git_authenticated_write_transport::GitWriteRefObservation as O;
+    match value {
+        O::NotAttempted => SyncRefObservation::NotAttempted,
+        O::MatchesReviewedNew => SyncRefObservation::MatchesReviewedNew,
+        O::MatchesReviewedOld => SyncRefObservation::MatchesReviewedOld,
+        O::DifferentTip => SyncRefObservation::DifferentTip,
+        O::MissingBranch => SyncRefObservation::MissingBranch,
+        O::Unavailable => SyncRefObservation::Unavailable,
+    }
+}
 fn require_planned(attempt: &AttemptRecordData) -> Result<()> {
     if attempt.status != SyncAttemptStatus::Planned
         || attempt.evidence != SyncAttemptEvidence::LocalPlan
@@ -1858,5 +2354,378 @@ fn create_or_read_key(root: &Path) -> Result<Key> {
             Ok(key)
         }
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(all(test, feature = "authenticated-git"))]
+mod authenticated_journal_tests {
+    use super::*;
+    use crate::{
+        Project,
+        git_authenticated_write_transport::{
+            GitWriteRefObservation as O, GitWriteReport as R, journal_fixture_outcome,
+        },
+        git_fetch::{decode_fetch_pack, prepare_branch_fetch, verify_fetch_envelope},
+        git_remote::parse_advertisement,
+    };
+    fn fixture_remote() -> VerifiedPublicGitSnapshot {
+        let refs = parse_advertisement(include_bytes!(
+            "../tests/fixtures/upload-pack/advertisement.bin"
+        ))
+        .unwrap();
+        let request = prepare_branch_fetch(&refs, "main").unwrap();
+        let pack = decode_fetch_pack(
+            &request,
+            &verify_fetch_envelope(
+                &request,
+                include_bytes!("../tests/fixtures/upload-pack/response.bin"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        VerifiedPublicGitSnapshot::from_local_snapshot(
+            pack,
+            "owner",
+            "repo",
+            "main",
+            request.object_id(),
+        )
+        .unwrap()
+    }
+    fn fixture() -> (tempfile::TempDir, u64, u64) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DatabaseStore::new(dir.path());
+        db.save(&Project::new("proj", "Project").unwrap(), None)
+            .unwrap();
+        let lib = MemoryLibrary::new(dir.path());
+        let review = lib
+            .prepare_provider_import(
+                "com.example.docs",
+                "opaque-root",
+                "note-doc",
+                "Note.md",
+                b"private test replacement",
+            )
+            .unwrap();
+        let id = lib.commit_provider_import(review).unwrap().0;
+        lib.set_project_link(id, "proj", false, true).unwrap();
+        let remote = fixture_remote();
+        let store = SyncStateStore::new(dir.path());
+        let review = store
+            .prepare_association(&db, "proj", id, &remote, None)
+            .unwrap();
+        let digest = review.digest().to_owned();
+        let assoc = store
+            .confirm_association(&db, review, &remote, &digest)
+            .unwrap();
+        (dir, id, assoc.revision())
+    }
+    fn start(
+        store: &SyncStateStore,
+        db: &DatabaseStore,
+        id: u64,
+        revision: u64,
+        remote: &VerifiedPublicGitSnapshot,
+    ) -> JournaledSyncIntent {
+        let commit_review = GitCommitReview {
+            author_name: "Fixture",
+            author_email: "fixture@example.invalid",
+            unix_seconds: 1234,
+            timezone: "+0000",
+            message: "fixture",
+        };
+        let draft = store
+            .prepare_replacement_draft(db, "proj", revision, remote, id, &commit_review)
+            .unwrap();
+        let digest = draft.digest().to_owned();
+        store
+            .confirm_replacement_attempt(db, draft, remote, &digest)
+            .unwrap()
+    }
+    #[test]
+    fn authenticated_outcomes_are_sealed_scope_checked_and_conservative() {
+        for (report, observation, expected) in [
+            (R::Unknown, O::NotAttempted, SyncAttemptStatus::Uncertain),
+            (
+                R::ReportedRejected,
+                O::NotAttempted,
+                SyncAttemptStatus::Rejected,
+            ),
+            (
+                R::ReportedAccepted,
+                O::MatchesReviewedNew,
+                SyncAttemptStatus::VerifiedRef,
+            ),
+            (
+                R::ReportedAccepted,
+                O::MatchesReviewedOld,
+                SyncAttemptStatus::ReportAccepted,
+            ),
+            (
+                R::ReportedAccepted,
+                O::DifferentTip,
+                SyncAttemptStatus::ReportAccepted,
+            ),
+            (
+                R::ReportedAccepted,
+                O::MissingBranch,
+                SyncAttemptStatus::ReportAccepted,
+            ),
+            (
+                R::ReportedAccepted,
+                O::Unavailable,
+                SyncAttemptStatus::ReportAccepted,
+            ),
+        ] {
+            let (dir, id, revision) = fixture();
+            let db = DatabaseStore::new(dir.path());
+            let store = SyncStateStore::new(dir.path());
+            let remote = fixture_remote();
+            let start = start(&store, &db, id, revision, &remote);
+            let armed = store
+                .begin_authenticated_attempt(&db, start, &remote)
+                .unwrap();
+            let seq = armed.record().sequence();
+            let rev = armed.record().revision();
+            assert_eq!(armed.record().status(), SyncAttemptStatus::Uncertain);
+            assert!(store.cancel_planned_attempt(&db, "proj", seq, rev).is_err());
+            let (ticket, intent) = armed.into_parts();
+            let outcome = journal_fixture_outcome(&intent, report, observation);
+            let result = store
+                .record_authenticated_write_outcome(&db, ticket, outcome)
+                .unwrap();
+            assert_eq!(result.status(), expected);
+            let reopened = SyncStateStore::new(dir.path());
+            assert_eq!(
+                reopened.attempts(&db, "proj").unwrap()[0].status(),
+                expected
+            );
+            if expected == SyncAttemptStatus::Uncertain
+                || expected == SyncAttemptStatus::ReportAccepted
+                || expected == SyncAttemptStatus::VerifiedRef
+            {
+                let commit = GitCommitReview {
+                    author_name: "Fixture",
+                    author_email: "fixture@example.invalid",
+                    unix_seconds: 1235,
+                    timezone: "+0000",
+                    message: "another fixture",
+                };
+                assert!(
+                    reopened
+                        .prepare_replacement_draft(&db, "proj", revision, &remote, id, &commit)
+                        .is_err()
+                );
+            }
+            let raw = std::fs::read_to_string(dir.path().join(STATE)).unwrap();
+            for secret in [
+                "private test replacement",
+                "Note.md",
+                "fixture@example.invalid",
+                "opaque-root",
+            ] {
+                assert!(!raw.contains(secret));
+            }
+        }
+    }
+    #[test]
+    fn armed_ticket_cannot_cross_store_or_use_stale_cancelled_plan() {
+        let (dir, id, revision) = fixture();
+        let db = DatabaseStore::new(dir.path());
+        let store = SyncStateStore::new(dir.path());
+        let remote = fixture_remote();
+        let initial = start(&store, &db, id, revision, &remote);
+        let seq = initial.record().sequence();
+        let rev = initial.record().revision();
+        store.cancel_planned_attempt(&db, "proj", seq, rev).unwrap();
+        assert!(
+            store
+                .begin_authenticated_attempt(&db, initial, &remote)
+                .is_err()
+        );
+        let (dir, id, revision) = fixture();
+        let db = DatabaseStore::new(dir.path());
+        let store = SyncStateStore::new(dir.path());
+        let remote = fixture_remote();
+        let armed = store
+            .begin_authenticated_attempt(&db, start(&store, &db, id, revision, &remote), &remote)
+            .unwrap();
+        let (ticket, intent) = armed.into_parts();
+        let outcome = journal_fixture_outcome(&intent, R::ReportedAccepted, O::MatchesReviewedNew);
+        let (other, _, _) = fixture();
+        let other = SyncStateStore::new(other.path());
+        assert!(
+            other
+                .record_authenticated_write_outcome(&db, ticket, outcome)
+                .is_err()
+        );
+        assert_eq!(
+            store.attempts(&db, "proj").unwrap()[0].status(),
+            SyncAttemptStatus::Uncertain
+        );
+    }
+    #[test]
+    fn separate_authenticated_reconciliation_new_tip_only_unblocks() {
+        use crate::git_authenticated_transport::journal_fixture_reconciliation;
+        let (dir, id, revision) = fixture();
+        let db = DatabaseStore::new(dir.path());
+        let store = SyncStateStore::new(dir.path());
+        let remote = fixture_remote();
+        let armed = store
+            .begin_authenticated_attempt(&db, start(&store, &db, id, revision, &remote), &remote)
+            .unwrap();
+        let (ticket, intent) = armed.into_parts();
+        let unknown = journal_fixture_outcome(&intent, R::Unknown, O::NotAttempted);
+        let uncertain = store
+            .record_authenticated_write_outcome(&db, ticket, unknown)
+            .unwrap();
+        let seq = uncertain.sequence();
+        let rev = uncertain.revision();
+        assert!(
+            store
+                .begin_authenticated_reconciliation(&db, "proj", seq, rev, "Wrong.md")
+                .is_err()
+        );
+        let stale = store
+            .begin_authenticated_reconciliation(&db, "proj", seq, rev, "Note.md")
+            .unwrap();
+        let ticket = store
+            .begin_authenticated_reconciliation(&db, "proj", seq, rev, "Note.md")
+            .unwrap();
+        assert_eq!(
+            ticket.read_scope().reviewed_new_oid,
+            intent.intent().new_oid()
+        );
+        let old = journal_fixture_reconciliation(&intent, O::MatchesReviewedOld);
+        let record = store
+            .record_authenticated_reconciliation(&db, ticket, old)
+            .unwrap();
+        assert_eq!(record.status(), SyncAttemptStatus::Uncertain);
+        assert_eq!(record.evidence(), SyncAttemptEvidence::AuthenticatedRefRead);
+        assert_eq!(record.observed_tip(), Some(intent.intent().old_oid()));
+        let new = journal_fixture_reconciliation(&intent, O::MatchesReviewedNew);
+        assert!(
+            store
+                .record_authenticated_reconciliation(&db, stale, new)
+                .is_err()
+        );
+        let ticket = store
+            .begin_authenticated_reconciliation(&db, "proj", seq, record.revision(), "Note.md")
+            .unwrap();
+        let new = journal_fixture_reconciliation(&intent, O::MatchesReviewedNew);
+        let verified = store
+            .record_authenticated_reconciliation(&db, ticket, new)
+            .unwrap();
+        assert_eq!(verified.status(), SyncAttemptStatus::VerifiedRef);
+        assert_eq!(verified.observed_tip(), Some(intent.intent().new_oid()));
+        assert!(
+            store
+                .begin_authenticated_reconciliation(
+                    &db,
+                    "proj",
+                    seq,
+                    verified.revision(),
+                    "Note.md"
+                )
+                .is_err()
+        );
+    }
+    #[test]
+    fn write_ahead_rechecks_local_copy_before_arming() {
+        let (dir, id, revision) = fixture();
+        let db = DatabaseStore::new(dir.path());
+        let store = SyncStateStore::new(dir.path());
+        let remote = fixture_remote();
+        let start = start(&store, &db, id, revision, &remote);
+        MemoryLibrary::new(dir.path())
+            .set_project_link(id, "proj", true, false)
+            .unwrap();
+        assert!(
+            store
+                .begin_authenticated_attempt(&db, start, &remote)
+                .is_err()
+        );
+        assert_eq!(
+            store.attempts(&db, "proj").unwrap()[0].status(),
+            SyncAttemptStatus::Planned
+        );
+    }
+    #[test]
+    fn mismatched_sealed_outcome_cannot_resolve_an_armed_attempt() {
+        let (dir, id, revision) = fixture();
+        let db = DatabaseStore::new(dir.path());
+        let store = SyncStateStore::new(dir.path());
+        let remote = fixture_remote();
+        let armed = store
+            .begin_authenticated_attempt(&db, start(&store, &db, id, revision, &remote), &remote)
+            .unwrap();
+        let (ticket, _intent) = armed.into_parts();
+        let (other, id, revision) = fixture();
+        let other_db = DatabaseStore::new(other.path());
+        let other_store = SyncStateStore::new(other.path());
+        let commit = GitCommitReview {
+            author_name: "Fixture",
+            author_email: "fixture@example.invalid",
+            unix_seconds: 1235,
+            timezone: "+0000",
+            message: "different fixture",
+        };
+        let draft = other_store
+            .prepare_replacement_draft(&other_db, "proj", revision, &remote, id, &commit)
+            .unwrap();
+        let digest = draft.digest().to_owned();
+        let different = other_store
+            .confirm_replacement_draft(&other_db, draft, &remote, &digest)
+            .unwrap();
+        let outcome =
+            journal_fixture_outcome(&different, R::ReportedAccepted, O::MatchesReviewedNew);
+        assert!(
+            store
+                .record_authenticated_write_outcome(&db, ticket, outcome)
+                .is_err()
+        );
+        assert_eq!(
+            store.attempts(&db, "proj").unwrap()[0].status(),
+            SyncAttemptStatus::Uncertain
+        );
+    }
+    #[test]
+    fn lost_dispatch_ticket_remains_blocked_and_separate_read_can_observe_new() {
+        use crate::git_authenticated_transport::journal_fixture_reconciliation;
+        let (dir, id, revision) = fixture();
+        let db = DatabaseStore::new(dir.path());
+        let store = SyncStateStore::new(dir.path());
+        let remote = fixture_remote();
+        let armed = store
+            .begin_authenticated_attempt(&db, start(&store, &db, id, revision, &remote), &remote)
+            .unwrap();
+        let seq = armed.record().sequence();
+        let rev = armed.record().revision();
+        let (ticket, intent) = armed.into_parts();
+        drop(ticket);
+        let reopened = SyncStateStore::new(dir.path());
+        assert_eq!(
+            reopened.attempts(&db, "proj").unwrap()[0].status(),
+            SyncAttemptStatus::Uncertain
+        );
+        let read = reopened
+            .begin_authenticated_reconciliation(&db, "proj", seq, rev, "Note.md")
+            .unwrap();
+        let unavailable = journal_fixture_reconciliation(&intent, O::Unavailable);
+        let still = reopened
+            .record_authenticated_reconciliation(&db, read, unavailable)
+            .unwrap();
+        assert_eq!(still.status(), SyncAttemptStatus::Uncertain);
+        let read = reopened
+            .begin_authenticated_reconciliation(&db, "proj", seq, still.revision(), "Note.md")
+            .unwrap();
+        let new = journal_fixture_reconciliation(&intent, O::MatchesReviewedNew);
+        assert_eq!(
+            reopened
+                .record_authenticated_reconciliation(&db, read, new)
+                .unwrap()
+                .status(),
+            SyncAttemptStatus::VerifiedRef
+        );
     }
 }
