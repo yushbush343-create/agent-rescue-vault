@@ -123,7 +123,7 @@ public final class RescueActivity extends Activity {
     private native void nativeImportedMarkdown(long session,String text,int status);
     private static final int IMPORT_MARKDOWN_REQUEST=17307;
     private static final int MAX_IMPORT_MARKDOWN_BYTES=65536;
-    private boolean importPicking,importReading,importGit;
+    private boolean importPicking,importReading,importGit,gitReading,remoteChecking;
     private native void nativeImportedGitIndex(long session,byte[] data,int status);
     private static final int IMPORT_GIT_INDEX_REQUEST=17308;
     private static final int MAX_GIT_INDEX_BYTES=2*1024*1024;
@@ -161,6 +161,7 @@ public final class RescueActivity extends Activity {
         if(uri==null||!"content".equals(uri.getScheme())){reportGitIndex(owner,new byte[0],2);return;}
         if(data.getClipData()!=null&&(data.getClipData().getItemCount()!=1||!uri.equals(data.getClipData().getItemAt(0).getUri()))){reportGitIndex(owner,new byte[0],2);return;}
         importReading=true;
+        gitReading=true;
         final android.content.ContentResolver resolver=getApplicationContext().getContentResolver();
         try {new Thread(new Runnable(){public void run(){
             byte[] bytes;
@@ -174,13 +175,13 @@ public final class RescueActivity extends Activity {
                 }
                 bytes=buffer.toByteArray();
             } catch(java.io.IOException|RuntimeException failed){
-                new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){importReading=false;reportGitIndex(owner,new byte[0],2);}});
+                new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){importReading=false;gitReading=false;reportGitIndex(owner,new byte[0],2);}});
                 return;
             }
             final byte[] checked=bytes;
-            new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){importReading=false;reportGitIndex(owner,checked,1);}});
+            new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){importReading=false;gitReading=false;reportGitIndex(owner,checked,1);}});
         }},"agent-rescue-git-inspect").start();}
-        catch(RuntimeException unavailable){importReading=false;reportGitIndex(owner,new byte[0],2);}
+        catch(RuntimeException unavailable){importReading=false;gitReading=false;reportGitIndex(owner,new byte[0],2);}
     }
     private void reportImport(long owner,String text,int status){
         if(owner!=0&&session==owner&&!isDestroyed())nativeImportedMarkdown(owner,text,status);
@@ -241,17 +242,20 @@ public final class RescueActivity extends Activity {
     private void beginPublicRemoteCheck(final String repoOwner,final String repo){
         final long owner=session;
         if(owner==0||isDestroyed())return;
+        remoteChecking=true;
         try {new Thread(new Runnable(){public void run(){
             byte[] bytes;
             try {bytes=nativeFetchPublicRemote(repoOwner,repo);}
             catch(RuntimeException failed){bytes=new byte[0];}
             final byte[] result=bytes==null?new byte[0]:bytes;
             new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
+                remoteChecking=false;
                 if(session==owner&&!isDestroyed())nativePublicRemoteResult(owner,result);
             }});
         }},"agent-rescue-remote-ref").start();}
         catch(RuntimeException unavailable){
             new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
+                remoteChecking=false;
                 if(session==owner&&!isDestroyed())nativePublicRemoteResult(owner,new byte[0]);
             }});
         }
@@ -272,6 +276,8 @@ public final class RescueActivity extends Activity {
         if(Build.VERSION.SDK_INT>=30)getWindow().setDecorFitsSystemWindows(false);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         session = nativeCreate(getFilesDir().getAbsolutePath(), systemDark());
+        if(state!=null&&state.getBoolean("git_read_pending"))Toast.makeText(this,"Previous Git snapshot inspection interrupted. No result retained.",Toast.LENGTH_LONG).show();
+        if(state!=null&&state.getBoolean("remote_check_pending"))Toast.makeText(this,"Previous remote check interrupted. No result retained.",Toast.LENGTH_LONG).show();
         if(state!=null&&state.getBoolean("markdown_import_pending"))Toast.makeText(this,"Previous import interrupted; check copied notes before retrying.",Toast.LENGTH_LONG).show();
         if(state!=null&&state.getBoolean("markdown_export_pending"))Toast.makeText(this,"Previous export status unavailable; check the chosen file before retrying.",Toast.LENGTH_LONG).show();
     }
@@ -293,7 +299,9 @@ public final class RescueActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putBoolean("markdown_export_pending",exportPicking||exportWriting);
-        state.putBoolean("markdown_import_pending",importPicking||importReading);
+        state.putBoolean("markdown_import_pending",(importPicking&&!importGit)||(importReading&&!gitReading));
+        state.putBoolean("git_read_pending",(importPicking&&importGit)||gitReading);
+        state.putBoolean("remote_check_pending",remoteChecking);
     }
     @Override public void onDestroy() {
         exportPicking=false;
@@ -527,7 +535,7 @@ public final class RescueActivity extends Activity {
             }
         }});
         input.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
-        input.setInputType(numeric?InputType.TYPE_CLASS_NUMBER:InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        input.setInputType(numeric?InputType.TYPE_CLASS_NUMBER:InputType.TYPE_CLASS_TEXT|("GitHub owner/repository".equals(title)?InputType.TYPE_TEXT_VARIATION_URI:InputType.TYPE_TEXT_FLAG_CAP_SENTENCES));
         input.setTextColor(foreground);input.setHintTextColor(secondary);input.setBackground(interactive(panel,border,6));
         input.setTextSize(17);input.setText(value);input.setHint(numeric?"0–100":title);
         input.setMinHeight(dp(56));input.setPadding(dp(14),dp(12),dp(14),dp(12));

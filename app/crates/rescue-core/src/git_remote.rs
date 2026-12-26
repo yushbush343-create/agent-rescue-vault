@@ -78,6 +78,7 @@ pub fn parse_advertisement(mut data: &[u8]) -> io::Result<RemoteRefs> {
     let mut count = 0;
     let mut hash_len = 40;
     let mut empty = false;
+    let mut previous_ref = None;
     while let Some(packet) = next_packet(&mut data)? {
         if count >= MAX_REFS || empty {
             return Err(invalid());
@@ -90,10 +91,11 @@ pub fn parse_advertisement(mut data: &[u8]) -> io::Result<RemoteRefs> {
         let (refline, caps) = match line.split_once('\0') {
             Some((refline, caps)) if count == 1 => (refline, Some(caps)),
             Some(_) => return Err(invalid()),
-            None => (line, None),
+            None if count != 1 => (line, None),
+            None => return Err(invalid()),
         };
         if let Some(caps) = caps {
-            if !caps.is_ascii() || caps.chars().any(char::is_control) {
+            if caps.trim().is_empty() || !caps.is_ascii() || caps.chars().any(char::is_control) {
                 return Err(invalid());
             }
             let mut format_seen = false;
@@ -145,7 +147,7 @@ pub fn parse_advertisement(mut data: &[u8]) -> io::Result<RemoteRefs> {
         } else {
             let peeled = name.strip_suffix("^{}");
             if !valid_ref(peeled.unwrap_or(name))
-                || (peeled.is_some() && !name.starts_with("refs/tags/"))
+                || (peeled.is_some() && (!name.starts_with("refs/tags/") || peeled != previous_ref))
             {
                 return Err(invalid());
             }
@@ -153,8 +155,9 @@ pub fn parse_advertisement(mut data: &[u8]) -> io::Result<RemoteRefs> {
                 branches.insert(branch.to_owned(), oid.to_owned());
             }
         }
+        previous_ref = Some(name);
     }
-    if !data.is_empty() {
+    if count == 0 || !data.is_empty() {
         return Err(invalid());
     }
     if let Some(branch) = &default_branch

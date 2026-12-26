@@ -296,6 +296,31 @@ impl MemoryLibrary {
             .find(|n| n.id == id)
             .ok_or(RescueError::Invalid("unknown memory note"))
     }
+    /// Resolve explicit context selections against one locked, validated snapshot.
+    /// Caller validates the bounded, sorted, unique selection first.
+    pub(crate) fn context_notes(&self, project_id: &str, ids: &[u64]) -> Result<Vec<LibraryNote>> {
+        let root = self.checked_root()?;
+        let _lock = self.lock(&root)?;
+        let snapshot = self.load(&root)?;
+        ids.iter()
+            .map(|id| {
+                let note =
+                    snapshot
+                        .notes
+                        .iter()
+                        .find(|n| n.id == *id)
+                        .ok_or(RescueError::Invalid(
+                            "selected context note no longer exists",
+                        ))?;
+                if !note.project_ids.iter().any(|id| id == project_id) {
+                    return Err(RescueError::Invalid(
+                        "selected note is not associated with project",
+                    ));
+                }
+                Ok(note.clone())
+            })
+            .collect()
+    }
     pub fn remove(&self, id: u64) -> Result<()> {
         let root = self.checked_root()?;
         let _lock = self.lock(&root)?;
@@ -446,9 +471,13 @@ fn resolve_title(s: &Snapshot, target: &str) -> TitleResolution {
     let mut ids = Vec::new();
     for note in &s.notes {
         let matches = if qualified {
-            note.source_path
-                .as_deref()
-                .is_some_and(|path| path == target || path.strip_suffix(".md") == Some(target))
+            note.source_path.as_deref().is_some_and(|path| {
+                if target.ends_with(".md") {
+                    path == target
+                } else {
+                    path.strip_suffix(".md") == Some(target)
+                }
+            })
         } else {
             explicit_heading(&note.body) == Some(target)
                 || note

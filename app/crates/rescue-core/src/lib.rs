@@ -1,11 +1,14 @@
 pub mod agents;
 pub mod dashboard;
 pub mod database;
+pub mod git_fetch;
 pub mod git_index;
 pub mod git_remote;
 pub mod memory;
+pub mod memory_context;
 pub mod memory_export;
 pub mod memory_library;
+pub mod note_reconciliation;
 pub mod preferences;
 pub mod recovery;
 pub mod simulation;

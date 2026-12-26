@@ -199,6 +199,14 @@ pub fn inspect_bytes(bytes: &[u8], format: ObjectFormat) -> io::Result<ConflictR
     for entry in state.entries() {
         let stage = entry.stage_raw();
         let path: &[u8] = entry.path(&state).as_ref();
+        // Gitoxide verifies stage ordering, not repository-relative path shape.
+        // Validate even ordinary stage-zero entries before declaring a snapshot clean.
+        if path
+            .split(|b| *b == b'/')
+            .any(|part| part.is_empty() || matches!(part, b"." | b".." | b".git"))
+        {
+            return Err(invalid("invalid repository-relative index path"));
+        }
         if let Some((prior, prior_stage)) = previous
             && prior == path
             && (prior_stage == 0 || stage == 0)

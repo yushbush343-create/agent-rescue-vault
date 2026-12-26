@@ -62,6 +62,7 @@ enum Command {
     BeginGitIndex(rescue_core::git_index::ObjectFormat),
     GitPage(usize),
     CheckRemote,
+    DiscardRead,
     RemotePage(usize),
     ConfirmRemoveNote,
     RemoveSelectedNote,
@@ -243,10 +244,14 @@ struct Controller {
     import_pending: bool,
     import_source_path: Option<String>,
     git_pending: Option<rescue_core::git_index::ObjectFormat>,
+    // A discarded result still occupies its worker slot until completion.
+    // This prevents retries from racing a late callback or multiplying reads.
+    git_abandoned: bool,
     git_report: Option<rescue_core::git_index::ConflictReport>,
     git_notice: String,
     git_page: usize,
     remote_pending: Option<(String, String)>,
+    remote_abandoned: bool,
     remote_target: Option<String>,
     remote_report: Option<rescue_core::git_remote::RemoteRefs>,
     remote_notice: String,
@@ -312,10 +317,12 @@ impl Controller {
             import_pending: false,
             import_source_path: None,
             git_pending: None,
+            git_abandoned: false,
             git_report: None,
             git_notice: String::new(),
             git_page: 0,
             remote_pending: None,
+            remote_abandoned: false,
             remote_target: None,
             remote_report: None,
             remote_notice: String::new(),
@@ -351,15 +358,17 @@ impl Controller {
             Screen::ImportPath => Command::Screen(Screen::Notes),
             Screen::RemoteRefs => {
                 if self.remote_pending.is_some() {
-                    return true;
+                    Command::DiscardRead
+                } else {
+                    Command::Screen(Screen::Memory)
                 }
-                Command::Screen(Screen::Memory)
             }
             Screen::GitSnapshot => {
                 if self.git_pending.is_some() {
-                    return true;
+                    Command::DiscardRead
+                } else {
+                    Command::Screen(Screen::Memory)
                 }
-                Command::Screen(Screen::Memory)
             }
             Screen::Notes => {
                 if self.import_pending {
@@ -517,13 +526,23 @@ impl Controller {
     fn execute(&mut self, cmd: Command, input: String) {
         if self.export_stage != 0
             || self.import_pending
-            || self.git_pending.is_some()
-            || self.remote_pending.is_some()
+            || (!matches!(cmd, Command::DiscardRead)
+                && ((self.git_pending.is_some() && !self.git_abandoned)
+                    || (self.remote_pending.is_some() && !self.remote_abandoned)))
         {
             return;
         }
         self.error.clear();
         self.confirmed_feedback = false;
+        if self.git_pending.is_some()
+            && matches!(
+                cmd,
+                Command::BeginImport | Command::BeginImportPath | Command::BeginExport
+            )
+        {
+            self.error = "Previous document read still finishing; retry when it finishes.".into();
+            return;
+        }
         if matches!(cmd, Command::SearchNotes) {
             if input.len() > 256 || input.chars().any(char::is_control) {
                 self.error =
@@ -652,7 +671,13 @@ impl Controller {
         Ok(())
     }
     fn finish_remote(&mut self, bytes: &[u8]) {
-        if self.screen != Screen::RemoteRefs || self.remote_pending.take().is_none() {
+        if self.remote_pending.take().is_none() {
+            return;
+        }
+        if std::mem::take(&mut self.remote_abandoned) || self.screen != Screen::RemoteRefs {
+            if self.screen == Screen::RemoteRefs {
+                self.error.clear();
+            }
             return;
         }
         self.remote_report = None;
@@ -663,12 +688,15 @@ impl Controller {
         };
     }
     fn finish_git_index(&mut self, bytes: &[u8], status: i32) {
-        if self.screen != Screen::GitSnapshot {
-            return;
-        }
         let Some(format) = self.git_pending.take() else {
             return;
         };
+        if std::mem::take(&mut self.git_abandoned) || self.screen != Screen::GitSnapshot {
+            if self.screen == Screen::GitSnapshot {
+                self.error.clear();
+            }
+            return;
+        }
         self.git_report = None;
         self.git_page = 0;
         self.git_notice = match status {
@@ -968,7 +996,24 @@ impl Controller {
             Command::NotePage(page) => {
                 self.note_page = page;
             }
+            Command::DiscardRead => {
+                match self.screen {
+                    Screen::RemoteRefs if self.remote_pending.is_some() => {
+                        self.remote_abandoned = true;
+                    }
+                    Screen::GitSnapshot if self.git_pending.is_some() => {
+                        self.git_abandoned = true;
+                    }
+                    _ => return Err(rescue_core::RescueError::Invalid("no read to discard")),
+                }
+                self.choose_screen(Screen::Memory);
+            }
             Command::CheckRemote => {
+                if self.remote_pending.is_some() {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "previous request still finishing",
+                    ));
+                }
                 if self.screen != Screen::RemoteRefs {
                     return Err(rescue_core::RescueError::Invalid("remote check closed"));
                 }
@@ -996,6 +1041,11 @@ impl Controller {
                 }
             }
             Command::BeginGitIndex(format) => {
+                if self.git_pending.is_some() {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "previous document read still finishing",
+                    ));
+                }
                 if self.screen != Screen::GitSnapshot {
                     return Err(rescue_core::RescueError::Invalid("Git inspection closed"));
                 }
@@ -1646,7 +1696,15 @@ impl Controller {
                 p.heading("Check a public GitHub repository");
                 p.secondary("Anonymous read-only HTTPS request for Git refs only. No credentials, fetch, push, or local repository modifications. The remote can change after the check.");
                 if self.remote_pending.is_some() {
-                    p.text("Checking remote refs (up to 15 seconds)…");
+                    if self.remote_abandoned {
+                        p.text("Previous request is finishing. Its result will be discarded. Retry when it finishes.");
+                    } else {
+                        if let Some(target) = &self.remote_target {
+                            p.heading(format!("Checking {target}"));
+                        }
+                        p.text("Awaiting remote refs (up to 15 seconds). You can leave without waiting.");
+                    }
+                    p.button("Back to Memory (discard result)", Command::DiscardRead);
                     return p;
                 }
                 p.input("GitHub owner/repository", self.draft.clone(), false);
@@ -1669,6 +1727,11 @@ impl Controller {
                     let pages = report.branches.len().div_ceil(6).max(1);
                     let page = self.remote_page.min(pages - 1);
                     p.heading(format!("{} advertised branches", report.branches.len()));
+                    if report.branches.is_empty() {
+                        p.text("No branches advertised by this repository.");
+                    } else {
+                        p.secondary(format!("Branches page {} of {}", page + 1, pages));
+                    }
                     for (name, oid) in report.branches.iter().skip(page * 6).take(6) {
                         p.text(format!("{name:?}"));
                         p.secondary(oid);
@@ -1694,7 +1757,12 @@ impl Controller {
                 p.heading("Inspect a selected Git index");
                 p.text("Select a copy of .git/index (up to 2 MiB). This is a snapshot, not live Git status or synchronization. No files are modified or stored.");
                 if self.git_pending.is_some() {
-                    p.text("Waiting for document selection…");
+                    p.text(if self.git_abandoned {
+                        "Previous document read is finishing. Its result will be discarded. Retry when it finishes."
+                    } else {
+                        "Waiting for document selection or reading the selected copy."
+                    });
+                    p.button("Back to Memory (discard result)", Command::DiscardRead);
                     return p;
                 }
                 p.button(
@@ -1719,11 +1787,17 @@ impl Controller {
                     }
                     let pages = report.conflicts.len().div_ceil(6).max(1);
                     let page = self.git_page.min(pages - 1);
+                    if !report.conflicts.is_empty() {
+                        p.secondary(format!("Conflicts page {} of {}", page + 1, pages));
+                        p.secondary("Base = common ancestor, Ours = current side, Theirs = incoming side. Missing stages can represent deletions.");
+                    }
                     for path in report.conflicts.iter().skip(page * 6).take(6) {
                         p.text(format!("{:?}", path.path));
                         p.text(format!(
                             "Base: {} · Ours: {} · Theirs: {}",
-                            path.base, path.ours, path.theirs
+                            if path.base { "present" } else { "missing" },
+                            if path.ours { "present" } else { "missing" },
+                            if path.theirs { "present" } else { "missing" }
                         ));
                     }
                     if page > 0 {
@@ -3324,7 +3398,9 @@ mod jni_bridge {
                     {
                         let bytes = env.convert_byte_array(&bytes)?;
                         s.controller.finish_remote(&bytes);
-                        render(env, &activity, s)?;
+                        if s.controller.screen == Screen::RemoteRefs {
+                            render(env, &activity, s)?;
+                        }
                     }
                     Ok(())
                 })
@@ -3349,7 +3425,9 @@ mod jni_bridge {
                     {
                         let bytes = env.convert_byte_array(&bytes)?;
                         s.controller.finish_git_index(&bytes, status);
-                        render(env, &activity, s)?;
+                        if s.controller.screen == Screen::GitSnapshot {
+                            render(env, &activity, s)?;
+                        }
                     }
                     Ok(())
                 })
@@ -3542,6 +3620,70 @@ mod jni_bridge {
 mod tests {
     use super::*;
     #[test]
+    fn abandoned_remote_does_not_block_navigation_or_reuse_inflight_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::RemoteRefs), "");
+        command(&mut c, Command::CheckRemote, "old/repo");
+        assert!(c.back());
+        assert_eq!(c.screen, Screen::Memory);
+        command(&mut c, Command::Screen(Screen::RemoteRefs), "");
+        c.execute(Command::CheckRemote, "new/repo".into());
+        assert_ne!(c.remote_target.as_deref(), Some("new/repo"));
+        c.finish_remote(b"invalid");
+        assert!(c.remote_pending.is_none());
+        assert!(c.remote_report.is_none());
+        assert!(!c.remote_notice.contains("Unable to verify"));
+        command(&mut c, Command::CheckRemote, "new/repo");
+        assert_eq!(c.remote_target.as_deref(), Some("new/repo"));
+    }
+
+    #[test]
+    fn abandoned_git_read_does_not_block_memory_or_accept_old_result() {
+        use rescue_core::git_index::ObjectFormat;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::GitSnapshot), "");
+        command(&mut c, Command::BeginGitIndex(ObjectFormat::Sha1), "");
+        assert!(c.back());
+        assert_eq!(c.screen, Screen::Memory);
+        command(&mut c, Command::Screen(Screen::GitSnapshot), "");
+        c.execute(Command::BeginGitIndex(ObjectFormat::Sha256), String::new());
+        assert_eq!(c.git_pending, Some(ObjectFormat::Sha1));
+        c.finish_git_index(b"invalid", 1);
+        assert!(c.git_pending.is_none());
+        assert!(!c.git_notice.contains("Invalid"));
+        command(&mut c, Command::BeginGitIndex(ObjectFormat::Sha256), "");
+        assert_eq!(c.git_pending, Some(ObjectFormat::Sha256));
+    }
+
+    #[test]
+    fn remote_pages_are_bounded_and_report_position() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::RemoteRefs), "");
+        command(&mut c, Command::CheckRemote, "owner/repo");
+        let oid = "a".repeat(40);
+        let mut bytes = String::from("001e# service=git-upload-pack\n0000");
+        let line = format!("{oid} HEAD\0symref=HEAD:refs/heads/branch-0 object-format=sha1\n");
+        bytes.push_str(&format!("{:04x}{line}", line.len() + 4));
+        for i in 0..7 {
+            let line = format!("{oid} refs/heads/branch-{i}\n");
+            bytes.push_str(&format!("{:04x}{line}", line.len() + 4));
+        }
+        bytes.push_str("0000");
+        c.finish_remote(bytes.as_bytes());
+        let first = format!("{:?}", c.presentation().widgets);
+        assert!(first.contains("Branches page 1 of 2"));
+        assert!(!first.contains("branch-6"));
+        command(&mut c, Command::RemotePage(usize::MAX), "owner/repo");
+        let last = format!("{:?}", c.presentation().widgets);
+        assert!(last.contains("Branches page 2 of 2"));
+        assert!(last.contains("branch-6"));
+        assert!(!last.contains("Next branches"));
+    }
+
+    #[test]
     fn remote_ref_check_requires_explicit_public_repo_and_keeps_ephemeral_report() {
         let tmp = tempfile::tempdir().unwrap();
         let mut c = Controller::new(tmp.path(), true);
@@ -3703,10 +3845,12 @@ mod tests {
         c.finish_git_index(&index, 1);
         assert_eq!(c.git_report.as_ref().unwrap().conflicts.len(), 7);
         let visible = format!("{:?}", c.presentation().widgets);
+        assert!(visible.contains("Conflicts page 1 of 2"));
         assert!(visible.contains("note-0.md"));
         assert!(!visible.contains("note-6.md"));
         command(&mut c, Command::GitPage(1), "");
         let visible = format!("{:?}", c.presentation().widgets);
+        assert!(visible.contains("Conflicts page 2 of 2"));
         assert!(visible.contains("note-6.md"));
         assert!(!visible.contains("note-0.md"));
         assert_eq!(
@@ -3793,6 +3937,44 @@ mod tests {
         dump(c.presentation(), "Overview / empty", &mut out);
         command(&mut c, Command::Screen(Screen::Memory), "");
         dump(c.presentation(), "Memory / empty", &mut out);
+        command(&mut c, Command::Screen(Screen::RemoteRefs), "");
+        dump(c.presentation(), "Public Git / ready", &mut out);
+        command(&mut c, Command::CheckRemote, "owner/repo");
+        dump(c.presentation(), "Public Git / waiting", &mut out);
+        command(&mut c, Command::DiscardRead, "");
+        command(&mut c, Command::Screen(Screen::RemoteRefs), "");
+        dump(c.presentation(), "Public Git / discarded", &mut out);
+        c.finish_remote(b"");
+        command(&mut c, Command::CheckRemote, "owner/repo");
+        let oid = "a".repeat(40);
+        let line = format!("{oid} HEAD\0symref=HEAD:refs/heads/main object-format=sha1\n");
+        let branch = format!("{oid} refs/heads/main\n");
+        let advertisement = format!(
+            "001e# service=git-upload-pack\n0000{:04x}{line}{:04x}{branch}0000",
+            line.len() + 4,
+            branch.len() + 4
+        );
+        c.finish_remote(advertisement.as_bytes());
+        dump(c.presentation(), "Public Git / observed", &mut out);
+        command(&mut c, Command::Screen(Screen::GitSnapshot), "");
+        dump(c.presentation(), "Git snapshot / ready", &mut out);
+        command(
+            &mut c,
+            Command::BeginGitIndex(rescue_core::git_index::ObjectFormat::Sha1),
+            "",
+        );
+        dump(c.presentation(), "Git snapshot / waiting", &mut out);
+        command(&mut c, Command::DiscardRead, "");
+        command(&mut c, Command::Screen(Screen::GitSnapshot), "");
+        dump(c.presentation(), "Git snapshot / discarded", &mut out);
+        c.finish_git_index(b"", 0);
+        command(
+            &mut c,
+            Command::BeginGitIndex(rescue_core::git_index::ObjectFormat::Sha256),
+            "",
+        );
+        c.finish_git_index(b"", 1);
+        dump(c.presentation(), "Git snapshot / invalid", &mut out);
         command(&mut c, Command::Screen(Screen::Notes), "");
         dump(c.presentation(), "Notes / empty", &mut out);
         command(&mut c, Command::BeginImport, "");

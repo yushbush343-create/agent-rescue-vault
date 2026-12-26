@@ -337,3 +337,23 @@ currently separate. No credentials added or new account needed.
 - Device HTTPS request/picker/performance still unverified. Git transport
   currently only ref discovery; fetch/checkout/merge, original vault access,
   authenticated sync and actual shared agent memory are not done.
+
+## QA25 development — swarm wave 1/7
+Six specialists integrated after QA24 remote main 913835a.
+- Core Git SHA-1 upload-pack request and bounded checksummed envelope, genuine
+  Git fixture independently accepted by git index-pack. Not decoded objects,
+  transport, checkout or sync.
+- Pure explicit three-way note reconciliation with absence, exact bytes,
+  classifications and stale review binding; no automatic write or merge.
+- Read-only Android SAF tree policy and provider adapter: exact relative path,
+  bounded depth/rows/bytes, ambiguity and identity-chain revalidation, no writes
+  or persistent URI grant. Not yet wired to Activity or device-verified.
+- Explicit local simulated-agent context preview, project/task/recipient binding,
+  selected project note snapshot, stale validation and 64 KiB encoded limit.
+  This is not actual provider delivery.
+- Git/remote UI discard/back behavior, paging, stage descriptions and safe
+  stale result handling. Four QA24 defects reproduced and fixed: malformed
+  ref advertisement, orphan peeled tag, non-relative index paths and explicit
+  .md path ambiguity. Integrated 201 Rust tests passed; 134 JVM policy cases
+  and Java API35 compilation passed. No device test. Next wave integrates
+  further object validation, CLI planning, provenance and context workflow.
