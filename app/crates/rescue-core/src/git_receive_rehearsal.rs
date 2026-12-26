@@ -24,7 +24,7 @@ use std::{
 pub const MAX_ENCODED_WRITE_PACK_BYTES: usize = MAX_PACK_BYTES;
 const SHA1_BYTES: usize = 20;
 const MAX_REF_RECORDS: usize = 1024;
-const MAX_REPORT_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_REPORT_BYTES: usize = 64 * 1024;
 const MAX_PACKET_LEN: usize = 65520;
 const MAX_COMMAND_FRAMING_BYTES: usize = 4096;
 
@@ -241,17 +241,17 @@ fn next_packet<'a>(input: &mut &'a [u8]) -> io::Result<Option<&'a [u8]>> {
 /// service prelude). Require exactly one advertised ref record for the
 /// reviewed branch, report-status and explicit SHA-1 object format. Ignore
 /// other unrequested capabilities, but reject malformed framing/ref IDs.
-fn check_local_advertisement(
+pub(crate) fn observe_receive_ref(
     mut advertisement: &[u8],
     reference: &str,
-    old_oid: &str,
-) -> io::Result<()> {
+    reject_label: &impl Fn(&str) -> bool,
+) -> io::Result<Option<String>> {
     if advertisement.len() > MAX_ADVERTISEMENT_BYTES {
         return Err(invalid("Git receive advertisement exceeds byte limit"));
     }
     let mut count = 0usize;
     let mut refs = BTreeSet::new();
-    let mut matched = false;
+    let mut observed = None;
     while let Some(packet) = next_packet(&mut advertisement)? {
         if count >= MAX_REF_RECORDS {
             return Err(invalid("Git receive advertisement exceeds ref limit"));
@@ -296,20 +296,32 @@ fn check_local_advertisement(
         let (oid, name) = refline
             .split_once(' ')
             .ok_or_else(|| invalid("malformed Git receive ref advertisement"))?;
-        if !valid_oid(oid) || !validate_reference(name) || !refs.insert(name) {
+        if !valid_oid(oid)
+            || !validate_reference(name)
+            || !refs.insert(name)
+            || reject_label(oid)
+            || reject_label(name)
+        {
             return Err(invalid("invalid or duplicate Git receive ref"));
         }
         if name == reference {
-            if oid != old_oid {
-                return Err(invalid("Git rehearsal old branch lease changed"));
-            }
-            matched = true;
+            observed = Some(oid.to_owned());
         }
     }
-    if count == 0 || !advertisement.is_empty() || !matched {
-        return Err(invalid(
-            "Git rehearsal branch absent or advertisement malformed",
-        ));
+    if count == 0 || !advertisement.is_empty() {
+        return Err(invalid("Git receive advertisement malformed"));
+    }
+    Ok(observed)
+}
+
+fn check_local_advertisement(
+    advertisement: &[u8],
+    reference: &str,
+    old_oid: &str,
+) -> io::Result<()> {
+    let observed = observe_receive_ref(advertisement, reference, &|_| false)?;
+    if observed.as_deref() != Some(old_oid) {
+        return Err(invalid("Git rehearsal branch absent or old lease changed"));
     }
     Ok(())
 }
@@ -351,6 +363,16 @@ impl LocalReceivePackRehearsal {
 /// Build exactly one command pkt-line, report-status only, flush and pack.
 /// No force/delete/create, push-options, alternate branch or retry.
 pub fn prepare_local_receive_pack_rehearsal(
+    intent: ApprovedGitWriteIntent,
+    lease: GitWriteLease<'_>,
+    local_advertisement: &[u8],
+) -> io::Result<LocalReceivePackRehearsal> {
+    prepare_receive_pack_bytes(intent, lease, local_advertisement)
+}
+
+/// Internal protocol builder. An independently authorized transport must
+/// validate fresh origin, credentials and the exact lease before calling.
+pub(crate) fn prepare_receive_pack_bytes(
     intent: ApprovedGitWriteIntent,
     lease: GitWriteLease<'_>,
     local_advertisement: &[u8],
@@ -417,6 +439,13 @@ fn report_line<'a>(input: &mut &'a [u8]) -> io::Result<&'a [u8]> {
 /// refs, sideband frames, report-status-v2, trailing bytes or provider text
 /// as authority. A test must still observe the actual local fixture ref.
 pub fn verify_local_receive_pack_report(
+    rehearsal: &LocalReceivePackRehearsal,
+    response: &[u8],
+) -> io::Result<LocalReceivePackStatus> {
+    verify_receive_pack_report(rehearsal, response)
+}
+
+pub(crate) fn verify_receive_pack_report(
     rehearsal: &LocalReceivePackRehearsal,
     mut response: &[u8],
 ) -> io::Result<LocalReceivePackStatus> {

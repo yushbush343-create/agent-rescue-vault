@@ -525,14 +525,14 @@ fn fetch_with_transport(
 
 /// Ureq-proto's raw wire tracing can expose headers. Refuse even a wrongly
 /// configured release build; the feature statically unifies log max_level_off.
-fn ensure_logging_disabled() -> Result<(), GitAuthError> {
+pub(crate) fn ensure_logging_disabled() -> Result<(), GitAuthError> {
     if log::STATIC_MAX_LEVEL != log::LevelFilter::Off {
         return Err(GitAuthError::LoggingUnsafe);
     }
     Ok(())
 }
 
-fn https_config() -> ureq::config::Config {
+pub(crate) fn https_config() -> ureq::config::Config {
     ureq::Agent::config_builder()
         .https_only(true)
         .proxy(None)
@@ -552,7 +552,7 @@ fn https_config() -> ureq::config::Config {
         .build()
 }
 
-fn unique_header<'a>(
+pub(crate) fn unique_header<'a>(
     headers: &'a ureq::http::HeaderMap,
     name: &'static str,
 ) -> Result<Option<&'a str>, GitAuthError> {
@@ -567,7 +567,7 @@ fn unique_header<'a>(
         .transpose()
 }
 
-fn sanitize_http_error(error: ureq::Error) -> GitAuthError {
+pub(crate) fn sanitize_http_error(error: ureq::Error) -> GitAuthError {
     match error {
         ureq::Error::BodyExceedsLimit(_) => GitAuthError::ResponseTooLarge,
         ureq::Error::TooManyRedirects | ureq::Error::RedirectFailed => GitAuthError::UnsafeResponse,
