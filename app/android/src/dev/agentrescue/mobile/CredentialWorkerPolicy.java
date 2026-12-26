@@ -1,6 +1,7 @@
 package dev.agentrescue.mobile;
 
 import java.util.Arrays;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -12,17 +13,18 @@ import java.util.concurrent.atomic.AtomicReference;
 final class CredentialWorkerPolicy {
     private static final int MAX_USERNAME_BYTES=39;
     private static final AtomicReference<Task> worker=new AtomicReference<>();
-    enum Purpose { REF_DISCOVERY, SHALLOW_TREE }
+    enum Purpose { REF_DISCOVERY, SHALLOW_TREE, NOTE_READ }
 
     /** Exact immutable target/purpose shown for review; no credential fields. */
     static final class Review {
         final long session,request;
-        final String owner,repo,branch,reviewedOid;
+        final String owner,repo,branch,reviewedOid,path,blobId;
         final Purpose purpose;
         private Review(long session,long request,String owner,String repo,Purpose purpose,
-                String branch,String reviewedOid){
+                String branch,String reviewedOid,String path,String blobId){
             this.session=session;this.request=request;this.owner=owner;this.repo=repo;
             this.purpose=purpose;this.branch=branch;this.reviewedOid=reviewedOid;
+            this.path=path;this.blobId=blobId;
         }
         /** Exact dedicated renderer contract: only two authenticated read purposes. */
         static Review fromRenderer(long session,long request,String owner,String repo,String branch,
@@ -40,12 +42,42 @@ final class CredentialWorkerPolicy {
         }
         static Review refs(long session,long request,String owner,String repo){
             if(!validTarget(session,request,owner,repo))return null;
-            return new Review(session,request,owner,repo,Purpose.REF_DISCOVERY,"","");
+            return new Review(session,request,owner,repo,Purpose.REF_DISCOVERY,"","","","");
         }
         static Review tree(long session,long request,String owner,String repo,String branch,String oid){
             if(!validTarget(session,request,owner,repo)||!validBranch(branch)||oid==null
-                    ||!oid.matches("[0-9a-f]{40}")||oid.matches("0{40}"))return null;
-            return new Review(session,request,owner,repo,Purpose.SHALLOW_TREE,branch,oid);
+                    ||!validOid(oid))return null;
+            return new Review(session,request,owner,repo,Purpose.SHALLOW_TREE,branch,oid,"","");
+        }
+        // Separate entry point; the legacy numeric purpose ABI cannot select a note.
+        static Review note(long session,long request,String owner,String repo,String branch,String oid,
+                String path,String blobId){
+            if(!validTarget(session,request,owner,repo)||!validBranch(branch)||!validOid(oid)
+                    ||!validOid(blobId)||!validMarkdownPath(path))return null;
+            return new Review(session,request,owner,repo,Purpose.NOTE_READ,branch,oid,path,blobId);
+        }
+        private static boolean validOid(String oid){
+            return oid!=null&&oid.matches("[0-9a-f]{40}")&&!oid.matches("0{40}");
+        }
+        // Same core label restrictions, no SAF depth policy and never a filesystem path.
+        private static boolean validMarkdownPath(String path){
+            if(path==null||path.length()>256||path.getBytes(StandardCharsets.UTF_8).length>256
+                    ||!path.endsWith(".md"))return false;
+            for(String part:path.split("/",-1)){
+                if(part.isEmpty()||part.startsWith(".")||edgeSpace(part.codePointAt(0))
+                        ||edgeSpace(part.codePointBefore(part.length())))return false;
+                for(int i=0;i<part.length();){
+                    int c=part.codePointAt(i);i+=Character.charCount(c);
+                    if(Character.isISOControl(c)||(c>=0xd800&&c<=0xdfff)
+                            ||"\\:[]|#?*<>\"".indexOf(c)>=0
+                            ||c==0x061c||c==0x200e||c==0x200f
+                            ||(c>=0x202a&&c<=0x202e)||(c>=0x2066&&c<=0x2069))return false;
+                }
+            }
+            return true;
+        }
+        private static boolean edgeSpace(int c){
+            return Character.isSpaceChar(c)||(c>=9&&c<=13)||c==0x85;
         }
         private static boolean validTarget(long session,long request,String owner,String repo){
             return session>0&&request>0&&component(owner)&&component(repo);

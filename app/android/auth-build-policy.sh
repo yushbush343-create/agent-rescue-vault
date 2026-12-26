@@ -23,13 +23,13 @@ apk_auth_git_write_java() {
         '}' > "$1"
 }
 
-# Require both exact JNI exports when opt-in, and neither in a default build.
+# Require exact authenticated read JNI exports when opt-in, none in default build.
 # nm output includes the symbol name as the final whitespace-delimited field.
 apk_auth_git_verify_symbols() {
     local enabled="$1" symbols="$2" names symbol present
     case "$enabled" in 0|1) ;; *) return 64 ;; esac
     names="$(awk 'NF {print $NF}' <<<"$symbols")"
-    for symbol in nativeFetchAuthenticatedGit nativeAuthenticatedGitResult; do
+    for symbol in nativeFetchAuthenticatedGit nativeFetchAuthenticatedGitNote nativeAuthenticatedGitResult; do
         present=0
         if grep -Fxq "Java_dev_agentrescue_mobile_RescueActivity_$symbol" <<<"$names"; then
             present=1

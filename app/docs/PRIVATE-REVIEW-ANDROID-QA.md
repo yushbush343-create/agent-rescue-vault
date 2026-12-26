@@ -138,3 +138,31 @@ provider access is required by these tests.
 Record actual results, font/display scaling, orientation, theme and
 TalkBack/keyboard settings. This host/SDK work does not certify the above
 Android behavior or authorize any actual write.
+
+## Credentialed exact note read (physical acceptance pending)
+
+Default builds must have no credentialed entry. In an explicitly opted-in
+build use only an owner-approved disposable authorized repository/read-only
+token entered directly into protected native fields. No real credential is
+needed for host tests and no write or push is authorized.
+
+1. After an explicitly reviewed shallow tree read, choose a Markdown entry.
+   Verify the new one-time review and masked entry both show the exact
+   repository, branch, commit, relative path and blob. New credentials are
+   required. Selecting another path or blob must never reuse the old request.
+2. Before entry, submit, during read, and after worker completion but before
+   result review, exercise Back, cancel, background, rotation and process
+   recreation. The entered fields must clear, no stale result may reappear,
+   and another worker cannot overlap a running read. Retry only from fresh
+   explicit review, with no automatic network access on recreation.
+3. At 200% font and TalkBack, use a long multiline dummy Markdown note,
+   Unicode and long unbroken text. The secure note review should wrap
+   exact inert body pages without link activation, clipping or focus traps.
+   Previous/Next review page must focus the current page heading rather
+   than a body line that resembles a page counter; all metadata and review
+   controls remain reachable. The private result must remain screenshot/
+   recent-task protected until a nonprivate replacement screen is drawn.
+4. Verify review completion does not imply import, persistence, GitSync
+   synchronization, commit or remote write. Leave/reopen and confirm
+   transient private note content never restores automatically. Record
+   actual behavior and failures; SDK compile/JVM checks are not this test.

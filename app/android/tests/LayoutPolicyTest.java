@@ -42,7 +42,7 @@ public class LayoutPolicyTest {
                 "Review authenticated access","Authenticated Git credential entry","Authenticated Git read",
                 "Review credentialed Git target","Review one-time Git read","One-time Git credential entry","Credentialed Git refs result",
                 "Credentialed Git tree result","Replacement commit details","Review offline replacement",
-                "Local replacement planned","Sync attempt journal","Review cancel planned attempt"};
+                "Local replacement planned","Sync attempt journal","Review cancel planned attempt","Credentialed Git note review","Credentialed Git note reviewed"};
         for(String title:privateScreens){
             if(!LayoutPolicy.secureWindow(title))throw new AssertionError("private screen unprotected: "+title);
             checked++;
@@ -105,6 +105,7 @@ public class LayoutPolicyTest {
                 {"Review local sync plan","Next review page","Previous review page","Review page 2 of 4","2"},
                 {"Credentialed Git refs result","Next branches","Previous branches","Branches page 2 of 4","1"},
                 {"Credentialed Git tree result","Next paths","Previous paths","Markdown paths page 3 of 6","2"},
+                {"Credentialed Git note review","Next review page","Previous review page","Review page 2 of 4","1"},
                 {"Review offline replacement","Next review page","Previous review page","Review page 2 of 4","2"},
                 {"Sync attempt journal","Next attempts","Previous attempts","Attempts page 2 of 5","1"}};
         for(String[] page:pages){

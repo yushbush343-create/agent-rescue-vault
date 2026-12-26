@@ -420,6 +420,8 @@ public final class RescueActivity extends Activity {
     // or String-valued credential route.
     private native boolean nativeFetchAuthenticatedGit(long session,long requestId,String owner,String repo,
             String branch,String reviewedOid,int purpose,byte[] username,byte[] token);
+    private native boolean nativeFetchAuthenticatedGitNote(long session,long requestId,String owner,String repo,
+            String branch,String reviewedOid,String path,String blobId,byte[] username,byte[] token);
     private native void nativeAuthenticatedGitResult(long session,long requestId,int status);
     private native void nativeDiscardAuthenticatedGitState(long session);
     private final CredentialWorkerPolicy credentialWorker=new CredentialWorkerPolicy();
@@ -659,14 +661,23 @@ public final class RescueActivity extends Activity {
             String reviewedOid,int purpose){
         // The default APK has neither this capability nor its native symbols.
         if(!AuthGitBuildConfig.ENABLED)return;
-        final long owner=session;
-        if(owner==0||isDestroyed()||requestId<=lastCredentialRequest)return;
+        mountCredentialFields(session,requestId,CredentialWorkerPolicy.Review.fromRenderer(
+                session,requestId,repoOwner,repo,branch,reviewedOid,purpose));
+    }
+
+    private void addNoteCredentialFields(long requestId,String repoOwner,String repo,String branch,
+            String reviewedOid,String path,String blobId){
+        if(!AuthGitBuildConfig.ENABLED)return;
+        mountCredentialFields(session,requestId,CredentialWorkerPolicy.Review.note(
+                session,requestId,repoOwner,repo,branch,reviewedOid,path,blobId));
+    }
+
+    private void mountCredentialFields(long owner,long requestId,CredentialWorkerPolicy.Review review){
+        if(!AuthGitBuildConfig.ENABLED||owner==0||session!=owner||isDestroyed()||requestId<=lastCredentialRequest)return;
         if(credentialReview!=null)cancelCredentialReview(credentialReview,0,false);
-        // A new reviewed attempt supersedes only a cleared or idle previous
+        // New reviewed requests can only supersede a cleared or idle previous
         // request. Even immediate failures are delivered asynchronously.
         lastCredentialRequest=requestId;
-        CredentialWorkerPolicy.Review review=CredentialWorkerPolicy.Review.fromRenderer(
-                owner,requestId,repoOwner,repo,branch,reviewedOid,purpose);
         if(review==null||content==null||storageWorkPending()||networkWorkPending()
                 ||!PublicTreeGate.reserveNetwork(review)){
             postAuthenticatedStatus(owner,requestId,2);return;
@@ -685,7 +696,12 @@ public final class RescueActivity extends Activity {
             LinearLayout panel=vertical();
             credentialPanel=panel;
             panel.addView(label("One-time GitHub read · "+review.owner+"/"+review.repo,16,foreground,true));
-            if(review.purpose==CredentialWorkerPolicy.Purpose.SHALLOW_TREE){
+            if(review.purpose==CredentialWorkerPolicy.Purpose.NOTE_READ){
+                panel.addView(label("Purpose: read only the exact reviewed Markdown note.",14,secondary,false));
+                panel.addView(label("Reviewed branch: "+review.branch+" · "+review.reviewedOid,14,secondary,false));
+                panel.addView(label("Reviewed path: "+review.path,14,secondary,false));
+                panel.addView(label("Reviewed blob: "+review.blobId,14,secondary,false));
+            }else if(review.purpose==CredentialWorkerPolicy.Purpose.SHALLOW_TREE){
                 panel.addView(label("Purpose: read-only shallow tree inspection.",14,secondary,false));
                 panel.addView(label("Reviewed branch: "+review.branch+" · "+review.reviewedOid,14,secondary,false));
             }else panel.addView(label("Purpose: read repository references only.",14,secondary,false));
@@ -763,7 +779,10 @@ public final class RescueActivity extends Activity {
                 task.run(new CredentialWorkerPolicy.Operation(){
                     @Override public boolean run(CredentialWorkerPolicy.Review exact,byte[] username,byte[] token){
                         RescueActivity live=activity.get();
-                        if(live==null)return false;
+                        if(!AuthGitBuildConfig.ENABLED||live==null)return false;
+                        if(exact.purpose==CredentialWorkerPolicy.Purpose.NOTE_READ)
+                            return live.nativeFetchAuthenticatedGitNote(exact.session,exact.request,exact.owner,
+                                    exact.repo,exact.branch,exact.reviewedOid,exact.path,exact.blobId,username,token);
                         int purpose=exact.wirePurpose();
                         return live.nativeFetchAuthenticatedGit(exact.session,exact.request,exact.owner,exact.repo,
                                 exact.branch,exact.reviewedOid,purpose,username,token);

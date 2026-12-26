@@ -216,6 +216,44 @@ public final class CredentialWorkerPolicyTest {
         CredentialWorkerPolicy.Task freshTask=sequence.submit(freshTree,USER,TOKEN);
         freshTask.run((r,u,t)->r.wirePurpose()==2);
         ok(sequence.complete(freshTask,3,13)==1);
+        // Note reads are a dedicated exact-source route, never purpose 3 on the old ABI.
+        String oid="a".repeat(40),blob="b".repeat(40),path="Plans/Unicode é.md";
+        CredentialWorkerPolicy.Review note=CredentialWorkerPolicy.Review.note(3,14,"Owner","repo","main",oid,path,blob);
+        ok(note!=null&&note.purpose==CredentialWorkerPolicy.Purpose.NOTE_READ&&note.path.equals(path)&&note.blobId.equals(blob));
+        try {note.wirePurpose();throw new AssertionError("note on legacy purpose ABI");}
+        catch(IllegalStateException expected){checked++;}
+        for(String badPath:new String[]{null,"","/a.md","a//b.md","../a.md",".hidden/a.md","a.md/"," a.md","a.md ","a.MD","x:"+path,"a\\b.md","a\n.md","a\u202e.md","a\ud800.md","é".repeat(127)+".md"})
+            ok(CredentialWorkerPolicy.Review.note(3,14,"Owner","repo","main",oid,badPath,blob)==null);
+        for(String badBlob:new String[]{null,"","B".repeat(40),"0".repeat(40),"b".repeat(39),"b".repeat(41)})
+            ok(CredentialWorkerPolicy.Review.note(3,14,"Owner","repo","main",oid,path,badBlob)==null);
+        ok(CredentialWorkerPolicy.Review.note(3,14,"Owner","repo","main","0".repeat(40),path,blob)==null);
+        ok(CredentialWorkerPolicy.Review.note(3,14,"Owner","repo","main",oid,"x".repeat(253)+".md",blob)!=null);
+        ok(sequence.begin(note));
+        ok(sequence.submit(freshTree,USER,TOKEN)==null);
+        ok(sequence.submit(CredentialWorkerPolicy.Review.note(3,14,"Owner","repo","main",oid,"Other.md",blob),USER,TOKEN)==null);
+        ok(sequence.submit(CredentialWorkerPolicy.Review.note(3,14,"Owner","repo","main",oid,path,oid),USER,TOKEN)==null);
+        CredentialWorkerPolicy.Task noteTask=sequence.submit(note,USER,TOKEN);
+        ok(noteTask!=null);
+        noteTask.run((r,u,t)->{
+            captured[0]=u;captured[1]=t;
+            return r==note&&r.owner.equals("Owner")&&r.repo.equals("repo")&&r.branch.equals("main")
+                    &&r.reviewedOid.equals(oid)&&r.path.equals(path)&&r.blobId.equals(blob);
+        });
+        ok(zero(captured[0])&&zero(captured[1]));
+        sequence.discard(note);ok(sequence.complete(noteTask,3,14)==0&&!sequence.begin(note));
+        CredentialWorkerPolicy.Review freshNote=CredentialWorkerPolicy.Review.note(3,15,"Owner","repo","main",oid,path,blob);
+        ok(sequence.begin(freshNote));sequence.discard(note);ok(sequence.busy());
+        CredentialWorkerPolicy.Task freshNoteTask=sequence.submit(freshNote,USER,TOKEN);
+        freshNoteTask.run((r,u,t)->r==freshNote);
+        ok(sequence.complete(freshNoteTask,3,15)==1);
+        Method noteFields=activity.getDeclaredMethod("addNoteCredentialFields",long.class,String.class,String.class,
+                String.class,String.class,String.class,String.class);
+        ok(Modifier.isPrivate(noteFields.getModifiers())&&!Modifier.isNative(noteFields.getModifiers())
+                &&noteFields.getReturnType()==void.class);
+        Method noteAbi=activity.getDeclaredMethod("nativeFetchAuthenticatedGitNote",long.class,long.class,
+                String.class,String.class,String.class,String.class,String.class,String.class,byte[].class,byte[].class);
+        ok(Modifier.isPrivate(noteAbi.getModifiers())&&Modifier.isNative(noteAbi.getModifiers())
+                &&noteAbi.getReturnType()==boolean.class);
         System.out.println("Credential worker policy: "+checked+" cases passed");
     }
 }

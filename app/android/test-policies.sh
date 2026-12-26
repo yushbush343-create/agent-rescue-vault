@@ -40,23 +40,25 @@ mapfile -d '' JAVA_SOURCES < <(find "$HERE/src" -type f -name '*.java' -print0 |
 test -f "$STAGE/bridge/dev/agentrescue/mobile/RescueActivity.class"
 echo "Android Java bridge compiled against supplied SDK jar (API 35 expected)."
 credential_entry_code() {
-    "${JAVAP[@]}" -c -p -classpath "$1" dev.agentrescue.mobile.RescueActivity | awk '
-        /^  private void addCredentialFields\(/ { capture=1; next }
+    "${JAVAP[@]}" -c -p -classpath "$1" dev.agentrescue.mobile.RescueActivity | awk -v method="$2" '
+        index($0,"  private void "method"(")==1 { capture=1; next }
         capture && /^  [^ ]/ { capture=0 }
         capture && /^[[:space:]]+[0-9]+:/ { sub(/^[[:space:]]+/,""); print }
     '
 }
-off_code="$(credential_entry_code "$STAGE/bridge")"
-if [[ "$off_code" != "0: return" ]]; then
-    echo "Default Java artifact unexpectedly exposes credential-entry code." >&2
-    exit 65
-fi
-echo "Default credential-entry method bytecode is a no-op."
+for method in addCredentialFields addNoteCredentialFields mountCredentialFields; do
+    off_code="$(credential_entry_code "$STAGE/bridge" "$method")"
+    if [[ "$off_code" != "0: return" ]]; then
+        echo "Default Java artifact unexpectedly exposes credential-entry code: $method" >&2
+        exit 65
+    fi
+done
+echo "Default refs/tree/note credential-entry methods and common mount bytecode are no-ops."
 
 # Explicit inventory keeps omitted or renamed tests from silently disappearing.
 # Minimum case counts are an additional regression guard; adding cases is fine.
 HARNESS=(LayoutPolicyTest MotionPolicyTest PublicTreeGateTest VaultImportGateTest VaultTreePolicyTest MarkdownExportPolicyTest CredentialEntryPolicyTest VaultAssociationPolicyTest CredentialWorkerPolicyTest PrivateDraftInputPolicyTest)
-MINIMUM=(127 49 46 39 44 47 47 67 104 43)
+MINIMUM=(130 49 46 39 44 47 47 67 142 43)
 SOURCES=()
 for name in "${HARNESS[@]}"; do
     test -f "$HERE/tests/$name.java"
@@ -100,13 +102,18 @@ apk_auth_git_write_java "$STAGE/AuthGitBuildConfig.java"
 mapfile -d '' AUTH_SOURCES < <(find "$HERE/src" -type f -name '*.java' ! -name AuthGitBuildConfig.java -print0 | sort -z)
 AUTH_SOURCES+=("$STAGE/AuthGitBuildConfig.java")
 "${JAVAC[@]}" -encoding UTF-8 -source 8 -target 8 -bootclasspath "$ANDROID_JAR"     -d "$STAGE/auth-bridge" "${AUTH_SOURCES[@]}"
-on_code="$(credential_entry_code "$STAGE/auth-bridge")"
-if ! grep -Fq 'SecureCredentialFields.configure' <<<"$on_code" \
-        || ! grep -Fq 'CredentialWorkerPolicy$Review.fromRenderer' <<<"$on_code"; then
+on_code="$(credential_entry_code "$STAGE/auth-bridge" addCredentialFields)"
+note_code="$(credential_entry_code "$STAGE/auth-bridge" addNoteCredentialFields)"
+mount_code="$(credential_entry_code "$STAGE/auth-bridge" mountCredentialFields)"
+if ! grep -Fq 'SecureCredentialFields.configure' <<<"$mount_code" \
+        || ! grep -Fq 'CredentialWorkerPolicy$Review.fromRenderer' <<<"$on_code" \
+        || ! grep -Fq 'CredentialWorkerPolicy$Review.note' <<<"$note_code" \
+        || ! grep -Fq 'mountCredentialFields' <<<"$on_code" \
+        || ! grep -Fq 'mountCredentialFields' <<<"$note_code"; then
     echo "Opt-in Java artifact missing dedicated credential-entry path or typed source/purpose contract." >&2
     exit 65
 fi
-printf 'Opt-in Android Java bridge compiled; repeating credential ABI, refs/tree source contract, and worker ownership policy with enabled flag.\n'
+printf 'Opt-in Android Java bridge compiled; repeating credential ABI, refs/tree/note source contract, and worker ownership policy with enabled flag.\n'
 java -Dagentrescue.auth.expected=true -cp "$STAGE/tests:$STAGE/auth-bridge:$ANDROID_JAR" \
     dev.agentrescue.mobile.CredentialWorkerPolicyTest
 bash "$HERE/test-auth-build-policy.sh"

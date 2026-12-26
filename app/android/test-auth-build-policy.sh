@@ -19,7 +19,8 @@ off='0000 T Java_dev_agentrescue_mobile_RescueActivity_nativeCreate'
 fetch='0001 T Java_dev_agentrescue_mobile_RescueActivity_nativeFetchAuthenticatedGit'
 result='0002 T Java_dev_agentrescue_mobile_RescueActivity_nativeAuthenticatedGitResult'
 discard='0003 T Java_dev_agentrescue_mobile_RescueActivity_nativeDiscardAuthenticatedGitState'
-both="$off"$'\n'"$fetch"$'\n'"$result"$'\n'"$discard"
+note='0004 T Java_dev_agentrescue_mobile_RescueActivity_nativeFetchAuthenticatedGitNote'
+both="$off"$'\n'"$fetch"$'\n'"$result"$'\n'"$discard"$'\n'"$note"
 apk_auth_git_verify_symbols 0 "$off"; count=$((count+1))
 apk_auth_git_verify_symbols 0 "$off"$'\n'"$discard"; count=$((count+1))
 apk_auth_git_verify_symbols 1 "$both"; count=$((count+1))
@@ -30,4 +31,7 @@ if apk_auth_git_verify_symbols 1 "$fetch"$'\n'"$result" 2>/dev/null; then exit 1
 if apk_auth_git_verify_symbols 1 "$fetch"$'\n'"${result}Extra" 2>/dev/null; then exit 1; fi; count=$((count+1))
 if apk_auth_git_verify_symbols 0 "$result" 2>/dev/null; then exit 1; fi; count=$((count+1))
 if apk_auth_git_verify_symbols 2 "$both" 2>/dev/null; then exit 1; fi; count=$((count+1))
+if apk_auth_git_verify_symbols 1 "$off"$'\n'"$fetch"$'\n'"$result"$'\n'"$discard" 2>/dev/null; then exit 1; fi; count=$((count+1))
+if apk_auth_git_verify_symbols 0 "$note" 2>/dev/null; then exit 1; fi; count=$((count+1))
+if apk_auth_git_verify_symbols 1 "$off"$'\n'"$fetch"$'\n'"$result"$'\n'"$note" 2>/dev/null; then exit 1; fi; count=$((count+1))
 printf 'Authenticated Git build policy: %d cases passed\n' "$count"

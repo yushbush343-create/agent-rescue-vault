@@ -290,3 +290,34 @@ data is separate. Exact review bodies remain inert paged text, not editable
 input. Offline planned/receipt/history screens disable motion/confirmation
 pulses and navigate to the current page counter on explicit paging controls.
 No local planned state is evidence of committed or synchronized remote data.
+
+## QA27 wave 7: separate exact credentialed Markdown read
+
+The dedicated opt-in `addNoteCredentialFields(requestId, owner, repo, branch,
+reviewedOid, path, blobId)` renderer requires a new Rust-reviewed request.
+The immutable Java review binds both the approved commit and the exact
+Markdown path and blob SHA-1. Java checks the bounded UTF-8 relative label,
+rejecting invalid controls, surrogate code units, hidden/empty path
+components, and invalid/zero object IDs without resolving any filesystem
+path. Rust remains authoritative for repository, branch, path, blob and
+bytes verification.
+
+A dedicated worker JNI `nativeFetchAuthenticatedGitNote(session, requestId,
+owner, repo, branch, reviewedOid, path, blobId, usernameBytes, tokenBytes)`
+returns a boolean only; the Rust result registry retains the typed candidate.
+The Java status callback remains `nativeAuthenticatedGitResult(session,
+requestId,status)`. Legacy numeric purpose 1/2 still cannot select a note
+or a write. Both entry routes use the same secure masked fields, exact
+one-shot task identity and process-wide network reservation. Leaving clears
+entry and invalidates pending/completed results; a running worker keeps its
+reservation until completion and cannot deliver a stale result. No
+credential is stored or reused. Java receives no raw note body through
+this worker callback; only the reviewed Rust-rendered private page is
+displayed. The private note review and reviewed result have FLAG_SECURE;
+role-1 page metadata (never role-6 body text) anchors navigation.
+
+Both default renderer entry methods and shared mount compile to immediate
+return, and the package gate rejects either auth fetch symbol in the
+default build while requiring both in an enabled build. This is an explicit
+read-only preview; no receive-pack/write credential route, real account,
+network verification, persistence claim, or physical-device result.

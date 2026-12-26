@@ -38,6 +38,7 @@ final class LayoutPolicy {
             case "Sync plan history": case "Review authenticated access": case "Authenticated Git credential entry":
             case "Authenticated Git read": case "Review credentialed Git target":
             case "Review one-time Git read": case "One-time Git credential entry": case "Credentialed Git refs result":
+            case "Credentialed Git note review": case "Credentialed Git note reviewed":
             case "Credentialed Git tree result": case "Replacement commit details":
             case "Review offline replacement": case "Local replacement planned": case "Sync attempt journal":
             case "Review cancel planned attempt":
@@ -69,12 +70,12 @@ final class LayoutPolicy {
                 ||"Review downloaded Git note".equals(title)||"Read note".equals(title)
                 ||"Context preparation history".equals(title)||"Review private note export".equals(title)
                 ||"Review local sync plan".equals(title)||"Credentialed Git refs result".equals(title)
-                ||"Credentialed Git tree result".equals(title)||"Review offline replacement".equals(title)
+                ||"Credentialed Git tree result".equals(title)||"Credentialed Git note review".equals(title)||"Review offline replacement".equals(title)
                 ||"Sync attempt journal".equals(title);
     }
     static boolean reviewPageButton(String screen,String button) {
         if("Review exact context".equals(screen)||"Review vault source".equals(screen)||"Review local sync plan".equals(screen)
-                ||"Review offline replacement".equals(screen))
+                ||"Review offline replacement".equals(screen)||"Credentialed Git note review".equals(screen))
             return "Next review page".equals(button)||"Previous review page".equals(button);
         if("Review downloaded Git note".equals(screen))
             return "Next note page".equals(button)||"Previous note page".equals(button);
@@ -112,6 +113,8 @@ final class LayoutPolicy {
         // Exact role 1/2 only: body role 6 never becomes a navigation anchor.
         if("Review offline replacement".equals(screen))
             return (role==1||role==2)&&text.matches("Review page [1-9][0-9]* of [1-9][0-9]*");
+        if("Credentialed Git note review".equals(screen))
+            return role==1&&text.matches("Review page [1-9][0-9]* of [1-9][0-9]*");
         if("Sync attempt journal".equals(screen))
             return (role==1||role==2)&&text.matches("Attempts page [1-9][0-9]* of [1-9][0-9]*");
         return false;
