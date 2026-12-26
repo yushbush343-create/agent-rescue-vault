@@ -19,6 +19,8 @@ pub struct LibraryNote {
     pub body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_ids: Vec<String>,
 }
 #[derive(Clone, PartialEq, Eq)]
 pub struct NoteSummary {
@@ -26,6 +28,7 @@ pub struct NoteSummary {
     pub title: String,
     pub byte_count: usize,
     pub source_path: Option<String>,
+    pub project_ids: Vec<String>,
 }
 impl LibraryNote {
     pub fn summary(&self) -> NoteSummary {
@@ -49,6 +52,7 @@ impl LibraryNote {
             title,
             byte_count: self.body.len(),
             source_path: self.source_path.clone(),
+            project_ids: self.project_ids.clone(),
         }
     }
 }
@@ -100,6 +104,14 @@ impl Snapshot {
             validate_body(&n.body)?;
             if let Some(path) = &n.source_path {
                 validate_source_path(path)?;
+            }
+            if n.project_ids.len() > 16 || n.project_ids.windows(2).any(|pair| pair[0] >= pair[1]) {
+                return Err(RescueError::Invalid(
+                    "memory project link quota or ordering",
+                ));
+            }
+            for id in &n.project_ids {
+                crate::validate_id(id)?;
             }
             if n.id <= last || n.id >= self.next_id {
                 return Err(RescueError::Invalid("memory note ID"));
@@ -220,9 +232,50 @@ impl MemoryLibrary {
             id,
             body: body.into(),
             source_path: source_path.map(str::to_owned),
+            project_ids: Vec::new(),
         });
         self.save(&root, &s)?;
         Ok((id, true))
+    }
+    /// Associate a private copy with a project identifier, not a file path.
+    /// Caller must verify project existence; expected state prevents stale toggles.
+    pub fn set_project_link(
+        &self,
+        note_id: u64,
+        project_id: &str,
+        expected: bool,
+        desired: bool,
+    ) -> Result<()> {
+        crate::validate_id(project_id)?;
+        let root = self.checked_root()?;
+        let _lock = self.lock(&root)?;
+        let mut snapshot = self.load(&root)?;
+        let note = snapshot
+            .notes
+            .iter_mut()
+            .find(|n| n.id == note_id)
+            .ok_or(RescueError::Invalid("unknown memory note"))?;
+        let position = note
+            .project_ids
+            .binary_search_by(|id| id.as_str().cmp(project_id));
+        if position.is_ok() != expected {
+            return Err(RescueError::Invalid("project link changed; reopen note"));
+        }
+        if expected == desired {
+            return Ok(());
+        }
+        match position {
+            Ok(i) => {
+                note.project_ids.remove(i);
+            }
+            Err(i) => {
+                if note.project_ids.len() >= 16 {
+                    return Err(RescueError::Invalid("note project link limit"));
+                }
+                note.project_ids.insert(i, project_id.to_owned());
+            }
+        }
+        self.save(&root, &snapshot)
     }
     pub fn list(&self) -> Result<Vec<NoteSummary>> {
         let root = self.checked_root()?;
@@ -604,6 +657,43 @@ mod tests {
         );
         let huge = "a\n".repeat(32768);
         assert!(compare_bodies(&huge, &huge).exact_equal);
+    }
+    #[test]
+    fn project_link_quota_rejects_overflow_without_mutating_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let lib = MemoryLibrary::new(root.path());
+        let note = lib.import(b"Keep private").unwrap().0;
+        for n in 0..16 {
+            lib.set_project_link(note, &format!("p{n:02}"), false, true)
+                .unwrap();
+        }
+        let before = std::fs::read(root.path().join(SNAPSHOT)).unwrap();
+        assert!(lib.set_project_link(note, "p16", false, true).is_err());
+        assert_eq!(std::fs::read(root.path().join(SNAPSHOT)).unwrap(), before);
+        assert_eq!(lib.get(note).unwrap().project_ids.len(), 16);
+    }
+    #[test]
+    fn project_note_links_are_private_stable_and_stale_safe() {
+        let root = tempfile::tempdir().unwrap();
+        let lib = MemoryLibrary::new(root.path());
+        let a = lib.import(b"# First").unwrap().0;
+        let b = lib.import(b"# Second").unwrap().0;
+        lib.set_project_link(a, "project-a", false, true).unwrap();
+        lib.set_project_link(a, "project-b", false, true).unwrap();
+        lib.set_project_link(b, "project-b", false, true).unwrap();
+        assert!(lib.set_project_link(a, "project-a", false, true).is_err());
+        assert!(lib.set_project_link(a, "../escape", false, true).is_err());
+        let lib = MemoryLibrary::new(root.path());
+        assert_eq!(
+            lib.get(a).unwrap().project_ids,
+            vec!["project-a", "project-b"]
+        );
+        lib.set_project_link(a, "project-a", true, false).unwrap();
+        assert_eq!(lib.get(a).unwrap().project_ids, vec!["project-b"]);
+        assert_eq!(lib.get(b).unwrap().body, "# Second");
+        assert!(!root.path().join("project-a").exists());
+        lib.remove(a).unwrap();
+        assert!(lib.set_project_link(a, "project-b", true, false).is_err());
     }
     #[test]
     fn legacy_library_reopens_and_imported_paths_remain_metadata_only() {

@@ -41,6 +41,9 @@ enum Command {
     OpenProject(String),
     SearchHistory,
     SearchNotes,
+    ProjectNotes,
+    AllNotes,
+    SetProjectLink(u64, String, bool),
     ClearNotesSearch,
     NotesPage(usize),
     OpenNote(u64),
@@ -219,6 +222,7 @@ struct Controller {
     checkpoint_revisions: Vec<u64>,
     history_query: String,
     notes_query: String,
+    project_notes_filter: Option<String>,
     notes_page: usize,
     note_page: usize,
     relationship_page: usize,
@@ -285,6 +289,7 @@ impl Controller {
             checkpoint_revisions: Vec::new(),
             history_query: String::new(),
             notes_query: String::new(),
+            project_notes_filter: None,
             notes_page: 0,
             note_page: 0,
             relationship_page: 0,
@@ -429,6 +434,7 @@ impl Controller {
             self.git_page = 0;
         }
         if screen == Screen::Memory {
+            self.project_notes_filter = None;
             self.ui.refresh();
         }
         if screen == Screen::Notes {
@@ -558,7 +564,10 @@ impl Controller {
             library.search(&self.notes_query)
         };
         match result {
-            Ok(notes) => {
+            Ok(mut notes) => {
+                if let Some(project) = &self.project_notes_filter {
+                    notes.retain(|note| note.project_ids.contains(project));
+                }
                 self.notes = notes;
                 self.notes_error = false;
                 self.notes_page = self.notes_page.min(self.notes.len().div_ceil(6).max(1) - 1);
@@ -852,15 +861,65 @@ impl Controller {
                 self.refresh_relationships()?;
                 self.screen = Screen::Relationships;
             }
+            Command::ProjectNotes => {
+                if !matches!(self.screen, Screen::Memory | Screen::Notes) {
+                    return Err(rescue_core::RescueError::Invalid("open Memory first"));
+                }
+                let id = self.project()?.id().to_owned();
+                self.store()?.load(&id)?;
+                self.project_notes_filter = Some(id);
+                self.notes_query.clear();
+                self.notes_page = 0;
+                self.choose_screen(Screen::Notes);
+            }
+            Command::AllNotes => {
+                if self.screen != Screen::Notes {
+                    return Err(rescue_core::RescueError::Invalid("notes closed"));
+                }
+                self.project_notes_filter = None;
+                self.notes_query.clear();
+                self.notes_page = 0;
+                self.refresh_notes();
+            }
+            Command::SetProjectLink(id, project, expected) => {
+                if self.screen != Screen::Note
+                    || self.project()?.id() != project
+                    || !self.selected_note.as_ref().is_some_and(|n| n.id == id)
+                {
+                    return Err(rescue_core::RescueError::Invalid("note or project changed"));
+                }
+                self.store()?.load(&project)?;
+                self.memory_library()
+                    .set_project_link(id, &project, expected, !expected)?;
+                self.selected_note = Some(self.memory_library().get(id)?);
+                self.notes_notice = if expected {
+                    "Project association removed.".into()
+                } else {
+                    "Note associated with current project.".into()
+                };
+            }
             Command::OpenNote(id) => {
                 if self.screen != Screen::Notes {
                     return Err(rescue_core::RescueError::Invalid("notes closed"));
                 }
-                self.selected_note = Some(
-                    self.memory_library()
-                        .get(id)
-                        .map_err(|_| rescue_core::RescueError::Invalid("note unavailable"))?,
-                );
+                if self.project_notes_filter.is_some() && !self.notes.iter().any(|n| n.id == id) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "note not in project list",
+                    ));
+                }
+                let note = self
+                    .memory_library()
+                    .get(id)
+                    .map_err(|_| rescue_core::RescueError::Invalid("note unavailable"))?;
+                if let Some(project) = &self.project_notes_filter
+                    && !note.project_ids.contains(project)
+                {
+                    self.refresh_notes();
+                    return Err(rescue_core::RescueError::Invalid(
+                        "project association changed",
+                    ));
+                }
+                self.selected_note = Some(note);
                 self.note_page = 0;
                 self.note_stack.clear();
                 self.screen = Screen::Note;
@@ -1568,7 +1627,11 @@ impl Controller {
             }
             Screen::Notes => {
                 p.widgets.push(Widget::FocusRow(
-                    "Private note library".into(),
+                    if self.project_notes_filter.is_some() {
+                        "Project notes".into()
+                    } else {
+                        "Private note library".into()
+                    },
                     "Copies on this device · available across local projects".into(),
                     "Offline".into(),
                 ));
@@ -1580,11 +1643,19 @@ impl Controller {
                     p.secondary("Waiting for selected document. Cancel in the picker with Android Back; if the provider stalls, reopen the app and check copied notes.");
                     return p;
                 }
-                p.button("Import Markdown note", Command::BeginImport);
-                p.button(
-                    "Import with vault path label",
-                    Command::Screen(Screen::ImportPath),
-                );
+                if self.project_notes_filter.is_some() {
+                    p.secondary("Only private copies explicitly associated with this project. No agent or remote sharing.");
+                    p.button("Show all imported notes", Command::AllNotes);
+                } else {
+                    p.button("Import Markdown note", Command::BeginImport);
+                    p.button(
+                        "Import with vault path label",
+                        Command::Screen(Screen::ImportPath),
+                    );
+                    if self.ui.project.is_some() {
+                        p.button("Show current project notes", Command::ProjectNotes);
+                    }
+                }
                 if self.notes_error {
                     p.error("Private note storage unavailable; existing data was not reset.");
                     p.button("Retry", Command::Screen(Screen::Notes));
@@ -1598,7 +1669,11 @@ impl Controller {
                     let page = self.notes_page.min(pages - 1);
                     if self.notes.is_empty() {
                         p.empty(if self.notes_query.is_empty() {
-                            "No copied notes yet"
+                            if self.project_notes_filter.is_some() {
+                                "No associated notes yet"
+                            } else {
+                                "No copied notes yet"
+                            }
                         } else {
                             "No matching notes"
                         });
@@ -1798,6 +1873,22 @@ impl Controller {
                     if let Some(path) = &n.source_path {
                         p.secondary(format!("User-entered vault path: {path}"));
                     }
+                    if let Some(project) = &self.ui.project {
+                        let linked = n.project_ids.iter().any(|id| id == project.id());
+                        p.secondary(if linked {
+                            "Associated with current project. Private on this device."
+                        } else {
+                            "Not associated with current project."
+                        });
+                        p.button(
+                            if linked {
+                                "Remove project association"
+                            } else {
+                                "Associate with current project"
+                            },
+                            Command::SetProjectLink(n.id, project.id().to_owned(), linked),
+                        );
+                    }
                     p.row(
                         "Compare private copies",
                         "Choose another imported note",
@@ -1864,6 +1955,12 @@ impl Controller {
                     "Read private copies of selected documents",
                     "Open",
                     Command::Screen(Screen::Notes),
+                );
+                p.row(
+                    "Project notes",
+                    "Read notes explicitly linked to this workspace",
+                    "Open",
+                    Command::ProjectNotes,
                 );
                 p.row(
                     "Git conflict snapshot",
@@ -3265,6 +3362,54 @@ mod jni_bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn project_notes_are_explicitly_linked_and_filtered() {
+        let root = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(root.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Workshop");
+        let project = c.project().unwrap().id().to_owned();
+        let a = c.memory_library().import(b"# First").unwrap().0;
+        let b = c.memory_library().import(b"# Second").unwrap().0;
+        command(&mut c, Command::Screen(Screen::Memory), "");
+        command(&mut c, Command::Screen(Screen::Notes), "");
+        command(&mut c, Command::OpenNote(a), "");
+        command(
+            &mut c,
+            Command::SetProjectLink(a, project.clone(), false),
+            "",
+        );
+        assert!(
+            c.selected_note
+                .as_ref()
+                .unwrap()
+                .project_ids
+                .contains(&project)
+        );
+        command(&mut c, Command::Screen(Screen::Memory), "");
+        command(&mut c, Command::ProjectNotes, "");
+        assert_eq!(c.notes.iter().map(|n| n.id).collect::<Vec<_>>(), vec![a]);
+        c.execute(Command::OpenNote(b), "".into());
+        assert!(!c.error.is_empty());
+        command(&mut c, Command::OpenNote(a), "");
+        command(&mut c, Command::SetProjectLink(a, project, true), "");
+        command(&mut c, Command::Screen(Screen::Notes), "");
+        assert!(c.notes.is_empty());
+        command(&mut c, Command::AllNotes, "");
+        assert_eq!(c.notes.len(), 2);
+        let project = c.project().unwrap().id().to_owned();
+        c.memory_library()
+            .set_project_link(a, &project, false, true)
+            .unwrap();
+        command(&mut c, Command::ProjectNotes, "");
+        assert!(format!("{:?}", c.presentation().widgets).contains("Show all imported notes"));
+        c.memory_library()
+            .set_project_link(a, &project, true, false)
+            .unwrap();
+        c.execute(Command::OpenNote(a), "".into());
+        assert!(c.error.contains("association changed"));
+        assert!(c.notes.is_empty());
+    }
     #[test]
     fn path_import_requires_valid_manual_label_and_clears_cancelled_selection() {
         let tmp = tempfile::tempdir().unwrap();

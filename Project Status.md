@@ -296,3 +296,18 @@ currently separate. No credentials added or new account needed.
   SHA256 8e1eab55df13f2162eda28acdb5512b26439d5a99248b749c1227caff5ac66ad.
 - Original vault identity not automatically verified; live Git sync,
   conflict resolution, shared agent memory and physical Android remain open.
+
+## QA23 — project-associated private notes
+- Explicit association of private copies with validated current project IDs.
+  Association is metadata, not filesystem or network access; unlinks do not
+  delete notes. A note can belong to up to 16 projects; locked optimistic
+  state check prevents stale attach/detach, IDs are bounded and sorted.
+- Memory → Project notes lists only associated copies; search is filtered
+  and stale association removal checked before opening. All notes remain
+  accessible explicitly, including links from other copied notes. Legacy
+  snapshots reopen with no associations. No real agent sharing.
+- 165 Rust passing tests, 90 JVM policy checks, host/ARM64 Clippy, fmt and
+  signed ARM64 APK verification passed. QA23 updates QA21–22 package/key,
+  23/0.1.22 SHA256 5ea4d3b50d21445a2a335954be88f45b88ff3224c5c2169ce493800f9c6445bb.
+- Original source-vault identity, Git transport and actual physical Android
+  picker/accessibility/live Obsidian acceptance remain open.

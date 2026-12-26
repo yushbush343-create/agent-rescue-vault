@@ -86,3 +86,8 @@ e.g. `Plans/Guide.md`. Labels are local metadata, not verified source paths.
 `[[Plans/Guide]]` and `[[Plans/Guide.md]]` resolve only exact label matches;
 unqualified links consider headings and labelled filenames. Different revisions
 of the same label remain separate and resolve ambiguously until one is removed.
+
+QA23: within a selected project, open a copied note and explicitly associate
+or unlink it. Memory → Project notes shows associated notes only; this is
+private local organization, not agent sharing. Unlinking leaves the note body
+unchanged. No source or Git repository is edited.

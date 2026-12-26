@@ -157,3 +157,13 @@
   and v2/v3 signature checks. SHA256
   8e1eab55df13f2162eda28acdb5512b26439d5a99248b749c1227caff5ac66ad.
 - No device or actual-vault identity verification, no sync or source file writes.
+
+## QA23 — project-associated private notes
+- 165 Rust tests + 90 JVM checks passed; no skipped or failed cases, fmt,
+  host/ARM64 Clippy pass. Added bounded project links, persistent associations,
+  stale updates, invalid IDs, atomic quota refusal, note filtering and removal
+  while another local action changes the association.
+- Signed ARM64 APK, version 23/0.1.22, QA21–22 signing identity retained.
+  Package, JNI, ELF/ZIP alignment, v2/v3 signature verified.
+  SHA256 5ea4d3b50d21445a2a335954be88f45b88ff3224c5c2169ce493800f9c6445bb.
+- No physical Android, real agent sharing or live sync verified.
