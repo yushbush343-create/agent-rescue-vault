@@ -77,3 +77,26 @@ and [Android accessibility testing for Views](https://developer.android.com/guid
   page boundary including escaped directional controls and ensure the picker,
   focus, scroll and cancellation remain usable. Host policy checks cannot
   establish these Android runtime outcomes.
+
+## QA27 follow-up: local review and opt-in authenticated read
+- Select a disposable provider-relative note, link it to a project, and
+  explicitly associate its observed vault root with a reviewed historical
+  Git snapshot. Reopen to inspect the assertion. A different provider root,
+  project, exact-case path or branch tip must not reuse the review.
+- Select up to eight private project-linked copies, inspect their exact
+  local/snapshot comparison classifications, and confirm the metadata-only
+  receipt. Change a link or remove/reimport a selected copy before confirm:
+  the stale review must refuse. No transfer or source modification.
+- For a future enabled authenticated-read preview, use a disposable test
+  repository and a user-created repository-scoped read-only token. Enter it
+  only in the dedicated masked native field; never paste it into chat,
+  a note, the repository label, the clipboard history, or exported logs.
+  Inspect the exact owner/repository and purpose before submitting. On slow
+  network, cancel, rotate, background, reopen and try a fresh explicitly
+  reviewed request. Verify that a discarded result never appears on another
+  screen. A token rejection, rate limit, TLS error or cancellation must not
+  retry, fall back to anonymous access or report a connected account.
+- If examining a reviewed replacement draft, use a disposable note and
+  compare its exact original and proposed content. An offline write intent
+  or a successful local bare-repository rehearsal is not evidence of a
+  remote push. Never test with real private notes or credentials in Git.
