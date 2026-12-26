@@ -31,6 +31,63 @@ public class LayoutPolicyTest {
             if(LayoutPolicy.motionMs(a,e,same)!=(a&&e&&!same?180:0))throw new AssertionError("motion");
             checked++;
         }
+        String[] privateScreens={"Select context notes","Review exact context","Local review approved","Context preparation history",
+                "Vault source path","Vault source selection","Review vault source","Review Git note request",
+                "Public Git note retrieval","Review downloaded Git note","Git note review approved","Git note import result",
+                "Import with path label","Imported notes","Read note","Note relationships","Compare copies",
+                "Choose comparison","Remove copy","Review Markdown"};
+        for(String title:privateScreens){
+            if(!LayoutPolicy.secureWindow(title))throw new AssertionError("private screen unprotected: "+title);
+            checked++;
+        }
+        for(String title:new String[]{"Overview","Settings","Git tree result","Public Git remote",null}){
+            if(LayoutPolicy.secureWindow(title))throw new AssertionError("unexpected private screen");
+            checked++;
+        }
+        if(!LayoutPolicy.canClearSecureWindow(true,true,true,"Overview")
+                ||LayoutPolicy.canClearSecureWindow(false,true,true,"Overview")
+                ||LayoutPolicy.canClearSecureWindow(true,false,true,"Overview")
+                ||LayoutPolicy.canClearSecureWindow(true,true,false,"Overview")
+                ||LayoutPolicy.canClearSecureWindow(true,true,true,"Read note"))
+            throw new AssertionError("private frame clearing guard");
+        checked++;
+        if(!LayoutPolicy.exactPrivateInput("Vault source path")||!LayoutPolicy.exactPrivateInput("Import with path label")
+                ||LayoutPolicy.exactPrivateInput("New task")||LayoutPolicy.exactPrivateInput(null))
+            throw new AssertionError("exact path inputs");
+        checked++;
+        if(!LayoutPolicy.preserveInputDraft(true,true,"Vault source path")
+                ||LayoutPolicy.preserveInputDraft(false,true,"Vault source path")
+                ||LayoutPolicy.preserveInputDraft(true,false,"Vault source path")
+                ||LayoutPolicy.preserveInputDraft(true,true,"New task"))
+            throw new AssertionError("path draft lifecycle");
+        checked++;
+        String[][] pages={{"Review exact context","Next review page","Previous review page","Page 2 of 3","2"},
+                {"Review vault source","Next review page","Previous review page","Page 3 of 4","2"},
+                {"Review downloaded Git note","Next note page","Previous note page","Note page 4 of 5","2"},
+                {"Read note","Next text page","Previous text page","Copy 2 · Page 2 of 4","1"},
+                {"Context preparation history","Next receipts","Previous receipts","Page 2 of 4","1"}};
+        for(String[] page:pages){
+            int role=Integer.parseInt(page[4]);
+            if(!LayoutPolicy.pagedReview(page[0])
+                    ||!LayoutPolicy.reviewPageButton(page[0],page[1])
+                    ||!LayoutPolicy.reviewPageButton(page[0],page[2])
+                    ||!LayoutPolicy.reviewPageAnchor(page[0],page[3],role)
+                    ||LayoutPolicy.reviewPageAnchor(page[0],page[3],6)
+                    ||LayoutPolicy.reviewPageButton(page[0],"Approve")
+                    ||!LayoutPolicy.jumpReviewPage(true,false,page[0],page[0])
+                    ||LayoutPolicy.jumpReviewPage(false,false,page[0],page[0])
+                    ||LayoutPolicy.jumpReviewPage(true,true,page[0],page[0])
+                    ||LayoutPolicy.jumpReviewPage(true,false,page[0],"Other"))
+                throw new AssertionError("page navigation "+page[0]);
+            checked++;
+        }
+        if(LayoutPolicy.reviewPageAnchor("Review downloaded Git note","Note page 2 of 5 extra",2)
+                ||LayoutPolicy.reviewPageAnchor("Review vault source","Page 0 of 2",2)
+                ||LayoutPolicy.reviewPageAnchor("Read note","Copy x · Page 2 of 3",1)
+                ||LayoutPolicy.reviewPageButton("Settings","Next note page")
+                ||LayoutPolicy.jumpReviewPage(true,false,"Settings","Settings"))
+            throw new AssertionError("unrelated content must not jump");
+        checked++;
         System.out.println("Layout policy: "+checked+" cases passed");
     }
 }

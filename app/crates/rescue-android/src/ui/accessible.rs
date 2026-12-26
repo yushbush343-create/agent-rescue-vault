@@ -91,6 +91,8 @@ enum Command {
     CancelPublicNote,
     GitNotePage(usize),
     ApprovePublicNote,
+    OpenImportedGitCopy,
+    BrowseImportedNotes,
     ConfirmRemoveNote,
     RemoveSelectedNote,
 
@@ -490,6 +492,22 @@ fn next_public_note_request() -> rescue_core::Result<i64> {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GitNoteImportResult {
+    Saved {
+        id: u64,
+        created: bool,
+        origin: rescue_core::git_note_review::GitNoteOrigin,
+    },
+    Failed,
+}
+fn git_origin_label(origin: rescue_core::git_note_review::GitNoteOrigin) -> &'static str {
+    use rescue_core::git_note_review::GitNoteOrigin;
+    match origin {
+        GitNoteOrigin::LocalSnapshot => "Local Git snapshot",
+        GitNoteOrigin::PublicGitHubShallowFetch => "Historical public GitHub depth-one snapshot",
+    }
+}
 struct LocalGitNoteReview {
     candidate: GitNoteCandidate,
     digest: String,
@@ -634,6 +652,7 @@ struct Controller {
     note_pick: Option<GitNotePick>,
     public_note_pending: Option<i64>,
     git_note_review: Option<LocalGitNoteReview>,
+    git_note_result: Option<GitNoteImportResult>,
     remote_notice: String,
     remote_page: usize,
     notes_notice: String,
@@ -719,6 +738,7 @@ impl Controller {
             note_pick: None,
             public_note_pending: None,
             git_note_review: None,
+            git_note_result: None,
             remote_notice: String::new(),
             remote_page: 0,
             notes_notice: String::new(),
@@ -901,6 +921,9 @@ impl Controller {
         }
         if screen != Screen::GitNoteReview {
             self.git_note_review = None;
+        }
+        if screen != Screen::GitNoteApproved {
+            self.git_note_result = None;
         }
         if !matches!(
             screen,
@@ -1999,15 +2022,87 @@ impl Controller {
                     self.current_note_pick(&pick.path).as_ref() == Some(pick)
                         && pick.matches_candidate(&review.candidate)
                 });
-                if valid && review.candidate.confirm(&review.digest).is_ok() {
-                    // Approved artifact and its bounded pack are now discarded.
-                    self.choose_screen(Screen::GitNoteApproved);
-                } else {
+                let trusted_origin = cfg!(test)
+                    || review.candidate.review().source().origin()
+                        == rescue_core::git_note_review::GitNoteOrigin::PublicGitHubShallowFetch;
+                if !valid || !trusted_origin {
                     self.choose_screen(Screen::RemoteTreeResult);
                     return Err(rescue_core::RescueError::Invalid(
                         "note review changed or unavailable; retrieve and review again",
                     ));
                 }
+                // Consuming confirm independently rechecks the immutable pack.
+                // The resulting approved artifact is consumed by private import.
+                let approved = match review.candidate.confirm(&review.digest) {
+                    Ok(approved) => approved,
+                    Err(_) => {
+                        self.choose_screen(Screen::RemoteTreeResult);
+                        return Err(rescue_core::RescueError::Invalid(
+                            "note review changed or unavailable; retrieve and review again",
+                        ));
+                    }
+                };
+                let origin = approved.source().origin();
+                self.git_note_result = Some(
+                    match self.memory_library().import_approved_git_note(approved) {
+                        Ok((id, created)) => GitNoteImportResult::Saved {
+                            id,
+                            created,
+                            origin,
+                        },
+                        Err(_) => GitNoteImportResult::Failed,
+                    },
+                );
+                self.choose_screen(Screen::GitNoteApproved);
+            }
+            Command::OpenImportedGitCopy => {
+                if self.screen != Screen::GitNoteApproved {
+                    return Err(rescue_core::RescueError::Invalid("import result closed"));
+                }
+                let Some(GitNoteImportResult::Saved { id, origin, .. }) = self.git_note_result
+                else {
+                    return Err(rescue_core::RescueError::Invalid("no confirmed saved copy"));
+                };
+                let n = self.memory_library().get(id).map_err(|_| {
+                    rescue_core::RescueError::Invalid("saved copy no longer available")
+                })?;
+                let pick = self
+                    .note_pick
+                    .as_ref()
+                    .ok_or(rescue_core::RescueError::Invalid(
+                        "selected Git source unavailable",
+                    ))?;
+                if !n.git_source().is_some_and(|source| {
+                    source.origin() == origin
+                        && source.owner() == pick.request.owner
+                        && source.repo() == pick.request.repo
+                        && source.branch() == pick.request.branch
+                        && source.commit_id() == pick.request.reviewed_oid
+                        && source.root_tree_id() == pick.root_tree_id
+                        && source.path() == pick.path
+                        && source.blob_id() == pick.blob_id
+                        && n.body.len() == pick.byte_count
+                }) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "saved Git copy no longer matches reviewed source",
+                    ));
+                }
+                self.notes_query.clear();
+                self.project_notes_filter = None;
+                self.note_stack.clear();
+                self.note_page = 0;
+                self.selected_note = Some(n);
+                self.choose_screen(Screen::Note);
+            }
+            Command::BrowseImportedNotes => {
+                if self.screen != Screen::GitNoteApproved {
+                    return Err(rescue_core::RescueError::Invalid("import result closed"));
+                }
+                self.notes_query.clear();
+                self.notes_notice.clear();
+                self.notes_page = 0;
+                self.project_notes_filter = None;
+                self.choose_screen(Screen::Notes);
             }
             Command::RemoteTreePage(page) => {
                 if self.screen == Screen::RemoteTreeResult {
@@ -2746,7 +2841,7 @@ impl Controller {
             Screen::GitNoteRequest => "Review Git note request",
             Screen::GitNoteWaiting => "Public Git note retrieval",
             Screen::GitNoteReview => "Review downloaded Git note",
-            Screen::GitNoteApproved => "Git note review approved",
+            Screen::GitNoteApproved => "Git note import result",
             Screen::ImportPath => "Import with path label",
             Screen::VaultSourcePath => "Vault source path",
             Screen::VaultSourceWaiting => "Vault source selection",
@@ -3104,7 +3199,7 @@ impl Controller {
                 match self.screen {
                     Screen::GitNoteRequest => {
                         p.text("Confirm a fresh anonymous depth-one Git retrieval of this exact reviewed branch, commit, path and blob. The branch is rechecked before retrieval. No fallback to full history.");
-                        p.secondary("Git may transfer other objects within limits; only this note will be shown. No automatic import, checkout, execution, upload, or source modification.");
+                        p.secondary("Git may transfer other objects within limits; only this note will be shown. Saving a private copy requires a separate full review and approval. No checkout, execution, upload, or source modification.");
                         p.button("Confirm read-only note retrieval", Command::BeginPublicNote);
                     }
                     Screen::GitNoteWaiting => {
@@ -3112,6 +3207,13 @@ impl Controller {
                     }
                     Screen::GitNoteReview => {
                         if let Some(r) = &self.git_note_review {
+                            if r.candidate.review().source().origin()
+                                == rescue_core::git_note_review::GitNoteOrigin::LocalSnapshot
+                            {
+                                p.secondary(
+                                    "Local Git snapshot fixture; not a public network observation.",
+                                );
+                            }
                             p.heading(format!("Note page {} of {}", r.page + 1, r.ranges.len()));
                             p.secondary(format!(
                                 "{} of {} pages viewed · {} UTF-8 bytes",
@@ -3134,7 +3236,7 @@ impl Controller {
                             }
                             if r.viewed.iter().all(|v| *v) {
                                 p.button(
-                                    "Approve local review (discard; no import)",
+                                    "Approve and save private Git note copy",
                                     Command::ApprovePublicNote,
                                 );
                             } else {
@@ -3143,8 +3245,34 @@ impl Controller {
                         }
                     }
                     Screen::GitNoteApproved => {
-                        p.heading("Review confirmed, not imported");
-                        p.text("The exact selected note review was confirmed and discarded. No note copy or approval retained, nothing sent or written to the vault, and no live synchronization.");
+                        match self.git_note_result {
+                            Some(GitNoteImportResult::Saved {
+                                id,
+                                created: true,
+                                origin,
+                            }) => {
+                                p.heading("Private Git note copy saved");
+                                p.text(format!("Copy {id} saved on this device with reviewed Git snapshot metadata."));
+                                p.secondary(git_origin_label(origin));
+                                p.button("Open saved copy", Command::OpenImportedGitCopy);
+                            }
+                            Some(GitNoteImportResult::Saved {
+                                id,
+                                created: false,
+                                origin,
+                            }) => {
+                                p.heading("Exact reviewed copy already saved");
+                                p.text(format!("Copy {id} already contains these exact bytes and source metadata. No duplicate was added."));
+                                p.secondary(git_origin_label(origin));
+                                p.button("Open existing copy", Command::OpenImportedGitCopy);
+                            }
+                            _ => {
+                                p.heading("Private copy not confirmed");
+                                p.text("The approved note could not be saved. Storage may be full or unavailable. Check existing copies before retrying; the review is no longer retained.");
+                            }
+                        }
+                        p.secondary("Nothing sent, no project automatically associated, no source changed, and no live Git or Obsidian synchronization.");
+                        p.button("Browse private note library", Command::BrowseImportedNotes);
                     }
                     _ => unreachable!(),
                 }
@@ -3338,17 +3466,31 @@ impl Controller {
                         ));
                     }
                     for n in self.notes.iter().skip(page * 6).take(6) {
-                        p.row(
-                            &n.title,
+                        let git_detail = n.git_source().map_or(String::new(), |source| {
                             format!(
-                                "Copy {} · {} bytes{}",
+                                " · {} · {}/{} · {:?} · commit {}",
+                                git_origin_label(source.origin()),
+                                source.owner(),
+                                source.repo(),
+                                safe_context_text(source.branch()),
+                                &source.commit_id()[..12]
+                            )
+                        });
+                        p.row(
+                            safe_context_text(&n.title),
+                            format!(
+                                "Copy {} · {} bytes{}{}",
                                 n.id,
                                 n.byte_count,
-                                n.source_path
-                                    .as_ref()
-                                    .map_or(String::new(), |p| format!(" · {p}"))
+                                n.source_path.as_ref().map_or(String::new(), |p| format!(
+                                    " · {}",
+                                    safe_context_text(p)
+                                )),
+                                git_detail
                             ),
-                            if n.provider_verified {
+                            if n.git_source().is_some() {
+                                "Git snapshot"
+                            } else if n.provider_verified {
                                 "Provider-relative"
                             } else {
                                 "Private"
@@ -3521,9 +3663,26 @@ impl Controller {
             }
             Screen::Note => {
                 if let Some(n) = &self.selected_note {
-                    p.empty(n.summary().title);
+                    p.empty(safe_context_text(&n.summary().title));
                     p.secondary("Read-only local copy · Not synced. Raw markup remains inert.");
-                    if let Some(path) = &n.source_path {
+                    if let Some(source) = n.git_source() {
+                        p.heading("Reviewed Git snapshot source");
+                        p.text(format!(
+                            "Repository label: {}/{}",
+                            source.owner(),
+                            source.repo()
+                        ));
+                        p.text(format!("Branch: {:?}", safe_context_text(source.branch())));
+                        p.text(format!("Path: {:?}", safe_context_text(source.path())));
+                        p.secondary(format!("Commit: {}", source.commit_id()));
+                        p.secondary(format!("Root tree: {}", source.root_tree_id()));
+                        p.secondary(format!("Blob: {}", source.blob_id()));
+                        p.secondary(git_origin_label(source.origin()));
+                        p.secondary(match source.origin() {
+                            rescue_core::git_note_review::GitNoteOrigin::PublicGitHubShallowFetch => "Public GitHub depth-one retrieval checked this snapshot at import. Historical only; not current branch tip, repository ownership, author verification or sync.",
+                            rescue_core::git_note_review::GitNoteOrigin::LocalSnapshot => "Local verified Git objects with caller-supplied source labels. No public network attestation, live status, author verification or sync.",
+                        });
+                    } else if let Some(path) = &n.source_path {
                         if n.provider_verified() {
                             p.secondary(format!(
                                 "Verified provider-relative path at import: {}",
@@ -3565,10 +3724,27 @@ impl Controller {
                         "Local",
                         Command::OpenRelationships,
                     );
-                    let (text, pages) = Self::note_page_text(&n.body, self.note_page);
+                    let is_git = n.git_source().is_some();
+                    let (text, pages) = if is_git {
+                        let ranges = context_page_ranges(&n.body);
+                        let count = ranges.len().max(1);
+                        let text = ranges
+                            .get(self.note_page.min(count - 1))
+                            .map_or(String::new(), |range| {
+                                safe_context_text(&n.body[range.clone()])
+                            });
+                        (text, count)
+                    } else {
+                        Self::note_page_text(&n.body, self.note_page)
+                    };
                     let page = self.note_page.min(pages - 1);
                     p.secondary(format!("Copy {} · Page {} of {}", n.id, page + 1, pages));
-                    p.text(text);
+                    if is_git {
+                        p.secondary("Content remains untrusted. Invisible and directional characters and literal marker brackets are shown as ⟦U+XXXX⟧.");
+                        p.widgets.push(Widget::Text(text, 6));
+                    } else {
+                        p.text(text);
+                    }
                     if page > 0 {
                         p.button("Previous text page", Command::NotePage(page - 1));
                     }
@@ -6005,9 +6181,11 @@ mod tests {
     }
 
     #[test]
-    fn git_note_requires_exact_request_all_pages_and_consumes_without_import() {
+    fn git_note_requires_exact_request_all_pages_and_saves_exact_private_copy() {
         let tmp = tempfile::tempdir().unwrap();
         let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Existing workspace");
         let body = format!(
             "# Selected fixture\n{}\r\nPRIVATE_CANARY \u{202e} ⟦",
             "漢字🙂".repeat(160)
@@ -6057,11 +6235,114 @@ mod tests {
         command(&mut c, Command::ApprovePublicNote, "");
         assert_eq!(c.screen, Screen::GitNoteApproved);
         assert!(c.git_note_review.is_none());
-        assert!(c.memory_library().list().unwrap().is_empty());
+        let Some(GitNoteImportResult::Saved {
+            id: copy_id,
+            created: true,
+            origin: rescue_core::git_note_review::GitNoteOrigin::LocalSnapshot,
+        }) = c.git_note_result
+        else {
+            panic!("expected successful private copy");
+        };
+        let saved = c.memory_library().get(copy_id).unwrap();
+        assert_eq!(saved.body.as_bytes(), body.as_bytes());
+        assert!(saved.project_ids.is_empty());
+        assert!(!saved.provider_verified());
+        let source = saved.git_source().unwrap();
+        assert_eq!(
+            source.origin(),
+            rescue_core::git_note_review::GitNoteOrigin::LocalSnapshot
+        );
+        assert_eq!(source.blob_id(), pick.blob_id);
+        assert_eq!(source.commit_id(), pick.request.reviewed_oid);
+        assert_eq!(source.root_tree_id(), pick.root_tree_id);
+        assert_eq!(source.path(), pick.path);
         assert!(!format!("{:?}", c.presentation().widgets).contains("PRIVATE_CANARY"));
+        let reopened = Controller::new(tmp.path(), true);
+        assert_eq!(reopened.memory_library().get(copy_id).unwrap().body, body);
+        assert!(reopened.git_note_result.is_none());
         assert!(c.back());
         assert_eq!(c.screen, Screen::RemoteTreeResult);
         assert!(c.note_pick.is_none());
+
+        // A new explicit retrieval and full review of the identical snapshot
+        // deduplicates rather than adding another private copy.
+        let (same_pick, candidate) = public_note_fixture(&body);
+        assert_eq!(same_pick, pick);
+        command(&mut c, Command::ReviewPublicNote(pick.path.clone()), "");
+        command(&mut c, Command::BeginPublicNote, "");
+        let id = c.public_note_pending.unwrap();
+        c.finish_public_note(id, Some(candidate), 1);
+        for page in 1..count {
+            command(&mut c, Command::GitNotePage(page), "");
+        }
+        command(&mut c, Command::ApprovePublicNote, "");
+        assert_eq!(
+            c.git_note_result,
+            Some(GitNoteImportResult::Saved {
+                id: copy_id,
+                created: false,
+                origin: rescue_core::git_note_review::GitNoteOrigin::LocalSnapshot,
+            })
+        );
+        assert_eq!(c.memory_library().list().unwrap().len(), 1);
+        assert!(format!("{:?}", c.presentation().widgets).contains("already saved"));
+        command(&mut c, Command::OpenImportedGitCopy, "");
+        assert_eq!(c.screen, Screen::Note);
+        assert!(c.git_note_result.is_none());
+        assert_eq!(c.selected_note.as_ref().unwrap().id, copy_id);
+        let view = format!("{:?}", c.presentation().widgets);
+        assert!(view.contains("Reviewed Git snapshot source"));
+        assert!(view.contains("Local Git snapshot"));
+        assert!(!view.contains("Historical public GitHub depth-one snapshot"));
+        assert!(view.contains(&pick.blob_id));
+        assert!(!view.contains("User-entered vault path"));
+        assert!(c.back());
+        let notes = format!("{:?}", c.presentation().widgets);
+        assert!(notes.contains("Git snapshot"));
+        assert!(notes.contains("owner/repo"));
+    }
+
+    #[test]
+    fn git_note_failed_import_and_stale_approval_preserve_existing_copies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        let (pick, candidate) = public_note_fixture("# New copy");
+        show_note_fixture_tree(&mut c, &pick);
+        command(&mut c, Command::ReviewPublicNote(pick.path.clone()), "");
+        command(&mut c, Command::BeginPublicNote, "");
+        let id = c.public_note_pending.unwrap();
+        c.finish_public_note(id, Some(candidate), 1);
+        assert_eq!(c.screen, Screen::GitNoteReview);
+        c.tree_report.as_mut().unwrap().markdown[0].byte_count += 1;
+        c.execute(Command::ApprovePublicNote, String::new());
+        assert!(!c.error.is_empty());
+        assert!(c.git_note_review.is_none());
+        assert!(c.memory_library().list().unwrap().is_empty());
+
+        let (pick, candidate) = public_note_fixture("# New copy");
+        for i in 0..rescue_core::memory_library::MAX_NOTES {
+            c.memory_library()
+                .import(format!("# Existing {i}").as_bytes())
+                .unwrap();
+        }
+        show_note_fixture_tree(&mut c, &pick);
+        command(&mut c, Command::ReviewPublicNote(pick.path.clone()), "");
+        command(&mut c, Command::BeginPublicNote, "");
+        let id = c.public_note_pending.unwrap();
+        c.finish_public_note(id, Some(candidate), 1);
+        command(&mut c, Command::ApprovePublicNote, "");
+        assert_eq!(c.screen, Screen::GitNoteApproved);
+        assert_eq!(c.git_note_result, Some(GitNoteImportResult::Failed));
+        assert!(c.git_note_review.is_none());
+        let view = format!("{:?}", c.presentation().widgets);
+        assert!(view.contains("Private copy not confirmed"));
+        assert!(!view.contains("Open saved copy"));
+        let notes = c.memory_library().list().unwrap();
+        assert_eq!(notes.len(), rescue_core::memory_library::MAX_NOTES);
+        assert!(notes.iter().all(|n| n.git_source().is_none()));
+        command(&mut c, Command::BrowseImportedNotes, "");
+        assert_eq!(c.screen, Screen::Notes);
+        assert!(c.git_note_result.is_none());
     }
 
     #[test]
@@ -6515,23 +6796,53 @@ mod tests {
             &mut out,
         );
         assert!(c.back());
-        let (pick, candidate) =
-            public_note_fixture("# Selected fixture note\nRead-only review, no import");
-        show_note_fixture_tree(&mut c, &pick);
-        command(&mut c, Command::ReviewPublicNote(pick.path.clone()), "");
-        dump(c.presentation(), "Public Git / note request", &mut out);
-        command(&mut c, Command::BeginPublicNote, "");
-        dump(c.presentation(), "Public Git / note waiting", &mut out);
-        let id = c.public_note_pending.unwrap();
-        c.finish_public_note(id, Some(candidate), 1);
-        dump(c.presentation(), "Public Git / exact note review", &mut out);
-        command(&mut c, Command::ApprovePublicNote, "");
+        let git_tmp = tempfile::tempdir().unwrap();
+        let mut git_fixture = Controller::new(git_tmp.path(), true);
+        let (pick, candidate) = public_note_fixture(
+            "# Selected fixture note\nLocal test snapshot reviewed before private copy",
+        );
+        show_note_fixture_tree(&mut git_fixture, &pick);
+        command(
+            &mut git_fixture,
+            Command::ReviewPublicNote(pick.path.clone()),
+            "",
+        );
         dump(
-            c.presentation(),
-            "Public Git / note review approved",
+            git_fixture.presentation(),
+            "Local Git fixture / note request",
             &mut out,
         );
-        assert!(c.back());
+        command(&mut git_fixture, Command::BeginPublicNote, "");
+        dump(
+            git_fixture.presentation(),
+            "Local Git fixture / note waiting",
+            &mut out,
+        );
+        let id = git_fixture.public_note_pending.unwrap();
+        git_fixture.finish_public_note(id, Some(candidate), 1);
+        dump(
+            git_fixture.presentation(),
+            "Local Git fixture / exact note review",
+            &mut out,
+        );
+        command(&mut git_fixture, Command::ApprovePublicNote, "");
+        dump(
+            git_fixture.presentation(),
+            "Local Git fixture / private note saved",
+            &mut out,
+        );
+        command(&mut git_fixture, Command::OpenImportedGitCopy, "");
+        dump(
+            git_fixture.presentation(),
+            "Local Git fixture / saved provenance",
+            &mut out,
+        );
+        assert!(git_fixture.back());
+        dump(
+            git_fixture.presentation(),
+            "Local Git fixture / library",
+            &mut out,
+        );
 
         command(&mut c, Command::Screen(Screen::GitSnapshot), "");
         dump(c.presentation(), "Git snapshot / ready", &mut out);

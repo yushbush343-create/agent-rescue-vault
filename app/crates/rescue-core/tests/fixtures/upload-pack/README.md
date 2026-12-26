@@ -100,3 +100,54 @@ the root commit. These are offline fixture checks, not a claim of GitHub
 connectivity or authenticated synchronization. The HTTPS function requests
 only the reviewed shallow tip when a fresh advertisement supports it and
 does not fall back to whole history, checkout or write to the remote.
+
+## Comparison fixtures (Wave 6)
+These two Git-generated shallow snapshots are local test evidence only.
+They include exact unchanged/modified/deleted/added Markdown paths, a regular
+note transitioning to invalid UTF-8, a previously ineligible file becoming
+valid, a note path becoming a directory, and a hidden note which is never
+eligible. The selected before/after root trees are compared by exact path and
+canonical blob ID only. Skipped IDs/bodies are not reported and no deletion
+is applied.
+
+Regenerate in a fresh scratch repository:
+```sh
+git init -q --object-format=sha1 --initial-branch=main
+printf 'unchanged note\n' >Unchanged.md
+printf 'modified previous\n' >Modified.md
+printf 'deleted previous\n' >Deleted.md
+printf 'previously eligible\n' >Ineligible.md
+printf '\377' >Eligible.md
+printf 'folder prior note\n' >Folder.md
+mkdir .obsidian
+printf 'hidden note\n' >.obsidian/Hidden.md
+git add .
+GIT_AUTHOR_DATE=2020-01-01T00:00:00Z GIT_COMMITTER_DATE=2020-01-01T00:00:00Z \
+  git -c user.name=Fixture -c user.email=fixture@example.invalid \
+  -c commit.gpgsign=false commit -qm before
+# Write fixture output outside the repository being staged.
+emit() {
+  oid=$(git rev-parse HEAD)
+  printf '%s\n' "$oid" >"$OUT/compare-$1-oid.txt"
+  (printf '001e# service=git-upload-pack\n0000'; git upload-pack --stateless-rpc --advertise-refs .) >"$OUT/compare-$1-ad.bin"
+  printf '003awant %s shallow\n000ddeepen 1\n00000009done\n' "$oid" | git upload-pack --stateless-rpc . >"$OUT/compare-$1-response.bin"
+}
+# Set OUT to an existing scratch output directory first.
+emit before
+rm Deleted.md Folder.md
+mkdir Folder.md
+printf 'directory non-note\n' >Folder.md/other.txt
+printf 'modified current\n' >Modified.md
+printf 'added current\n' >Added.md
+printf '\377' >Ineligible.md
+printf 'now eligible\n' >Eligible.md
+git add -A
+GIT_AUTHOR_DATE=2020-01-01T00:01:00Z GIT_COMMITTER_DATE=2020-01-01T00:01:00Z \
+  git -c user.name=Fixture -c user.email=fixture@example.invalid \
+  -c commit.gpgsign=false commit -qm after
+emit after
+```
+Both extracted packs pass Git index-pack and verify-pack (10 and 11 objects,
+no parent history included). A separate host bound test uses Git mktree and
+commit-tree with the maximum 4,096 entries per snapshot to test the exact
+8,192-path comparison union and rejection of 4,097 tree entries.

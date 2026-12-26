@@ -270,3 +270,81 @@ fn unsafe_git_key_modes_symlink_and_hardlink_fail_closed() {
             .is_err()
     );
 }
+
+#[test]
+fn new_local_origin_is_mac_bound_and_forged_remote_origin_is_rejected() {
+    use rescue_core::git_note_review::GitNoteOrigin;
+    let root = tempfile::tempdir().unwrap();
+    let lib = MemoryLibrary::new(root.path());
+    let pack = fixture();
+    let id = lib
+        .import_approved_git_note(approved(&pack, "one", "repo", "main"))
+        .unwrap()
+        .0;
+    assert_eq!(
+        lib.get(id).unwrap().git_source().unwrap().origin(),
+        GitNoteOrigin::LocalSnapshot
+    );
+    let path = root.path().join(".memory-library.json");
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(json["notes"][0]["git_evidence"]["version"], 2);
+    json["notes"][0]["git_evidence"]["source"]["origin"] = "public_git_hub_shallow_fetch".into();
+    fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+    assert!(lib.list().is_err());
+    assert!(
+        lib.import_approved_git_note(approved(&pack, "one", "repo", "main"))
+            .is_err()
+    );
+}
+
+#[test]
+fn real_legacy_v1_mac_reopens_as_local_only_and_cannot_be_relabelled_remote() {
+    use rescue_core::git_note_review::GitNoteOrigin;
+    let root = tempfile::tempdir().unwrap();
+    let lib = MemoryLibrary::new(root.path());
+    let pack = fixture();
+    let id = lib
+        .import_approved_git_note(approved(&pack, "one", "repo", "main"))
+        .unwrap()
+        .0;
+    let key: [u8; 32] = fs::read(root.path().join(".memory-git-key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let file = root.path().join(".memory-library.json");
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let evidence = &mut json["notes"][0]["git_evidence"];
+    evidence.as_object_mut().unwrap().remove("version");
+    let source = &mut evidence["source"];
+    source.as_object_mut().unwrap().remove("origin");
+    let mut hash = blake3::Hasher::new_keyed(&key);
+    hash.update(b"agent-rescue/git-object-snapshot-copy/v1\0");
+    for field in [
+        id.to_le_bytes().as_slice(),
+        b"one",
+        b"repo",
+        b"main",
+        pack.wanted_commit().as_bytes(),
+        source["root_tree_id"].as_str().unwrap().as_bytes(),
+        PATH.as_bytes(),
+        BLOB.as_bytes(),
+        BODY,
+    ] {
+        hash.update(&(field.len() as u64).to_le_bytes());
+        hash.update(field);
+    }
+    evidence["binding"] = hash.finalize().to_hex().to_string().into();
+    fs::write(&file, serde_json::to_vec(&json).unwrap()).unwrap();
+    assert_eq!(
+        lib.get(id).unwrap().git_source().unwrap().origin(),
+        GitNoteOrigin::LocalSnapshot
+    );
+    assert_eq!(
+        lib.import_approved_git_note(approved(&pack, "one", "repo", "main"))
+            .unwrap(),
+        (id, false)
+    );
+    json["notes"][0]["git_evidence"]["source"]["origin"] = "public_git_hub_shallow_fetch".into();
+    fs::write(&file, serde_json::to_vec(&json).unwrap()).unwrap();
+    assert!(lib.list().is_err());
+}

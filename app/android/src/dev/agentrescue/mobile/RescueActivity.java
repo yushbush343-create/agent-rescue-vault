@@ -30,6 +30,7 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
+import android.graphics.Rect;
 import android.graphics.PixelFormat;
 import android.graphics.ColorFilter;
 import android.graphics.drawable.Drawable;
@@ -624,11 +625,17 @@ public final class RescueActivity extends Activity {
     }
     @Override public void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
-        if (session != 0) nativeConfiguration(session, systemDark());
+        if(session!=0){
+            lifecycleRefresh=true;
+            try{nativeConfiguration(session,systemDark());}finally{lifecycleRefresh=false;}
+        }
     }
     @Override public void onResume() {
         super.onResume();
-        if (session != 0) nativeResume(session);
+        if(session!=0){
+            lifecycleRefresh=true;
+            try{nativeResume(session);}finally{lifecycleRefresh=false;}
+        }
     }
     @Override public void onBackPressed() {
         animateNext=true;
@@ -654,6 +661,7 @@ public final class RescueActivity extends Activity {
         cancelVaultSourceImport();
         vaultImport.destroy();
         vaultCancellation=null;
+        retainedInputDraft=null;
         exportPicking=false;
         importPicking=false;
         resetMotion(content);resetMotion(feedbackTarget);
@@ -672,9 +680,11 @@ public final class RescueActivity extends Activity {
     private final ArrayList<Button> navItems=new ArrayList<>();
     private String pendingTitle="", displayedTitle="", pendingKey="", displayedKey="";
     private boolean committedFeedback=false;
-    private View feedbackTarget;
+    private View feedbackTarget, reviewPageAnchor;
     private boolean animateNext=false, railMode=false, restoreInputFocus=false;
-    private int restoreSelection;
+    private boolean lifecycleRefresh=false,pageNavigationRequested=false,jumpPage=false;
+    private String retainedInputDraft;
+    private int restoreSelection,restoreSelectionEnd;
     private int metricCount, restoreY, widthDp, heightDp, bodyWidthDp;
     private float fontScale;
     private static final PathInterpolator SETTLE=new PathInterpolator(.2f,0f,0f,1f);
@@ -713,21 +723,21 @@ public final class RescueActivity extends Activity {
     // Rust decides what is presented; Android handles keyboard, widgets and drawing.
     private void beginScreen(boolean isDark, String title, String destinationKey, long revision, boolean confirmed) {
         dark=isDark;
-        if("Select context notes".equals(title)||"Review exact context".equals(title)
-                ||"Vault source path".equals(title)||"Vault source selection".equals(title)
-                ||"Review vault source".equals(title)||"Context preparation history".equals(title)
-                ||"Review Git note request".equals(title)||"Public Git note retrieval".equals(title)
-                ||"Review downloaded Git note".equals(title)||"Git note review approved".equals(title)){
-            getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
-        }else{
-            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
-        }
+        // Never lower protection while the previous private view is still
+        // mounted. A nonprivate destination clears the flag only after replacement.
+        boolean secure=LayoutPolicy.secureWindow(title);
+        if(secure)getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         boolean same=destinationKey.equals(displayedKey);
+        jumpPage=LayoutPolicy.jumpReviewPage(pageNavigationRequested,same,displayedTitle,title);
+        reviewPageAnchor=null;
+        retainedInputDraft=input!=null&&LayoutPolicy.preserveInputDraft(lifecycleRefresh,same,title)
+                ?input.getText().toString():null;
         pendingKey=destinationKey;committedFeedback=confirmed;resetMotion(feedbackTarget);feedbackTarget=null;
         restoreY=same&&scroll!=null?scroll.getScrollY():0;
         pendingTitle=title;
         restoreInputFocus=same&&input!=null&&input.hasFocus();
         restoreSelection=restoreInputFocus?Math.max(0,input.getSelectionStart()):0;
+        restoreSelectionEnd=restoreInputFocus?Math.max(0,input.getSelectionEnd()):0;
         resetMotion(content);
         Configuration config=getResources().getConfiguration();
         widthDp=config.screenWidthDp;heightDp=config.screenHeightDp;fontScale=config.fontScale;
@@ -745,6 +755,12 @@ public final class RescueActivity extends Activity {
         getWindow().setStatusBarColor(Build.VERSION.SDK_INT>=30?Color.TRANSPARENT:bg);getWindow().setNavigationBarColor(Build.VERSION.SDK_INT>=30?Color.TRANSPARENT:bg);
         getWindow().getDecorView().setSystemUiVisibility(dark?0:View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
         root=vertical();root.setBackgroundColor(bg);
+        if(secure){
+            root.setSaveFromParentEnabled(false);
+            root.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+            if(Build.VERSION.SDK_INT>=29)
+                root.setImportantForContentCapture(View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS);
+        }
         // API 30+: explicit edge-to-edge, with a single inset owner, including IME.
         if(Build.VERSION.SDK_INT>=30)root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener(){
             @Override public WindowInsets onApplyWindowInsets(View view, WindowInsets insets){
@@ -765,7 +781,9 @@ public final class RescueActivity extends Activity {
         root.addView(toolbar,new LinearLayout.LayoutParams(-1,-2));
         shell=new LinearLayout(this);shell.setOrientation(railMode?LinearLayout.HORIZONTAL:LinearLayout.VERTICAL);
         root.addView(shell,new LinearLayout.LayoutParams(-1,0,1));
-        scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setClipToPadding(true);scroll.setVerticalScrollBarEnabled(false);
+        scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setClipToPadding(true);
+        scroll.setVerticalScrollBarEnabled(LayoutPolicy.pagedReview(title));
+        if(LayoutPolicy.pagedReview(title))scroll.setScrollbarFadingEnabled(false);
         // Center wide form bodies while using the actual width for narrow phone content.
         android.widget.FrameLayout bodyFrame=new android.widget.FrameLayout(this);
         content=vertical();content.setPadding(dp(gutter),dp(18),dp(gutter),dp(24));content.setFocusableInTouchMode(true);
@@ -817,14 +835,37 @@ public final class RescueActivity extends Activity {
             if(ime!=null)ime.hideSoftInputFromWindow(getCurrentFocus().getWindowToken(),0);
         }
         setContentView(root);root.requestApplyInsets();
+        if(!LayoutPolicy.secureWindow(pendingTitle))clearSecureAfterDraw(root);
+        retainedInputDraft=null;
         if(restoreInputFocus&&input!=null){
-            input.requestFocus();input.setSelection(Math.min(restoreSelection,input.length()));
+            input.requestFocus();
+            input.setSelection(Math.min(restoreSelection,input.length()),Math.min(restoreSelectionEnd,input.length()));
         }
         final ScrollView mounted=scroll;
         final int position=restoreY;
-        if(position>0)mounted.post(new Runnable(){@Override public void run(){if(scroll==mounted)mounted.scrollTo(0,position);}});
         AccessibilityManager am=(AccessibilityManager)getSystemService(ACCESSIBILITY_SERVICE);
-        MotionPolicy.Plan plan=MotionPolicy.plan(animateNext,ValueAnimator.areAnimatorsEnabled(),am!=null&&am.isTouchExplorationEnabled(),
+        final boolean exploring=am!=null&&am.isTouchExplorationEnabled();
+        final View anchor=reviewPageAnchor;
+        if(jumpPage&&anchor!=null){
+            // Explicit page controls land at the new page number instead of
+            // forcing another long scroll through repeated source metadata.
+            final Runnable showPage=new Runnable(){@Override public void run(){
+                if(scroll!=mounted||!anchor.isAttachedToWindow()||!anchor.isLaidOut())return;
+                Rect bounds=new Rect();anchor.getDrawingRect(bounds);
+                mounted.offsetDescendantRectToMyCoords(anchor,bounds);
+                mounted.scrollTo(0,Math.max(0,bounds.top-dp(8)));
+                if(exploring)anchor.performAccessibilityAction(
+                        android.view.accessibility.AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS,null);
+            }};
+            if(mounted.isLaidOut()&&anchor.isLaidOut())mounted.post(showPage);
+            else mounted.addOnLayoutChangeListener(new View.OnLayoutChangeListener(){
+                @Override public void onLayoutChange(View view,int l,int t,int r,int b,int ol,int ot,int or,int ob){
+                    if(!anchor.isLaidOut())return;
+                    view.removeOnLayoutChangeListener(this);mounted.post(showPage);
+                }
+            });
+        }else if(position>0)mounted.post(new Runnable(){@Override public void run(){if(scroll==mounted)mounted.scrollTo(0,position);}});
+        MotionPolicy.Plan plan=MotionPolicy.plan(animateNext&&!jumpPage,ValueAnimator.areAnimatorsEnabled(),exploring,
                 displayedKey,pendingKey,same&&committedFeedback);
         animateNext=false;displayedTitle=pendingTitle;displayedKey=pendingKey;committedFeedback=false;
         View target=plan.target==MotionPolicy.Target.CONTENT?content:plan.target==MotionPolicy.Target.CONFIRMED_FEEDBACK?feedbackTarget:null;
@@ -832,6 +873,25 @@ public final class RescueActivity extends Activity {
             target.setTranslationY(dp(plan.translationDp));target.setAlpha(plan.initialAlpha);
             target.animate().translationY(0).alpha(1).setDuration(plan.durationMs).setInterpolator(SETTLE).start();
         }
+    }
+    private void clearSecureAfterDraw(final View mountedRoot){
+        if((getWindow().getAttributes().flags&WindowManager.LayoutParams.FLAG_SECURE)==0)return;
+        // Wait for the replacement view's draw and the following frame rather
+        // than exposing a previously submitted private frame during navigation.
+        mountedRoot.getViewTreeObserver().addOnDrawListener(new android.view.ViewTreeObserver.OnDrawListener(){
+            private boolean scheduled;
+            @Override public void onDraw(){
+                if(scheduled)return;
+                scheduled=true;
+                final android.view.ViewTreeObserver.OnDrawListener listener=this;
+                mountedRoot.postOnAnimation(new Runnable(){@Override public void run(){
+                    android.view.ViewTreeObserver observer=mountedRoot.getViewTreeObserver();
+                    if(observer.isAlive())observer.removeOnDrawListener(listener);
+                    if(LayoutPolicy.canClearSecureWindow(root==mountedRoot,mountedRoot.isAttachedToWindow(),true,pendingTitle))
+                        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+                }});
+            }
+        });
     }
     private void addText(String value,int role) {
         metricRow=null;metricCount=0;
@@ -849,7 +909,11 @@ public final class RescueActivity extends Activity {
             exact.setTextDirection(View.TEXT_DIRECTION_LTR);
             exact.setHorizontallyScrolling(false);
             exact.setMaxLines(Integer.MAX_VALUE);
-            exact.setAutoLinkMask(0);
+            exact.setAutoLinkMask(0);exact.setLinksClickable(false);exact.setTextIsSelectable(false);
+            exact.setIncludeFontPadding(true);
+            exact.setBreakStrategy(android.text.Layout.BREAK_STRATEGY_SIMPLE);
+            exact.setHyphenationFrequency(android.text.Layout.HYPHENATION_FREQUENCY_NONE);
+            exact.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
             exact.setPadding(dp(10),dp(10),dp(10),dp(10));
             exact.setBackground(surface(panel,0,6));
             content.addView(exact,new LinearLayout.LayoutParams(-1,-2));
@@ -862,10 +926,19 @@ public final class RescueActivity extends Activity {
         if(role>=2&&android.os.Build.VERSION.SDK_INT>=28)text.setAccessibilityHeading(true);
         text.setPadding(0,dp(role==3?12:4),0,dp(role==2?9:4));
         content.addView(text,new LinearLayout.LayoutParams(-1,-2));
+        if(reviewPageAnchor==null&&LayoutPolicy.reviewPageAnchor(pendingTitle,value,role)){
+            reviewPageAnchor=text;
+            if(Build.VERSION.SDK_INT>=28)text.setAccessibilityHeading(true);
+        }
     }
-    private View.OnClickListener click(final int action) {
+    private View.OnClickListener click(final int action){return click(action,false);}
+    private View.OnClickListener click(final int action,final boolean reviewPageControl) {
         return new View.OnClickListener(){@Override public void onClick(View view){
-            if(session!=0){animateNext=true;nativeAction(session,action,input==null?"":input.getText().toString());animateNext=false;}
+            if(session!=0){
+                animateNext=true;pageNavigationRequested=reviewPageControl;
+                try{nativeAction(session,action,input==null?"":input.getText().toString());}
+                finally{animateNext=false;pageNavigationRequested=false;}
+            }
         }};
     }
     private void addRow(int action,String title,String detail,String badge) {
@@ -890,7 +963,10 @@ public final class RescueActivity extends Activity {
         row.setTypeface(Typeface.create("sans-serif",Typeface.NORMAL));row.setPadding(badge.equals("Interrupted")?dp(12):0,dp(12),dp(8),dp(12));
         row.setMinHeight(dp(76));row.setMinimumHeight(dp(76));row.setMaxLines(Integer.MAX_VALUE);
         row.setBackground(interactive(badge.equals("Interrupted")?panel:bg,0,6));row.setMinWidth(0);row.setMinimumWidth(0);row.setBackgroundTintList(null);
-        row.setCompoundDrawablesRelativeWithIntrinsicBounds(null,null,new RescueIcon("chevron",secondary,20),null);row.setCompoundDrawablePadding(dp(8));
+        if(fontScale<=1.4f&&bodyWidthDp>=320){
+            row.setCompoundDrawablesRelativeWithIntrinsicBounds(null,null,new RescueIcon("chevron",secondary,20),null);
+            row.setCompoundDrawablePadding(dp(8));
+        }
         LinearLayout.LayoutParams r=new LinearLayout.LayoutParams(-1,-2);r.topMargin=dp(2);
         row.setOnClickListener(click(action));content.addView(row,r);divider(content);
     }
@@ -906,15 +982,16 @@ public final class RescueActivity extends Activity {
                 }return null;
             }
         }});
-        boolean vaultPath="Vault source path".equals(pendingTitle);
+        boolean vaultPath=LayoutPolicy.exactPrivateInput(pendingTitle);
         if(vaultPath){input.setSaveEnabled(false);input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);}
-        input.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE
-                |(vaultPath?android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING:0));
         input.setInputType(numeric?InputType.TYPE_CLASS_NUMBER:InputType.TYPE_CLASS_TEXT
                 |(vaultPath?InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
                 :"GitHub owner/repository".equals(title)?InputType.TYPE_TEXT_VARIATION_URI:InputType.TYPE_TEXT_FLAG_CAP_SENTENCES));
+        input.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+                |(vaultPath?android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING:0));
         input.setTextColor(foreground);input.setHintTextColor(secondary);input.setBackground(interactive(panel,border,6));
-        input.setTextSize(17);input.setText(value);input.setHint(numeric?"0–100":title);
+        input.setTextSize(17);input.setText(vaultPath&&retainedInputDraft!=null?retainedInputDraft:value);
+        retainedInputDraft=null;input.setHint(numeric?"0–100":title);
         input.setMinHeight(dp(56));input.setPadding(dp(14),dp(12),dp(14),dp(12));
         fieldLabel.setLabelFor(input.getId());
         content.addView(fieldLabel,new LinearLayout.LayoutParams(-1,-2));space(content,8);
@@ -937,7 +1014,7 @@ public final class RescueActivity extends Activity {
         button.setSingleLine(false);button.setMaxLines(Integer.MAX_VALUE);button.setCompoundDrawablePadding(dp(12));button.setMinHeight(dp(54));button.setMinimumHeight(dp(54));button.setPadding(dp(16),dp(11),dp(16),dp(11));
         button.setBackground(interactive(primary?accent:bg,primary?0:border,9));button.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);if(primary&&fontScale<=1.4f)button.setCompoundDrawablesRelativeWithIntrinsicBounds(null,null,new RescueIcon("arrow",onAccent,20),null);button.setMinWidth(0);button.setMinimumWidth(0);button.setBackgroundTintList(null);
         LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,-2);p.topMargin=dp(10);
-        button.setOnClickListener(click(action));content.addView(button,p);
+        button.setOnClickListener(click(action,LayoutPolicy.reviewPageButton(pendingTitle,title)));content.addView(button,p);
     }
     private void addToolbarAction(int action,String title) {
         Button button=new Button(this);button.setAllCaps(false);button.setText("");button.setContentDescription(title);

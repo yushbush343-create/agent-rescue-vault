@@ -503,7 +503,8 @@ impl MemoryLibrary {
         if let Some(existing) = snapshot.notes.iter().find(|note| {
             note.body == approved.body()
                 && note.git_source().is_some_and(|source| {
-                    source.owner() == approved.source().owner()
+                    source.origin() == approved.source().origin()
+                        && source.owner() == approved.source().owner()
                         && source.repo() == approved.source().repo()
                         && source.branch() == approved.source().branch()
                         && source.commit_id() == approved.source().commit_id()
@@ -595,6 +596,27 @@ impl MemoryLibrary {
             .find(|n| n.id == id)
             .ok_or(RescueError::Invalid("unknown memory note"))
     }
+    /// Capture one explicitly selected note and private library identity
+    /// against the same validated locked snapshot, without exposing the root.
+    pub(crate) fn private_note_snapshot(
+        &self,
+        id: u64,
+    ) -> Result<(ContextLibraryIdentity, LibraryNote)> {
+        let root = self.checked_root()?;
+        let _lock = self.lock(&root)?;
+        let identity = ContextLibraryIdentity::capture(&root)?;
+        let note = self
+            .load(&root)?
+            .notes
+            .into_iter()
+            .find(|n| n.id == id)
+            .ok_or(RescueError::Invalid("unknown memory note"))?;
+        if ContextLibraryIdentity::capture(&root)? != identity {
+            return Err(RescueError::Invalid("private memory root changed"));
+        }
+        Ok((identity, note))
+    }
+
     /// Resolve explicit context selections against one locked, validated snapshot.
     /// Caller validates the bounded, sorted, unique selection first.
     pub(crate) fn context_notes(

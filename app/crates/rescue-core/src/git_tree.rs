@@ -46,6 +46,9 @@ pub struct VerifiedTreeSnapshot {
     expanded_bytes: usize,
     markdown: Vec<MarkdownPath>,
     skipped_markdown_count: usize,
+    // Do not expose excluded paths to UI or callers. A comparison only
+    // probes an already-eligible path from the other verified snapshot.
+    excluded_markdown_paths: Vec<String>,
 }
 impl VerifiedTreeSnapshot {
     pub fn commit_id(&self) -> &str {
@@ -67,6 +70,11 @@ impl VerifiedTreeSnapshot {
     /// under existing local label and body constraints (e.g. hidden labels).
     pub fn skipped_markdown_count(&self) -> usize {
         self.skipped_markdown_count
+    }
+    pub(crate) fn is_excluded_markdown_path(&self, path: &str) -> bool {
+        self.excluded_markdown_paths
+            .binary_search_by(|excluded| excluded.as_str().cmp(path))
+            .is_ok()
     }
 }
 
@@ -329,6 +337,11 @@ impl Walker<'_> {
                 .filter(|n| *n <= MAX_TREE_TOTAL_PATH_BYTES)
                 .ok_or_else(|| invalid("Git tree total path bytes exceed limit"))?;
             if is_tree {
+                // A previously eligible note may now be a directory with the
+                // same name. Track exact presence privately, not its contents.
+                if path.ends_with(".md") {
+                    self.result.excluded_markdown_paths.push(path.clone());
+                }
                 self.walk(&id, &path, depth + 1)?;
             } else {
                 let blob = self
@@ -347,6 +360,7 @@ impl Walker<'_> {
                         });
                     } else {
                         self.result.skipped_markdown_count += 1;
+                        self.result.excluded_markdown_paths.push(path);
                     }
                 }
             }
@@ -376,6 +390,7 @@ pub fn validate_wanted_tree(pack: &DecodedPack) -> io::Result<VerifiedTreeSnapsh
             expanded_bytes: 0,
             markdown: vec![],
             skipped_markdown_count: 0,
+            excluded_markdown_paths: vec![],
         },
         active: HashSet::new(),
         path_bytes: 0,
@@ -386,5 +401,6 @@ pub fn validate_wanted_tree(pack: &DecodedPack) -> io::Result<VerifiedTreeSnapsh
         .result
         .markdown
         .sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    walker.result.excluded_markdown_paths.sort_unstable();
     Ok(walker.result)
 }

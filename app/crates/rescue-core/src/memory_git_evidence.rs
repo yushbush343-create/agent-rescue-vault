@@ -3,7 +3,7 @@
 //! proof of remote origin, authorship, current tip, or provider observation.
 use crate::{
     RescueError, Result,
-    git_note_review::{ApprovedGitNote, GitNoteSource},
+    git_note_review::{ApprovedGitNote, GitNoteOrigin, GitNoteSource},
     git_remote::public_github_endpoint,
     memory_library::validate_source_path,
     open_regular,
@@ -18,12 +18,52 @@ use std::{
 const KEY_FILE: &str = ".memory-git-key";
 type Key = [u8; 32];
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StoredOrigin {
+    #[default]
+    LocalSnapshot,
+    PublicGitHubShallowFetch,
+}
+impl StoredOrigin {
+    fn tag(self) -> &'static [u8] {
+        match self {
+            Self::LocalSnapshot => b"local_snapshot",
+            Self::PublicGitHubShallowFetch => b"public_git_hub_shallow_fetch",
+        }
+    }
+}
+impl From<GitNoteOrigin> for StoredOrigin {
+    fn from(origin: GitNoteOrigin) -> Self {
+        match origin {
+            GitNoteOrigin::LocalSnapshot => Self::LocalSnapshot,
+            GitNoteOrigin::PublicGitHubShallowFetch => Self::PublicGitHubShallowFetch,
+        }
+    }
+}
+impl From<StoredOrigin> for GitNoteOrigin {
+    fn from(origin: StoredOrigin) -> Self {
+        match origin {
+            StoredOrigin::LocalSnapshot => Self::LocalSnapshot,
+            StoredOrigin::PublicGitHubShallowFetch => Self::PublicGitHubShallowFetch,
+        }
+    }
+}
+const fn legacy_version() -> u8 {
+    1
+}
+fn is_legacy_version(version: &u8) -> bool {
+    *version == 1
+}
+
 /// Reviewed Git source labels and object identity. Only the library's
 /// validated note/summary getters confer evidence; standalone metadata is
 /// not an attestation and is never a filesystem path or network destination.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GitSnapshotSource {
+    #[serde(default)]
+    origin: StoredOrigin,
     owner: String,
     repo: String,
     branch: String,
@@ -33,6 +73,12 @@ pub struct GitSnapshotSource {
     blob_id: String,
 }
 impl GitSnapshotSource {
+    /// Historical evidence of how this reviewed artifact was obtained, not a
+    /// guarantee that the branch still points at this commit. Legacy copies
+    /// are local snapshots with unattested repository/branch labels.
+    pub fn origin(&self) -> GitNoteOrigin {
+        self.origin.into()
+    }
     pub fn owner(&self) -> &str {
         &self.owner
     }
@@ -57,6 +103,7 @@ impl GitSnapshotSource {
 
     fn from_review(source: &GitNoteSource) -> Self {
         Self {
+            origin: source.origin().into(),
             owner: source.owner().to_owned(),
             repo: source.repo().to_owned(),
             branch: source.branch().to_owned(),
@@ -98,6 +145,8 @@ impl GitSnapshotSource {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GitEvidence {
+    #[serde(default = "legacy_version", skip_serializing_if = "is_legacy_version")]
+    version: u8,
     source: GitSnapshotSource,
     binding: String,
 }
@@ -106,6 +155,7 @@ impl GitEvidence {
         let source = GitSnapshotSource::from_review(approved.source());
         source.validate(source.path(), approved.body())?;
         let mut evidence = Self {
+            version: 2,
             source,
             binding: String::new(),
         };
@@ -117,7 +167,14 @@ impl GitEvidence {
     }
     fn current_binding(&self, key: &Key, id: u64, body: &str) -> String {
         let mut hasher = blake3::Hasher::new_keyed(key);
-        hasher.update(b"agent-rescue/git-object-snapshot-copy/v1\0");
+        if self.version == 1 {
+            hasher.update(b"agent-rescue/git-object-snapshot-copy/v1\0");
+        } else {
+            hasher.update(b"agent-rescue/git-object-snapshot-copy/v2\0");
+            let tag = self.source.origin.tag();
+            hasher.update(&(tag.len() as u64).to_le_bytes());
+            hasher.update(tag);
+        }
         for field in [
             id.to_le_bytes().as_slice(),
             self.source.owner.as_bytes(),
@@ -136,7 +193,9 @@ impl GitEvidence {
     }
     pub(crate) fn verify(&self, key: &Key, id: u64, path: &str, body: &str) -> Result<()> {
         self.source.validate(path, body)?;
-        if id == 0
+        if !matches!(self.version, 1 | 2)
+            || (self.version == 1 && self.source.origin != StoredOrigin::LocalSnapshot)
+            || id == 0
             || self.binding.len() != 64
             || self.binding != self.current_binding(key, id, body)
         {

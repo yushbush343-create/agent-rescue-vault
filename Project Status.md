@@ -453,3 +453,28 @@ Six specialists integrated after QA24 remote main 913835a.
   Integrated 310 Rust test entries, 219 JVM policy cases, Java API35
   compile, host Clippy and fmt passed. Wave4 ARM64 Clippy passed.
   No physical Android or authenticated sync claims.
+
+## QA25 development — swarm wave 6/7
+- Actual typed public shallow retrieval of Roadmap.md on reviewed main
+  913835a5a568e56be0077b1a9579ba66b9fcdbc9: exact verified Git blob
+  dbe100a1074f5a722116b30cc4a1e0e32e5b39a8, 6940 bytes. No content printed,
+  source write or live import performed by the test.
+- Native full review now consumes approved Git note into private copy;
+  persistent source origin v2 keyed MAC distinguishes sealed public shallow
+  fetch vs local snapshot. Legacy v1 evidence remains local-only. Same exact
+  copy deduped; manual/SAF/local-Git/public-Git distinctions retained.
+  No automatic project association or external delivery.
+- Read-only before/after verified tree comparison, classified eligible versus
+  ineligible paths without claiming deletion from an unsupported observation;
+  exact reviewed commits/repo/branch/origin required. Private three-way planner
+  on explicitly selected project-linked copies with same exact path label
+  and explicit known absence; neither infers actual shared vault/ancestry.
+- Exact private note export core (one-shot reviewed payload, fresh selected
+  note and private library identity, no destination/file write yet).
+- Android private-screen/window protection, exact path entry without autofill,
+  page navigation focus, large-text wrapping and TalkBack policy. Physical
+  200% text and provider lifecycle manual checklist added.
+- Integrated 327 Rust tests, 253 JVM policy cases, API35 Java compile,
+  host fmt/Clippy passed. Wave5 ARM64 Clippy passed. Actual Android runtime
+  still not observed. Native authenticated push/sync and real agent providers
+  remain out of scope of this verified preview.

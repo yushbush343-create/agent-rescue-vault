@@ -21,6 +21,65 @@ final class LayoutPolicy {
         if(count == 5) return effectiveWidth >= 5*68 ? count : 3;
         return widthDp / Math.max(1f, scale) >= 320 ? count : 2;
     }
+    /** The native renderer may display private titles, paths, bodies or receipt metadata. */
+    static boolean secureWindow(String title) {
+        if(title==null)return false;
+        switch(title){
+            case "Select context notes": case "Review exact context": case "Local review approved":
+            case "Context preparation history": case "Vault source path": case "Vault source selection":
+            case "Review vault source": case "Review Git note request": case "Public Git note retrieval":
+            case "Review downloaded Git note": case "Git note review approved": case "Git note import result":
+            case "Import with path label": case "Imported notes": case "Read note":
+            case "Note relationships": case "Compare copies": case "Choose comparison":
+            case "Remove copy": case "Review Markdown":
+                return true;
+            default:return false;
+        }
+    }
+    static boolean canClearSecureWindow(boolean sameMountedRoot,boolean attached,boolean drawn,String title) {
+        return sameMountedRoot&&attached&&drawn&&!secureWindow(title);
+    }
+    static boolean exactPrivateInput(String title) {
+        return "Vault source path".equals(title)||"Import with path label".equals(title);
+    }
+    static boolean preserveInputDraft(boolean lifecycleRefresh,boolean sameDestination,String title) {
+        // Preserve only an in-memory draft across a configuration/resume redraw;
+        // never override a new destination or a normal Rust action's field value.
+        return lifecycleRefresh&&sameDestination&&exactPrivateInput(title);
+    }
+    static boolean pagedReview(String title) {
+        return "Review exact context".equals(title)||"Review vault source".equals(title)
+                ||"Review downloaded Git note".equals(title)||"Read note".equals(title)
+                ||"Context preparation history".equals(title);
+    }
+    static boolean reviewPageButton(String screen,String button) {
+        if("Review exact context".equals(screen)||"Review vault source".equals(screen))
+            return "Next review page".equals(button)||"Previous review page".equals(button);
+        if("Review downloaded Git note".equals(screen))
+            return "Next note page".equals(button)||"Previous note page".equals(button);
+        if("Read note".equals(screen))
+            return "Next text page".equals(button)||"Previous text page".equals(button);
+        if("Context preparation history".equals(screen))
+            return "Next receipts".equals(button)||"Previous receipts".equals(button);
+        return false;
+    }
+    static boolean reviewPageAnchor(String screen,String text,int role) {
+        if(text==null)return false;
+        if("Review exact context".equals(screen)||"Review vault source".equals(screen))
+            return role==2&&text.matches("Page [1-9][0-9]* of [1-9][0-9]*");
+        if("Review downloaded Git note".equals(screen))
+            return role==2&&text.matches("Note page [1-9][0-9]* of [1-9][0-9]*");
+        if("Read note".equals(screen))
+            return role==1&&text.matches("Copy [1-9][0-9]* · Page [1-9][0-9]* of [1-9][0-9]*");
+        if("Context preparation history".equals(screen))
+            return role==1&&text.matches("Page [1-9][0-9]* of [1-9][0-9]*");
+        return false;
+    }
+    static boolean jumpReviewPage(boolean pageAction,boolean sameDestination,String oldScreen,String newScreen) {
+        // Only an explicit previous/next control can skip repeated metadata.
+        // First entry, unrelated navigation and configuration redraw start normally.
+        return pageAction&&!sameDestination&&pagedReview(newScreen)&&newScreen.equals(oldScreen);
+    }
     static int motionMs(boolean animate, boolean enabled, boolean sameDestination) {
         return animate && enabled && !sameDestination ? 180 : 0;
     }

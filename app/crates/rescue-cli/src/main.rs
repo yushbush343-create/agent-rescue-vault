@@ -2,7 +2,7 @@ use rescue_core::memory_export::{render_task_history, write_new_markdown};
 use rescue_core::{Project, TaskState, database::DatabaseStore as Store};
 use std::path::{Path, PathBuf};
 fn usage() -> &'static str {
-    "usage: rescue-cli <store-dir> <projects | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | check-public-remote OWNER REPO | inspect-public-pack OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-tree-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-shallow-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-shallow-tree-response ADVERTISEMENT_FILE RESPONSE_FILE BRANCH REVIEWED_SHA1 | reconcile-note VAULT_ID NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE> (each reconciliation SOURCE: absent or file:PATH; Unix only)"
+    "usage: rescue-cli <store-dir> <projects | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | check-public-remote OWNER REPO | inspect-public-pack OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-tree-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-shallow-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-shallow-tree-response ADVERTISEMENT_FILE RESPONSE_FILE BRANCH REVIEWED_SHA1 | inspect-public-note OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | inspect-pack-shallow-note-response ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | reconcile-note VAULT_ID NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE> (each reconciliation SOURCE: absent or file:PATH; Unix only)"
 }
 /// Read only a caller-selected regular snapshot. Missing or inaccessible
 /// files are errors, never evidence of a deleted note. The input is not
@@ -131,6 +131,24 @@ fn print_tree_summary(
     Ok(())
 }
 
+/// Read-only metadata from the typed source of a selected note. This is
+/// deliberately not a body preview or user approval: the CLI has no confirm
+/// or import operation and drops the ephemeral candidate after printing.
+fn print_note_metadata(candidate: &rescue_core::git_public_snapshot::PublicGitNoteCandidate) {
+    let review = candidate.review();
+    let source = review.source();
+    println!("Read-only selected Git note metadata (not approval or import)");
+    println!("Origin: {:?}", source.origin());
+    println!("Source: {:?}/{:?}", source.owner(), source.repo());
+    println!("Branch: {:?}", source.branch());
+    println!("Commit: {}", source.commit_id());
+    println!("Root tree: {}", source.root_tree_id());
+    println!("Path: {:?}", source.path());
+    println!("Blob: {}", source.blob_id());
+    println!("Byte count: {}", review.byte_count());
+    println!("Review digest: {}", review.digest());
+}
+
 fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let [root, command, rest @ ..] = args else {
         return Err(usage().into());
@@ -179,6 +197,65 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 "Read-only selected note snapshots (not live Git status or verified ancestry)"
             );
             println!("{:?}", result.kind());
+            return Ok(());
+        }
+        ("inspect-public-note", [owner, repo, branch, reviewed_oid, path, blob]) => {
+            let candidate = rescue_core::git_public_snapshot::fetch_public_git_note(
+                owner,
+                repo,
+                branch,
+                reviewed_oid,
+                path,
+                blob,
+            )?;
+            print_note_metadata(&candidate);
+            return Ok(());
+        }
+        (
+            "inspect-pack-shallow-note-response",
+            [
+                advertisement_file,
+                response_file,
+                owner,
+                repo,
+                branch,
+                reviewed_oid,
+                path,
+                blob,
+            ],
+        ) => {
+            use rescue_core::{
+                git_fetch::{
+                    MAX_PACK_BYTES, MAX_SHALLOW_RESPONSE_OVERHEAD, decode_fetch_pack,
+                    prepare_shallow_branch_fetch, verify_fetch_envelope,
+                },
+                git_note_review::GitNoteSelection,
+                git_public_snapshot::PublicGitNoteCandidate,
+                git_remote::MAX_ADVERTISEMENT_BYTES,
+            };
+            let ad = read_regular_snapshot(advertisement_file, MAX_ADVERTISEMENT_BYTES)?;
+            let request = prepare_shallow_branch_fetch(&ad, branch)?;
+            if request.object_id() != reviewed_oid {
+                return Err("selected branch tip changed; review the advertisement again".into());
+            }
+            let bytes = read_regular_snapshot(
+                response_file,
+                MAX_PACK_BYTES + MAX_SHALLOW_RESPONSE_OVERHEAD,
+            )?;
+            let envelope = verify_fetch_envelope(&request, &bytes)?;
+            let pack = decode_fetch_pack(&request, &envelope)?;
+            let candidate = PublicGitNoteCandidate::from_local_snapshot(
+                pack,
+                GitNoteSelection {
+                    owner,
+                    repo,
+                    branch,
+                    commit_id: reviewed_oid,
+                    path,
+                    blob_id: blob,
+                },
+            )?;
+            print_note_metadata(&candidate);
             return Ok(());
         }
         ("inspect-public-shallow-tree", [owner, repo, branch, reviewed_oid]) => {

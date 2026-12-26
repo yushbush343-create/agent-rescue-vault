@@ -326,5 +326,33 @@ mod origin_tests {
             GitNoteOrigin::PublicGitHubShallowFetch
         );
         assert_eq!(approved.digest(), digest);
+        // Exercise persistence with the sealed synthetic reviewed artifact.
+        // This fixture is not proof of a live remote fetch.
+        let dir = tempfile::tempdir().unwrap();
+        let library = crate::memory_library::MemoryLibrary::new(dir.path());
+        let remote_id = library.import_approved_git_note(approved).unwrap().0;
+        let local_digest = local.digest().to_owned();
+        let local_approved = local.confirm(&pack, selection, &local_digest).unwrap();
+        let local_id = library.import_approved_git_note(local_approved).unwrap().0;
+        assert_ne!(remote_id, local_id);
+        let reopened = crate::memory_library::MemoryLibrary::new(dir.path());
+        assert_eq!(
+            reopened
+                .get(remote_id)
+                .unwrap()
+                .git_source()
+                .unwrap()
+                .origin(),
+            GitNoteOrigin::PublicGitHubShallowFetch
+        );
+        assert_eq!(
+            reopened
+                .get(local_id)
+                .unwrap()
+                .git_source()
+                .unwrap()
+                .origin(),
+            GitNoteOrigin::LocalSnapshot
+        );
     }
 }
