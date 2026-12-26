@@ -88,3 +88,11 @@
 - Assignment, release and handoff events contain no agent name/ID in the public reviewed metadata export. Older snapshots lacking these new events remain readable; old builds cannot necessarily read the new event variants. No historical ownership events invented.
 - QA14 package dev.agentrescue.mobile.qa13, version 14/0.1.13, 2,359,893 bytes. SHA256 1d8ea233d7351ce06a5b3662a32480b1177a96d1f9042ed49fc142931f04e11a. Same signing identity as QA13 so it can update without deleting existing data. Signed ARM64 build and package checks passed.
 - Device acceptance remains pending; no actual phone or emulator execution.
+
+## QA15 — private recovery checkpoint context
+- 130 Rust test entries passed, zero failures/skips, host and ARM64 Clippy passed.
+- Schema 3 migrates existing v1/v2 SQLite state. Durable checkpoints bind a validated interrupted task, exact source revision, checksum and source snapshot. Duplicate identical save is idempotent; changed content at same source revision fails closed. Stale revision and non-current recovery context cannot silently become current.
+- New controller workflow test verifies custom multiline summary, blank next action rejection, persistence across reopen, selected handoff preserving actual saved context, and no automatic resume.
+- Three controller-derived host preview screens inspected. Native Android multiline input, keyboard and animation QA still not run.
+- QA15 signed ARM64 debug APK, package dev.agentrescue.mobile.qa15, version 15/0.1.14, 2,376,277 bytes. SHA256 1bf255f54ca90c96f38f883faa52e22e45b4904c049912e83ef99e878a68e6dd. Package checks passed. New package because previous temporary signing identity was unavailable.
+- Checkpoint data is private, descriptive and non-executing; no external files, commands or provider calls, no cloud sync. Existing apps/data unchanged.

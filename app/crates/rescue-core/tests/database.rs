@@ -221,15 +221,17 @@ fn schema_one_upgrades_without_losing_saved_project() {
         .save(&Project::new("demo", "Demo").unwrap(), None)
         .unwrap();
     let conn = rusqlite::Connection::open(dir.path().join("agent-rescue.sqlite3")).unwrap();
-    conn.execute_batch("DROP TABLE handoffs; PRAGMA user_version=1;")
-        .unwrap();
+    conn.execute_batch(
+        "DROP TABLE recovery_checkpoints; DROP TABLE handoffs; PRAGMA user_version=1;",
+    )
+    .unwrap();
     drop(conn);
     assert_eq!(d.load("demo").unwrap(), p);
     let conn = rusqlite::Connection::open(dir.path().join("agent-rescue.sqlite3")).unwrap();
     assert_eq!(
         conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        2
+        3
     );
     assert_eq!(
         conn.query_row("SELECT COUNT(*) FROM handoffs", [], |r| r.get::<_, i64>(0))
@@ -492,4 +494,88 @@ fn database_state_directory_itself_must_not_be_symlinked() {
     symlink(other.path(), &logical).unwrap();
     assert!(DatabaseStore::new(logical).list_projects().is_err());
     assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn recovery_checkpoint_is_immutable_and_does_not_change_owner_or_revision() {
+    use rescue_core::{
+        agents::{AgentKind, AgentRole},
+        recovery::RecoveryContext,
+        simulation,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let db = DatabaseStore::new(dir.path());
+    let mut p = Project::new("demo", "Demo").unwrap();
+    p.add_task("work", "Work").unwrap();
+    p.register_agent("a", "Alpha", AgentRole::Developer, AgentKind::Simulated)
+        .unwrap();
+    simulation::start(&mut p, "work", "a").unwrap();
+    simulation::interrupt(&mut p, "work", "a").unwrap();
+    let p = db.save(&p, None).unwrap();
+    let ctx = RecoveryContext {
+        summary: "Actual work details".into(),
+        next_action: "Run the next local check".into(),
+        remaining_work: vec![],
+        attempted_solutions: vec![],
+        evidence: vec![],
+        artifacts: vec![],
+    };
+    let checkpoint = db
+        .save_recovery_checkpoint("demo", "work", p.revision(), ctx.clone())
+        .unwrap();
+    assert_eq!(db.load("demo").unwrap(), p);
+    assert_eq!(
+        db.save_recovery_checkpoint("demo", "work", p.revision(), ctx.clone())
+            .unwrap(),
+        checkpoint
+    );
+    let mut changed = ctx.clone();
+    changed.summary = "Different context".into();
+    assert!(
+        db.save_recovery_checkpoint("demo", "work", p.revision(), changed)
+            .is_err()
+    );
+    let reopened = DatabaseStore::new(dir.path());
+    assert_eq!(
+        reopened.latest_recovery_checkpoint("demo", "work").unwrap(),
+        Some(checkpoint.clone())
+    );
+    let mut newer = p.clone();
+    simulation::start(&mut newer, "work", "a").unwrap();
+    let newer = db.save(&newer, Some(p.revision())).unwrap();
+    assert!(
+        db.save_recovery_checkpoint("demo", "work", p.revision(), ctx)
+            .is_err()
+    );
+    assert!(checkpoint.validate_against(&newer).is_err());
+    assert_eq!(
+        reopened.latest_recovery_checkpoint("demo", "work").unwrap(),
+        Some(checkpoint)
+    );
+}
+
+#[test]
+fn schema_two_migrates_checkpoint_table_without_losing_existing_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = DatabaseStore::new(dir.path());
+    let first = db
+        .save(&Project::new("demo", "Demo").unwrap(), None)
+        .unwrap();
+    let c = rusqlite::Connection::open(dir.path().join("agent-rescue.sqlite3")).unwrap();
+    c.execute_batch("DROP TABLE recovery_checkpoints; PRAGMA user_version=2;")
+        .unwrap();
+    drop(c);
+    assert_eq!(db.load("demo").unwrap(), first);
+    let c = rusqlite::Connection::open(dir.path().join("agent-rescue.sqlite3")).unwrap();
+    assert_eq!(
+        c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        c.query_row("SELECT COUNT(*) FROM recovery_checkpoints", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
 }

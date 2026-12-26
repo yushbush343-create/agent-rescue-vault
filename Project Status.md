@@ -148,3 +148,16 @@ Phase 2 implementation checklist covered in the local MVP; actual device
 acceptance remains open, as does richer provider workflow. Phase 1 is not
 fully device-verified. Next: improve durable recovery context and explicit
 recovery workflow in Phase 3 while preserving local security and data.
+
+## QA15 — Phase 3 rescue engine checkpoint context
+Private immutable recovery checkpoint storage with schema 3 migration, exact
+snapshot/revision validation, duplicate-save guard, bounded history; two-step
+native multiline summary/next-action editor and review screen. Checkpoint
+does not change ownership or resume execution. Selected handoff reuses exact
+matching context; stale context remains historical. 130 Rust tests pass, host
+and ARM64 Clippy pass, signed APK verified, three controller-derived previews
+inspected. QA15 dev.agentrescue.mobile.qa15 version 15/0.1.14 SHA256
+1bf255f54ca90c96f38f883faa52e22e45b4904c049912e83ef99e878a68e6dd.
+Actual device QA and automated real agent interruption/stall detection remain
+open. Existing QA14 independent app preserved. Next: explicit local restoration
+and bounded checkpoint history; no automatic remote execution claims.

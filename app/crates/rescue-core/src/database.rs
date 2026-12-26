@@ -15,7 +15,8 @@ use std::{
 };
 
 const DB_NAME: &str = "agent-rescue.sqlite3";
-const SCHEMA: i64 = 2;
+const SCHEMA: i64 = 3;
+const RECOVERY_TABLE: &str = "CREATE TABLE recovery_checkpoints(project_id TEXT NOT NULL REFERENCES projects(id),task_id TEXT NOT NULL,source_revision INTEGER NOT NULL CHECK(source_revision>0),payload BLOB NOT NULL CHECK(length(payload)<=131072),snapshot BLOB NOT NULL CHECK(length(snapshot)<=4194304),PRIMARY KEY(project_id,task_id,source_revision));";
 const HANDOFF_TABLE: &str = "CREATE TABLE handoffs (project_id TEXT NOT NULL REFERENCES projects(id), task_id TEXT NOT NULL, source_revision INTEGER NOT NULL CHECK(source_revision>0), result_revision INTEGER NOT NULL CHECK(result_revision=source_revision+1), to_agent TEXT NOT NULL, payload BLOB NOT NULL CHECK(length(payload)<=131072), snapshot BLOB NOT NULL CHECK(length(snapshot)<=4194304), PRIMARY KEY(project_id,task_id,source_revision));";
 const APP_ID: i64 = 0x4152_4553;
 pub const MAX_CATALOG_PROJECTS: usize = 256;
@@ -160,10 +161,15 @@ impl DatabaseStore {
             }
             tx.execute_batch("CREATE TABLE projects (id TEXT PRIMARY KEY NOT NULL, revision INTEGER NOT NULL CHECK(revision > 0), payload BLOB NOT NULL CHECK(length(payload) <= 4194304), legacy_digest TEXT);")?;
             tx.execute_batch(HANDOFF_TABLE)?;
+            tx.execute_batch(RECOVERY_TABLE)?;
             tx.pragma_update(None, "application_id", APP_ID)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
         } else if version == 1 && app == APP_ID {
             tx.execute_batch(HANDOFF_TABLE)?;
+            tx.execute_batch(RECOVERY_TABLE)?;
+            tx.pragma_update(None, "user_version", SCHEMA)?;
+        } else if version == 2 && app == APP_ID {
+            tx.execute_batch(RECOVERY_TABLE)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
         } else if version != SCHEMA || app != APP_ID {
             return Err(RescueError::Invalid("unknown database schema"));
@@ -499,6 +505,85 @@ impl DatabaseStore {
             to_agent,
             result_revision,
         })
+    }
+    /// Persist a private, immutable checkpoint without transferring ownership,
+    /// changing task state or increasing the project revision.
+    pub fn save_recovery_checkpoint(
+        &self,
+        project: &str,
+        task: &str,
+        expected: u64,
+        context: crate::recovery::RecoveryContext,
+    ) -> Result<crate::recovery::RecoveryPackage> {
+        validate_id(project)?;
+        validate_id(task)?;
+        let mut c = self.connect()?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let p = self
+            .import(&tx, project)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "project not found"))?;
+        if p.revision() != expected {
+            return Err(RescueError::Conflict {
+                expected: Some(expected),
+                actual: Some(p.revision()),
+            });
+        }
+        let pack = crate::recovery::RecoveryPackage::create(&p, task, context)?;
+        let revision =
+            i64::try_from(expected).map_err(|_| RescueError::Invalid("revision overflow"))?;
+        let existing:Option<Vec<u8>>=tx.query_row("SELECT payload FROM recovery_checkpoints WHERE project_id=?1 AND task_id=?2 AND source_revision=?3",params![project,task,revision],|r|{
+            let bytes=r.get_ref(0)?.as_blob()?;if bytes.len()>crate::recovery::MAX_PACKAGE_BYTES{return Err(rusqlite::Error::InvalidQuery);}Ok(bytes.to_vec())
+        }).optional()?;
+        if let Some(bytes) = existing {
+            let stored = crate::recovery::RecoveryPackage::from_json(&bytes)?;
+            stored.validate_against(&p)?;
+            if stored != pack {
+                return Err(RescueError::Invalid(
+                    "checkpoint already saved for this revision",
+                ));
+            }
+            tx.commit()?;
+            return Ok(stored);
+        }
+        let count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM recovery_checkpoints WHERE project_id=?1",
+            params![project],
+            |r| r.get(0),
+        )?;
+        if count >= 128 {
+            return Err(RescueError::Invalid("recovery checkpoint history limit"));
+        }
+        tx.execute("INSERT INTO recovery_checkpoints(project_id,task_id,source_revision,payload,snapshot)VALUES(?1,?2,?3,?4,?5)",params![project,task,revision,pack.to_json()?,encode_project(&p)?])?;
+        tx.commit()?;
+        Ok(pack)
+    }
+    /// Return the latest checkpoint as historical evidence, validating its
+    /// immutable source snapshot rather than claiming that it is current.
+    pub fn latest_recovery_checkpoint(
+        &self,
+        project: &str,
+        task: &str,
+    ) -> Result<Option<crate::recovery::RecoveryPackage>> {
+        validate_id(project)?;
+        validate_id(task)?;
+        let c = self.connect()?;
+        let row:Option<(i64,Vec<u8>,Vec<u8>)>=c.query_row("SELECT source_revision,payload,snapshot FROM recovery_checkpoints WHERE project_id=?1 AND task_id=?2 ORDER BY source_revision DESC LIMIT 1",params![project,task],|r|{
+            let payload=r.get_ref(1)?.as_blob()?;let snapshot=r.get_ref(2)?.as_blob()?;
+            if payload.len()>crate::recovery::MAX_PACKAGE_BYTES||snapshot.len() as u64>MAX_BYTES{return Err(rusqlite::Error::InvalidQuery);}
+            Ok((r.get(0)?,payload.to_vec(),snapshot.to_vec()))
+        }).optional()?;
+        row.map(|(revision, payload, snapshot)| {
+            let package = crate::recovery::RecoveryPackage::from_json(&payload)?;
+            let p = decode_project(project, &snapshot)?;
+            if package.task_id() != task
+                || i64::try_from(package.project_revision()).ok() != Some(revision)
+            {
+                return Err(RescueError::Integrity);
+            }
+            package.validate_against(&p)?;
+            Ok(package)
+        })
+        .transpose()
     }
     pub fn integrity_check(&self) -> Result<String> {
         let c = self.connect()?;

@@ -14,6 +14,8 @@ enum Screen {
     Dependencies,
     Assignment,
     Handoff,
+    CheckpointSummary,
+    CheckpointNext,
     Main,
     Settings,
     NewProject,
@@ -34,6 +36,9 @@ enum Command {
     SaveDependencies,
     AssignSelected(String),
     HandoffSelected(String),
+    CheckpointContinue,
+    CheckpointSave,
+    ReviewCheckpoint,
     AssignmentPage(usize),
     ReleaseAssigned,
     CreateProject,
@@ -66,6 +71,7 @@ enum Widget {
     Choice(String, Command, bool),
     Check(String, Command, bool),
     Progress(Option<u8>),
+    ContextInput(String, String),
     SecondaryButton(String, Command),
     FocusRow(String, String, String),
 }
@@ -170,6 +176,8 @@ struct Controller {
     confirmed_feedback: bool,
     dependency_draft: Vec<String>,
     editor_page: usize,
+    checkpoint_summary: String,
+    checkpoint_review: Option<rescue_core::recovery::RecoveryPackage>,
 }
 impl Controller {
     fn new(root: &Path, system_dark: bool) -> Self {
@@ -205,6 +213,8 @@ impl Controller {
             confirmed_feedback: false,
             dependency_draft: Vec::new(),
             editor_page: 0,
+            checkpoint_summary: String::new(),
+            checkpoint_review: None,
         };
         if screen == Screen::Projects {
             controller.refresh_catalog();
@@ -232,6 +242,7 @@ impl Controller {
             Screen::Dependencies | Screen::Assignment | Screen::Handoff => {
                 Command::Screen(Screen::Main)
             }
+            Screen::CheckpointSummary | Screen::CheckpointNext => Command::Screen(Screen::Main),
             Screen::Settings => Command::Screen(self.settings_return),
             Screen::NewTask | Screen::NewAgent | Screen::RenameTask | Screen::Progress => {
                 Command::Screen(Screen::Main)
@@ -281,6 +292,9 @@ impl Controller {
             self.ui.refresh();
             self.detail_from_recovery = false;
         }
+        if screen == Screen::CheckpointSummary {
+            self.checkpoint_summary.clear();
+        }
         self.screen = screen;
         self.dependency_draft.clear();
         self.editor_page = 0;
@@ -323,6 +337,8 @@ impl Controller {
                 | Screen::NewAgent
                 | Screen::RenameTask
                 | Screen::Progress
+                | Screen::CheckpointSummary
+                | Screen::CheckpointNext
         ) {
             // Bound raw untrusted keyboard input before retaining it.
             if input.len() > 4096 {
@@ -359,6 +375,7 @@ impl Controller {
         match cmd {
             Command::OpenProject(id) => {
                 self.detail_from_recovery = false;
+                self.checkpoint_review = None;
                 let project = self.store()?.load(&id)?;
                 self.ui.project_id = id;
                 self.ui.project = Some(project);
@@ -381,6 +398,7 @@ impl Controller {
                 self.ui
                     .activate(Action::SelectTask(index), Layout::for_view(360, 640));
                 self.detail_from_recovery = true;
+                self.checkpoint_review = None;
                 self.screen = Screen::Main;
             }
             Command::RecoveryPage(page) => {
@@ -452,6 +470,65 @@ impl Controller {
                 self.ui.status = "LOCAL CHECKPOINT SAVED";
                 self.choose_screen(Screen::Main);
             }
+            Command::CheckpointContinue => {
+                if self.screen != Screen::CheckpointSummary || self.draft.trim().is_empty() {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "enter a checkpoint summary",
+                    ));
+                }
+                self.checkpoint_summary = self.draft.clone();
+                self.draft.clear();
+                self.screen = Screen::CheckpointNext;
+            }
+            Command::CheckpointSave => {
+                if self.screen != Screen::CheckpointNext {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "checkpoint editor closed",
+                    ));
+                }
+                let original = self.project()?;
+                let revision = original.revision();
+                if self.edit_revision != Some(revision) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "draft stale; reopen checkpoint",
+                    ));
+                }
+                let task = self
+                    .ui
+                    .current_task()
+                    .ok_or(rescue_core::RescueError::Invalid("no selected task"))?;
+                let ctx = rescue_core::recovery::RecoveryContext {
+                    summary: self.checkpoint_summary.clone(),
+                    next_action: self.draft.clone(),
+                    remaining_work: vec![],
+                    attempted_solutions: vec![],
+                    evidence: vec![],
+                    artifacts: vec![],
+                };
+                let checkpoint = self.store()?.save_recovery_checkpoint(
+                    original.id(),
+                    task.id(),
+                    revision,
+                    ctx,
+                )?;
+                self.checkpoint_review = Some(checkpoint);
+                self.ui.status = "RECOVERY CHECKPOINT SAVED";
+                self.choose_screen(Screen::Main);
+                self.checkpoint_summary.clear();
+            }
+            Command::ReviewCheckpoint => {
+                let p = self.project()?;
+                let task = self
+                    .ui
+                    .current_task()
+                    .ok_or(rescue_core::RescueError::Invalid("no selected task"))?;
+                self.checkpoint_review = self
+                    .store()?
+                    .latest_recovery_checkpoint(p.id(), task.id())?;
+                if self.checkpoint_review.is_none() {
+                    self.ui.status = "NO SAVED RECOVERY CHECKPOINT";
+                }
+            }
             Command::HandoffSelected(agent) => {
                 if self.screen != Screen::Handoff {
                     return Err(rescue_core::RescueError::Invalid("handoff editor closed"));
@@ -477,7 +554,13 @@ impl Controller {
                     .assignee(&id)
                     .ok_or(rescue_core::RescueError::Invalid("no owner"))?
                     .to_owned();
-                let package = Ui::recovery_package(original, &id)?;
+                let checkpoint = self
+                    .store()?
+                    .latest_recovery_checkpoint(original.id(), &id)?;
+                let package = match checkpoint {
+                    Some(p) if p.validate_against(original).is_ok() => p,
+                    _ => Ui::recovery_package(original, &id)?,
+                };
                 let (p, receipt) = self.store()?.handoff_simulated(
                     original.id(),
                     &id,
@@ -560,7 +643,11 @@ impl Controller {
             Command::Screen(Screen::Main) => {
                 if matches!(
                     self.screen,
-                    Screen::Dependencies | Screen::Assignment | Screen::Handoff
+                    Screen::Dependencies
+                        | Screen::Assignment
+                        | Screen::Handoff
+                        | Screen::CheckpointSummary
+                        | Screen::CheckpointNext
                 ) {
                     self.ui.refresh();
                 }
@@ -591,6 +678,16 @@ impl Controller {
                 {
                     return Err(rescue_core::RescueError::Invalid("assignment unavailable"));
                 }
+                if screen == Screen::CheckpointSummary
+                    && !self
+                        .ui
+                        .current_task()
+                        .is_some_and(|t| t.state() == TaskState::Interrupted)
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "interrupt task before recording recovery context",
+                    ));
+                }
                 if screen == Screen::Handoff
                     && !self
                         .ui
@@ -606,6 +703,7 @@ impl Controller {
             Command::Action(action) => {
                 if matches!(action, Action::Navigate(_) | Action::SelectTask(_)) {
                     self.detail_from_recovery = false;
+                    self.checkpoint_review = None;
                 }
                 self.ui.activate(action, Layout::for_view(360, 640));
                 self.screen = Screen::Main;
@@ -756,6 +854,8 @@ impl Controller {
             Screen::Dependencies => "Prerequisites",
             Screen::Assignment => "Choose agent",
             Screen::Handoff => "Choose handoff recipient",
+            Screen::CheckpointSummary => "Recovery checkpoint",
+            Screen::CheckpointNext => "Next action",
             Screen::Settings => "Settings",
             Screen::NewProject => "New project",
             Screen::NewTask => "New task",
@@ -890,6 +990,40 @@ impl Controller {
                     Command::Action(Action::Navigate(Route::Dashboard)),
                 );
             }
+            Screen::CheckpointSummary | Screen::CheckpointNext => {
+                let Some(task) = self.ui.current_task() else {
+                    p.error("Task unavailable");
+                    return p;
+                };
+                p.secondary(task.title());
+                p.step(
+                    "Describe current work",
+                    "Private recovery context",
+                    self.screen == Screen::CheckpointNext,
+                    self.screen == Screen::CheckpointSummary,
+                );
+                p.step(
+                    "Record next action",
+                    "A specific next step",
+                    false,
+                    self.screen == Screen::CheckpointNext,
+                );
+                p.text("Stored privately on this device. Do not include passwords, API keys or private reasoning.");
+                if self.screen == Screen::CheckpointSummary {
+                    p.widgets.push(Widget::ContextInput(
+                        "What was completed or blocked?".into(),
+                        self.draft.clone(),
+                    ));
+                    p.button("Continue", Command::CheckpointContinue);
+                } else {
+                    p.widgets.push(Widget::ContextInput(
+                        "What should the next agent do?".into(),
+                        self.draft.clone(),
+                    ));
+                    p.button("Save immutable checkpoint", Command::CheckpointSave);
+                }
+                p.button("Cancel", Command::Screen(Screen::Main));
+            }
             Screen::Dependencies | Screen::Assignment | Screen::Handoff => {
                 let Some(project) = self.ui.project.as_ref() else {
                     p.error("Workspace unavailable");
@@ -932,7 +1066,7 @@ impl Controller {
                     p.button("Save prerequisites", Command::SaveDependencies);
                 } else {
                     p.text(
-                        "Select an available local simulator. Assignment does not start execution.",
+                        if self.screen==Screen::Handoff {"Choose an available simulator. The task stays interrupted. A checkpoint that matches this exact revision will be included; otherwise a basic local simulation context is recorded."}else{"Select an available local simulator. Assignment does not start execution."},
                     );
                     let agents = available_agents(project).collect::<Vec<_>>();
                     let pages = agents.len().div_ceil(6).max(1);
@@ -1154,6 +1288,17 @@ impl Controller {
                                 p.info("Readiness", if blocked==0 {"All prerequisites completed".to_owned()}else{format!("{blocked} unfinished prerequisite{}",if blocked==1{""}else{"s"})}, if blocked==0{"Ready"}else{"Waiting"});
                             }
                             p.widgets.push(Widget::Progress(task.reported_progress()));
+                            if task.state()==TaskState::Interrupted{
+                                p.heading("Recovery context");
+                                p.button("Write recovery checkpoint",Command::Screen(Screen::CheckpointSummary));
+                            }
+                            p.button("Review saved checkpoint",Command::ReviewCheckpoint);
+                            if let Some(checkpoint)=self.checkpoint_review.as_ref().filter(|r|r.project_id()==project.id()&&r.task_id()==task.id()){
+                                let current=checkpoint.validate_against(project).is_ok();
+                                p.info("Private checkpoint",format!("Source revision {}",checkpoint.project_revision()),if current{"Current"}else{"Historical"});
+                                p.text(checkpoint.context().summary.clone());
+                                p.secondary(format!("Next: {}",checkpoint.context().next_action));
+                            }
                             for (action,label) in self.ui.details_actions().into_iter().flatten(){
                                 if action==Action::Assign {p.button("Choose simulated agent",Command::Screen(Screen::Assignment));continue;}
                                 if action==Action::Handoff {p.button("Choose handoff recipient",Command::Screen(Screen::Handoff));continue;}
@@ -1291,6 +1436,8 @@ fn primary_action(cmd: &Command) -> bool {
                     | Screen::Recovery
                     | Screen::Assignment
             )
+            | Command::CheckpointContinue
+            | Command::CheckpointSave
             | Command::SaveDependencies
             | Command::Action(Action::Start | Action::Assign | Action::Complete)
     )
@@ -1387,6 +1534,22 @@ mod jni_bridge {
                     )?
                     .v()?;
                     env.delete_local_ref(label);
+                }
+                Widget::ContextInput(label, value) => {
+                    let label = env.new_string(label)?;
+                    let value = env.new_string(value)?;
+                    env.call_method(
+                        activity,
+                        jni_str!("addContextInput"),
+                        jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"),
+                        &[
+                            JValue::Object(label.as_ref()),
+                            JValue::Object(value.as_ref()),
+                        ],
+                    )?
+                    .v()?;
+                    env.delete_local_ref(label);
+                    env.delete_local_ref(value);
                 }
                 Widget::Progress(value) => {
                     env.call_method(
@@ -1711,6 +1874,8 @@ mod jni_bridge {
                                 | Screen::NewAgent
                                 | Screen::RenameTask
                                 | Screen::Progress
+                                | Screen::CheckpointSummary
+                                | Screen::CheckpointNext
                         ) {
                             render(env, &activity, s)?;
                         }
@@ -1834,6 +1999,7 @@ mod tests {
                     Widget::Event(t,d,seq) => writeln!(out,"<div class=event><strong>{}</strong><small>{}</small><em>{}</em></div>",escape(&t),escape(&d),escape(&seq)),
                     Widget::Choice(t,_,selected) => writeln!(out,"<div class='row'><strong>{}</strong><small>{}</small></div>",escape(&t),if selected{"Selected"}else{"Not selected"}),
                     Widget::Check(t,cmd,selected)=>{assert!(matches!(cmd,Command::ToggleDependency(_)));writeln!(out,"<div class=row><strong>{}</strong><small>{}</small></div>",escape(&t),if selected{"Checked"}else{"Unchecked"})},
+                    Widget::ContextInput(label,value)=>writeln!(out,"<label>{}<textarea readonly>{}</textarea></label>",escape(&label),escape(&value)),
                     Widget::Progress(v)=>writeln!(out,"<div class=row><strong>Reported progress</strong><small>{}</small></div>",v.map(|n|format!("{n}%")).unwrap_or("Not reported".into())),
                     Widget::Toolbar(t,_) => { assert_eq!(t,"Settings"); Ok(()) },
                     Widget::Step(t,d,done,active) => writeln!(out,"<div class='step {}'><strong>{}</strong><small>{}</small></div>",if done{"done"}else if active{"active"}else{""},escape(&t),escape(&d)),
@@ -1881,6 +2047,16 @@ mod tests {
         command(&mut c, Command::SaveProgress, "40");
         command(&mut c, Command::Action(Action::Interrupt), "");
         dump(c.presentation(), "Interrupted task", &mut out);
+        command(&mut c, Command::Screen(Screen::CheckpointSummary), "");
+        dump(c.presentation(), "Checkpoint summary", &mut out);
+        command(
+            &mut c,
+            Command::CheckpointContinue,
+            "Geometry validated; export test pending",
+        );
+        dump(c.presentation(), "Next action", &mut out);
+        command(&mut c, Command::CheckpointSave, "Run the export fixture");
+        dump(c.presentation(), "Saved checkpoint", &mut out);
         command(&mut c, Command::Screen(Screen::Handoff), "");
         dump(c.presentation(), "Handoff recipient", &mut out);
         assert!(c.back());
@@ -1902,6 +2078,63 @@ mod tests {
             std::fs::write(path, out).unwrap();
         }
     }
+    #[test]
+    fn custom_checkpoint_survives_reopen_and_is_used_by_selected_handoff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Checkpoint");
+        for name in ["Alpha", "Beta"] {
+            command(&mut c, Command::Screen(Screen::NewAgent), "");
+            command(&mut c, Command::CreateAgent, name);
+        }
+        command(&mut c, Command::Screen(Screen::NewTask), "");
+        command(&mut c, Command::CreateTask, "Work");
+        command(&mut c, Command::Action(Action::SelectTask(0)), "");
+        command(&mut c, Command::Screen(Screen::Assignment), "");
+        command(&mut c, Command::AssignSelected("sim-1".into()), "");
+        command(&mut c, Command::Action(Action::Start), "");
+        command(&mut c, Command::Action(Action::Interrupt), "");
+        let revision = c.project().unwrap().revision();
+        command(&mut c, Command::Screen(Screen::CheckpointSummary), "");
+        command(
+            &mut c,
+            Command::CheckpointContinue,
+            "Reviewed geometry\nOne failure remains",
+        );
+        c.execute(Command::CheckpointSave, String::new());
+        assert!(!c.error.is_empty());
+        assert_eq!(c.screen, Screen::CheckpointNext);
+        command(&mut c, Command::CheckpointSave, "Rerun the fixture");
+        assert_eq!(c.project().unwrap().revision(), revision);
+        let project_id = c.project().unwrap().id().to_owned();
+        let mut reopened = Controller::new(tmp.path(), true);
+        command(&mut reopened, Command::OpenProject(project_id), "");
+        command(
+            &mut reopened,
+            Command::OpenRecoveryTask("task-1".into()),
+            "",
+        );
+        command(&mut reopened, Command::ReviewCheckpoint, "");
+        assert_eq!(
+            reopened
+                .checkpoint_review
+                .as_ref()
+                .unwrap()
+                .context()
+                .summary,
+            "Reviewed geometry\nOne failure remains"
+        );
+        command(&mut reopened, Command::Screen(Screen::Handoff), "");
+        command(&mut reopened, Command::HandoffSelected("sim-2".into()), "");
+        let receipt = reopened.ui.last_handoff.as_ref().unwrap();
+        assert_eq!(receipt.package.context().next_action, "Rerun the fixture");
+        assert_eq!(
+            reopened.ui.current_task().unwrap().state(),
+            TaskState::Interrupted
+        );
+    }
+
     #[test]
     fn explicit_handoff_receipt_and_ownership_history_persist() {
         use rescue_core::tasks::ActivityKind;
@@ -2408,6 +2641,7 @@ mod tests {
                 | Widget::Choice(..)
                 | Widget::Check(..)
                 | Widget::Progress(..)
+                | Widget::ContextInput(..)
                 | Widget::SecondaryButton(..) => {
                     panic!("unexpected form widget")
                 }

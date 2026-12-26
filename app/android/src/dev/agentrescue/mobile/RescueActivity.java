@@ -321,6 +321,16 @@ public final class RescueActivity extends Activity {
         content.addView(fieldLabel,new LinearLayout.LayoutParams(-1,-2));space(content,8);
         content.addView(input,new LinearLayout.LayoutParams(-1,-2));space(content,14);
     }
+    private void addContextInput(String title,String value){
+        TextView field=label(title,15,foreground,true);space(content,12);content.addView(field);space(content,8);
+        input=new EditText(this);input.setId(View.generateViewId());field.setLabelFor(input.getId());
+        input.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE|InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        input.setSingleLine(false);input.setMinLines(4);input.setMaxLines(8);input.setGravity(Gravity.TOP|Gravity.START);
+        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(4096)});
+        input.setTextColor(foreground);input.setHintTextColor(secondary);input.setTextSize(16);input.setText(value);
+        input.setBackground(interactive(panel,border,8));input.setPadding(dp(14),dp(12),dp(14),dp(12));
+        content.addView(input,new LinearLayout.LayoutParams(-1,-2));space(content,10);
+    }
     private void addButton(int action,String title,boolean primary) {
         metricRow=null;metricCount=0;
         Button button=new Button(this);button.setAllCaps(false);button.setText(title);button.setTextSize(15);

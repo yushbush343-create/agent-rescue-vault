@@ -3,7 +3,7 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 
 - [ ] Phase 1 — Foundation (in progress)
 - [ ] Phase 2 — Task management (in progress)
-- [ ] Phase 3 — Rescue engine
+- [ ] Phase 3 — Rescue engine (in progress)
 - [ ] Phase 4 — Obsidian memory
 - [ ] Phase 5 — Agent connectivity
 - [ ] Phase 6 — Collaboration
@@ -46,6 +46,13 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [x] Locally reported progress, status transitions and existing task activity history
 - [x] Assignment/release/handoff activity types and explicit simulated recipient workflow (QA14)
 - [ ] Physical Android end-to-end task management and usability verification
+
+## Phase 3 checkpoint
+- [x] Durable selected simulated-agent handoff and receipt
+- [x] Immutable recovery checkpoint with user-authored summary and next action, validated snapshot and explicit review (QA15)
+- [ ] Local interruption recovery and checkpoint history usability
+- [ ] Real agent disconnect/stall evidence and distributed execution protection (requires provider integration)
+- [ ] Physical Android recovery workflow verification
 
 See [[Master Development Prompt]], [[Project Status]], [[Architecture]].
 

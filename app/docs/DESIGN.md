@@ -33,3 +33,6 @@ Prerequisites has a bounded paginated checkbox list with stable task IDs and rea
 
 ## QA14
 Handoff now opens a real recipient-selection screen, explains that the task stays interrupted, and uses the selected available simulated agent to save a durable receipt. Previously completed unassigned simulators are marked available and can be explicitly reused. The journal now includes assignment, release and handoff event types, distinct from verified execution.
+
+## QA15 — context continuity
+A two-step native recovery form uses the existing stitch rail to guide summary and a specific next action. Multiline input and explicit save/cancel retain keyboard accessibility. The detail panel exposes saved revision and current/historical status. A revision-matching package is reused by an explicitly selected handoff; older context remains readable history and is never treated as current. Private text is not included in public metadata export. No fake execution state.
