@@ -135,3 +135,32 @@ supports smart HTTP v0 advertisement with SHA-1/SHA-256 and ASCII ref names.
 Native Android runtime on the target Tecno and actual authenticated GitSync
 push/pull with the user's vault remain unverified. See
 [device acceptance checklist](docs/PHASE4-DEVICE-ACCEPTANCE.md).
+
+## QA27 isolated private Markdown checkout rehearsal (desktop CLI)
+
+This is **not** a full Git worktree, automatic synchronization, or a clone.
+Choose an existing, isolated application-private destination parent (owned by
+the current user, mode 0700); do not point it at a vault or source checkout.
+Use explicit copied shallow advertisement/response packets, the exact reviewed
+commit and one or more selected path/blob pairs (maximum 16 notes, each at
+most 64 KiB). For example, with placeholders substituted:
+
+    rescue-cli STORE preview-pack-private-checkout AD RESPONSE OWNER REPO BRANCH SHA1 DEST_ID PATH BLOB
+    rescue-cli STORE materialize-pack-private-checkout AD RESPONSE OWNER REPO BRANCH SHA1 DEST_ID PRIVATE_PARENT REVIEWED_DIGEST PATH BLOB
+
+Append more exact PATH BLOB pairs to either command when needed. The first
+prints only origin, commit/tree, destination ID, counts, and a review digest;
+it neither displays bodies nor creates an output. The second regenerates the
+same plan and requires that retained digest and a separately chosen private
+parent. Review the selected contents/source independently before approving:
+a digest alone does not establish human assent or remote identity.
+
+Only the selected exact Markdown bytes and a deterministic metadata manifest
+are published into a new directory named by DEST_ID. No .git, hooks, config,
+unselected files or source edits. Publication requires Linux/Android
+renameat2(RENAME_NOREPLACE); unsupported kernels/filesystems fail closed.
+Existing destination names (including symlinks) are never overwritten; an
+uncertain final fsync after successful publication is reported distinctly.
+CLI checks for recognizable Git/Obsidian markers and input packet containment,
+but that is not proof of destination authority. Actual Android runtime,
+provider access and authenticated synchronization remain unverified.

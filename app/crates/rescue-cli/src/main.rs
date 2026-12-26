@@ -2,7 +2,7 @@ use rescue_core::memory_export::{render_task_history, write_new_markdown};
 use rescue_core::{Project, TaskState, database::DatabaseStore as Store};
 use std::path::{Path, PathBuf};
 fn usage() -> &'static str {
-    "usage: rescue-cli <store-dir> <projects | list-sync-attempts PROJECT_ID [--show-details] | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | inspect-git-checkout CHECKOUT sha1|sha256 [--show-paths] | check-public-remote OWNER REPO | inspect-public-pack OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-tree-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-shallow-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-shallow-tree-response ADVERTISEMENT_FILE RESPONSE_FILE BRANCH REVIEWED_SHA1 | inspect-public-note OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | inspect-pack-shallow-note-response ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | compare-pack-shallow-snapshots OWNER REPO BRANCH BEFORE_AD BEFORE_RESPONSE BEFORE_SHA1 AFTER_AD AFTER_RESPONSE AFTER_SHA1 | plan-pack-shallow-note-write ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH OLD_COMMIT PATH OLD_BLOB REPLACEMENT_FILE AUTHOR_METADATA_FILE MESSAGE_FILE | verify-pack-shallow-note-receive-report ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH OLD_COMMIT PATH OLD_BLOB REPLACEMENT_FILE AUTHOR_METADATA_FILE MESSAGE_FILE REVIEWED_PLAN_DIGEST RECEIVE_AD_FILE REPORT_FILE | reconcile-note VAULT_ID NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE> (each reconciliation SOURCE: absent or file:PATH; author metadata file: four UTF-8 lines name/email/Unix seconds/timezone; Unix file reads only)"
+    "usage: rescue-cli <store-dir> <projects | list-sync-attempts PROJECT_ID [--show-details] | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | inspect-git-checkout CHECKOUT sha1|sha256 [--show-paths] | check-public-remote OWNER REPO | inspect-public-pack OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-tree-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-shallow-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-shallow-tree-response ADVERTISEMENT_FILE RESPONSE_FILE BRANCH REVIEWED_SHA1 | inspect-public-note OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | inspect-pack-shallow-note-response ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | compare-pack-shallow-snapshots OWNER REPO BRANCH BEFORE_AD BEFORE_RESPONSE BEFORE_SHA1 AFTER_AD AFTER_RESPONSE AFTER_SHA1 | plan-pack-shallow-note-write ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH OLD_COMMIT PATH OLD_BLOB REPLACEMENT_FILE AUTHOR_METADATA_FILE MESSAGE_FILE | verify-pack-shallow-note-receive-report ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH OLD_COMMIT PATH OLD_BLOB REPLACEMENT_FILE AUTHOR_METADATA_FILE MESSAGE_FILE REVIEWED_PLAN_DIGEST RECEIVE_AD_FILE REPORT_FILE | preview-pack-private-checkout AD RESPONSE OWNER REPO BRANCH SHA1 DEST_ID PATH BLOB [PATH BLOB ...] | materialize-pack-private-checkout AD RESPONSE OWNER REPO BRANCH SHA1 DEST_ID PRIVATE_PARENT REVIEWED_DIGEST PATH BLOB [PATH BLOB ...] | reconcile-note VAULT_ID NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE> (each reconciliation SOURCE: absent or file:PATH; author metadata file: four UTF-8 lines name/email/Unix seconds/timezone; Unix file reads only)"
 }
 /// Read only a caller-selected regular snapshot. Missing or inaccessible
 /// files are errors, never evidence of a deleted note. The input is not
@@ -437,6 +437,98 @@ fn print_sync_attempts(
     }
 }
 
+/// Explicit bounded paired path/blob inputs only. Caller labels are never remote evidence.
+fn checkout_plan_from_args(
+    snapshot: &rescue_core::git_public_snapshot::VerifiedPublicGitSnapshot,
+    reviewed_commit: &str,
+    destination_id: &str,
+    pairs: &[String],
+) -> Result<rescue_core::git_checkout_rehearsal::PrivateCheckoutPlan, Box<dyn std::error::Error>> {
+    use rescue_core::git_checkout_rehearsal::{
+        CheckoutSelection, MAX_CHECKOUT_NOTES, prepare_private_checkout,
+    };
+    if pairs.is_empty() || !pairs.len().is_multiple_of(2) || pairs.len() / 2 > MAX_CHECKOUT_NOTES {
+        return Err("select one to sixteen exact PATH BLOB pairs".into());
+    }
+    let selections = pairs
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| CheckoutSelection {
+            path: &pair[0],
+            blob_id: &pair[1],
+        })
+        .collect::<Vec<_>>();
+    Ok(prepare_private_checkout(
+        snapshot,
+        reviewed_commit,
+        destination_id,
+        &selections,
+    )?)
+}
+
+fn print_checkout_subset_metadata(
+    manifest: &rescue_core::git_checkout_rehearsal::CheckoutManifest,
+) {
+    println!("Origin: {:?}", manifest.origin());
+    println!("Commit: {}", manifest.commit_id());
+    println!("Root tree: {}", manifest.root_tree_id());
+    println!("Destination ID: {:?}", manifest.destination_id());
+    println!("Selected notes: {}", manifest.entries().len());
+    println!(
+        "Selected bytes: {}",
+        manifest
+            .entries()
+            .iter()
+            .map(|entry| entry.byte_count())
+            .sum::<usize>()
+    );
+}
+
+/// CLI defense in depth: require a separate destination, not an existing
+/// checkout/vault or its descendants, nor a parent holding input packets.
+/// The core independently requires an owner-only real directory and
+/// descriptor-relative atomic no-replace publishing. This marker check is
+/// not proof a directory is app-private or that no other application owns it.
+fn check_isolated_checkout_parent(
+    private_parent: &Path,
+    ad_file: &Path,
+    response_file: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let canonical = std::fs::canonicalize(private_parent)?;
+    let marker_present = |path: &Path| {
+        !matches!(std::fs::symlink_metadata(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    };
+    for ancestor in canonical.ancestors() {
+        let git = ancestor.join(".git");
+        let git_marker = match std::fs::symlink_metadata(&git) {
+            Ok(meta) if meta.is_dir() => {
+                ancestor == canonical
+                    || ["HEAD", "config", "objects"]
+                        .into_iter()
+                        .any(|marker| marker_present(&git.join(marker)))
+            }
+            Ok(_) => true, // gitfile or symlink
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        };
+        if git_marker || marker_present(&ancestor.join(".obsidian")) {
+            return Err(
+                "select an isolated private destination outside Git checkouts and Obsidian vaults"
+                    .into(),
+            );
+        }
+    }
+    for input in [ad_file, response_file] {
+        if std::fs::canonicalize(input)?.starts_with(&canonical) {
+            return Err(
+                "private destination must be separate from selected input packet files".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let [root, command, rest @ ..] = args else {
         return Err(usage().into());
@@ -590,6 +682,52 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             );
             println!("Generated pack bytes: {}", rehearsal.pack_bytes().len());
             println!("Status: {status:?}");
+            return Ok(());
+        }
+        (
+            "preview-pack-private-checkout",
+            [ad, response, owner, repo, branch, oid, dest, pairs @ ..],
+        ) => {
+            let snapshot = local_shallow_snapshot(ad, response, owner, repo, branch, oid)?;
+            let plan = checkout_plan_from_args(&snapshot, oid, dest, pairs)?;
+            println!(
+                "Preview of partial historical Markdown subset (not full Git checkout; no writes)"
+            );
+            print_checkout_subset_metadata(plan.manifest());
+            println!("Review digest: {}", plan.digest());
+            return Ok(());
+        }
+        (
+            "materialize-pack-private-checkout",
+            [
+                ad,
+                response,
+                owner,
+                repo,
+                branch,
+                oid,
+                dest,
+                private_parent,
+                reviewed_digest,
+                pairs @ ..,
+            ],
+        ) => {
+            let snapshot = local_shallow_snapshot(ad, response, owner, repo, branch, oid)?;
+            let plan = checkout_plan_from_args(&snapshot, oid, dest, pairs)?;
+            let approved = plan.confirm(reviewed_digest)?;
+            let parent = Path::new(private_parent);
+            check_isolated_checkout_parent(parent, Path::new(ad), Path::new(response))?;
+            let result = approved.materialize(parent)?;
+            println!(
+                "Published isolated private Markdown subset (not full Git checkout or vault synchronization)"
+            );
+            print_checkout_subset_metadata(result.manifest());
+            println!("Durability confirmed: {}", result.durability_confirmed());
+            if !result.durability_confirmed() {
+                println!(
+                    "Directory was published; final durability is uncertain. Do not retry blindly."
+                );
+            }
             return Ok(());
         }
         (
