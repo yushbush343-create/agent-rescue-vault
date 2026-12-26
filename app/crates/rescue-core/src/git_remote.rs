@@ -77,13 +77,13 @@ fn valid_ref(name: &str) -> bool {
         && gix_validate::reference::name(name.as_bytes().into()).is_ok()
 }
 pub fn parse_advertisement(data: &[u8]) -> io::Result<RemoteRefs> {
-    parse_advertisement_capabilities(data).map(|(refs, _)| refs)
+    parse_advertisement_capabilities(data, &|_| false).map(|(refs, _)| refs)
 }
 
 /// Validate the entire advertisement and require exactly the shallow
 /// capability token; do not infer shallow support from deepen-* or text.
 pub(crate) fn parse_shallow_advertisement(data: &[u8]) -> io::Result<RemoteRefs> {
-    let (refs, shallow) = parse_advertisement_capabilities(data)?;
+    let (refs, shallow) = parse_advertisement_capabilities(data, &|_| false)?;
     if !shallow {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -93,7 +93,20 @@ pub(crate) fn parse_shallow_advertisement(data: &[u8]) -> io::Result<RemoteRefs>
     Ok(refs)
 }
 
-fn parse_advertisement_capabilities(mut data: &[u8]) -> io::Result<(RemoteRefs, bool)> {
+/// Internal credentialed reader can refuse sensitive labels even on refs
+/// that would otherwise be omitted from the public branch summary.
+#[cfg(feature = "authenticated-git")]
+pub(crate) fn parse_guarded_advertisement(
+    data: &[u8],
+    reject_label: &impl Fn(&str) -> bool,
+) -> io::Result<RemoteRefs> {
+    parse_advertisement_capabilities(data, reject_label).map(|(refs, _)| refs)
+}
+
+fn parse_advertisement_capabilities(
+    mut data: &[u8],
+    reject_label: &impl Fn(&str) -> bool,
+) -> io::Result<(RemoteRefs, bool)> {
     if data.len() > MAX_ADVERTISEMENT_BYTES {
         return Err(invalid());
     }
@@ -148,7 +161,7 @@ fn parse_advertisement_capabilities(mut data: &[u8]) -> io::Result<(RemoteRefs, 
                         _ => return Err(invalid()),
                     };
                 } else if let Some(target) = cap.strip_prefix("symref=HEAD:") {
-                    if default_branch.is_some() || !valid_ref(target) {
+                    if default_branch.is_some() || !valid_ref(target) || reject_label(target) {
                         return Err(invalid());
                     }
                     default_branch = Some(
@@ -161,6 +174,9 @@ fn parse_advertisement_capabilities(mut data: &[u8]) -> io::Result<(RemoteRefs, 
             }
         }
         let (oid, name) = refline.split_once(' ').ok_or_else(invalid)?;
+        if reject_label(oid) || reject_label(name.strip_suffix("^{}").unwrap_or(name)) {
+            return Err(invalid());
+        }
         if oid.len() != hash_len
             || !oid
                 .bytes()

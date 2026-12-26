@@ -33,7 +33,12 @@ or prove a server enforced authentication merely because credentials were sent.
   Scope construction also rejects known GitHub credential-like prefixes in
   repository/owner/branch components, and any component or reviewed OID
   equal to the supplied token, before creating a request. This conservative
-  check does not establish that arbitrary metadata is secret-free.
+  check does not establish that arbitrary metadata is secret-free. Credentialed advertisement
+  parsing also rejects these labels on every ref (including ignored tags and
+  symref), rejects an echoed current token in bounded response bytes with a
+  linear search, and checks returned selected-tree Markdown path/ID metadata
+  before dropping the token. Short synthetic tokens use exact-component
+  checks rather than incidental substring matches in ordinary Git hex/text.
   Ureq's default configuration constructor can inspect standard proxy
   environment variables, but the adapter immediately overrides that setting
   with `None` before creating an agent or making any request; no ambient

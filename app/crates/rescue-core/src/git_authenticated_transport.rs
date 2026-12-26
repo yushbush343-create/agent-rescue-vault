@@ -19,8 +19,8 @@ use crate::{
         prepare_shallow_branch_fetch, verify_fetch_envelope,
     },
     git_remote::{
-        MAX_ADVERTISEMENT_BYTES, RemoteRefs, is_credential_shaped_git_label, parse_advertisement,
-        public_github_endpoint,
+        MAX_ADVERTISEMENT_BYTES, RemoteRefs, is_credential_shaped_git_label,
+        parse_guarded_advertisement, public_github_endpoint,
     },
     git_tree::{VerifiedTreeSnapshot, validate_wanted_tree},
 };
@@ -157,6 +157,73 @@ fn valid_oid(oid: &str) -> bool {
         && oid
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Linear, bounded substring search. Prefix table depends only on the
+/// caller-supplied credential length, not on the response size.
+pub(crate) fn contains_secret(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    let mut prefix = vec![0usize; needle.len()];
+    let mut matched = 0;
+    for i in 1..needle.len() {
+        while matched > 0 && needle[i] != needle[matched] {
+            matched = prefix[matched - 1];
+        }
+        if needle[i] == needle[matched] {
+            matched += 1;
+        }
+        prefix[i] = matched;
+    }
+    matched = 0;
+    for byte in haystack {
+        while matched > 0 && *byte != needle[matched] {
+            matched = prefix[matched - 1];
+        }
+        if *byte == needle[matched] {
+            matched += 1;
+            if matched == needle.len() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Long token substrings in server bytes are suspicious. Very short
+/// synthetic values use exact metadata-component matching to avoid falsely
+/// rejecting ordinary Git hex/text bytes (real tokens are much longer).
+fn echoed_secret(bytes: &[u8], credentials: &GitReadCredentials) -> bool {
+    credentials.token.len() >= 8 && contains_secret(bytes, credentials.token.as_bytes())
+}
+
+fn sensitive_metadata(label: &str, credentials: &GitReadCredentials) -> bool {
+    credential_in_scope(label, credentials) || echoed_secret(label.as_bytes(), credentials)
+}
+
+fn parse_credentialed_advertisement(
+    ad: &[u8],
+    credentials: &GitReadCredentials,
+) -> Result<RemoteRefs, GitAuthError> {
+    if echoed_secret(ad, credentials) {
+        return Err(GitAuthError::UnsafeResponse);
+    }
+    let rejected = std::cell::Cell::new(false);
+    let result = parse_guarded_advertisement(ad, &|label| {
+        let sensitive = sensitive_metadata(label, credentials);
+        if sensitive {
+            rejected.set(true);
+        }
+        sensitive
+    });
+    result.map_err(|_| {
+        if rejected.get() {
+            GitAuthError::UnsafeResponse
+        } else {
+            GitAuthError::UnsupportedAdvertisement
+        }
+    })
 }
 
 fn credential_in_scope(label: &str, credentials: &GitReadCredentials) -> bool {
@@ -386,9 +453,9 @@ fn discover_with_transport(
 ) -> Result<AuthenticatedGitRefs, GitAuthError> {
     let authorization = grant.credentials.authorization();
     let ad = get_advertisement(&grant.scope, &authorization, transport)?;
+    let refs = parse_credentialed_advertisement(&ad, &grant.credentials)?;
     drop(authorization);
     drop(grant.credentials);
-    let refs = parse_advertisement(&ad).map_err(|_| GitAuthError::UnsupportedAdvertisement)?;
     Ok(AuthenticatedGitRefs {
         scope: grant.scope,
         refs,
@@ -401,7 +468,7 @@ fn fetch_with_transport(
 ) -> Result<AuthenticatedGitSnapshot, GitAuthError> {
     let authorization = grant.credentials.authorization();
     let ad = get_advertisement(&grant.scope, &authorization, transport)?;
-    let refs = parse_advertisement(&ad).map_err(|_| GitAuthError::UnsupportedAdvertisement)?;
+    let refs = parse_credentialed_advertisement(&ad, &grant.credentials)?;
     if refs.branches.get(&grant.branch).map(String::as_str) != Some(grant.reviewed_oid.as_str()) {
         return Err(GitAuthError::StaleReviewedTip);
     }
@@ -420,10 +487,12 @@ fn fetch_with_transport(
             body: request.as_bytes(),
         })?,
     )?;
-    // The credentials are ephemeral for these two requests. Drop the owned
-    // strings before processing untrusted object data.
+    // No subsequent request needs the Basic header. Retain the ephemeral
+    // token only until bounded returned metadata has been checked for echoes.
     drop(authorization);
-    drop(grant.credentials);
+    if echoed_secret(&bytes, &grant.credentials) {
+        return Err(GitAuthError::UnsafeResponse);
+    }
     let envelope =
         verify_fetch_envelope(&request, &bytes).map_err(|_| GitAuthError::InvalidPack)?;
     let pack = decode_fetch_pack(&request, &envelope).map_err(|_| GitAuthError::InvalidPack)?;
@@ -436,6 +505,15 @@ fn fetch_with_transport(
     if snapshot.commit_id() != grant.reviewed_oid {
         return Err(GitAuthError::InvalidTree);
     }
+    if sensitive_metadata(snapshot.root_tree_id(), &grant.credentials)
+        || snapshot.markdown().iter().any(|entry| {
+            sensitive_metadata(entry.path(), &grant.credentials)
+                || sensitive_metadata(entry.object_id(), &grant.credentials)
+        })
+    {
+        return Err(GitAuthError::UnsafeResponse);
+    }
+    drop(grant.credentials);
     Ok(AuthenticatedGitSnapshot {
         scope: grant.scope,
         branch: grant.branch,
@@ -794,6 +872,54 @@ mod tests {
                 .unwrap(),
             GitAuthError::InvalidScope
         );
+    }
+
+    #[test]
+    fn short_fixture_tokens_require_exact_metadata_and_linear_scan_handles_overlap() {
+        let short = GitReadCredentials::new(USER, "a".into()).unwrap();
+        assert!(parse_credentialed_advertisement(AD, &short).is_ok());
+        let line = format!("{} refs/heads/a\0shallow object-format=sha1\n", tip());
+        let mut ad = b"001e# service=git-upload-pack\n0000".to_vec();
+        ad.extend_from_slice(format!("{:04x}{line}0000", line.len() + 4).as_bytes());
+        assert_eq!(
+            parse_credentialed_advertisement(&ad, &short).err().unwrap(),
+            GitAuthError::UnsafeResponse
+        );
+        assert!(contains_secret(b"aaaaaaab", b"aaaab"));
+        assert!(!contains_secret(b"aaaaaaa", b"aaaab"));
+        assert!(!contains_secret(b"abc", b""));
+    }
+
+    #[test]
+    fn echoed_credentials_and_credential_shaped_refs_never_become_metadata() {
+        fn ad(name: &str, agent: &str) -> Vec<u8> {
+            let mut data = b"001e# service=git-upload-pack\n0000".to_vec();
+            let line = format!(
+                "{} refs/heads/main\0shallow object-format=sha1 agent={agent}\n",
+                tip()
+            );
+            data.extend(format!("{:04x}{line}", line.len() + 4).as_bytes());
+            let line = format!("{} {name}\n", tip());
+            data.extend(format!("{:04x}{line}", line.len() + 4).as_bytes());
+            data.extend(b"0000");
+            data
+        }
+        for ad in [
+            ad("refs/heads/ghp_fixture", "fixture"),
+            ad("refs/tags/github_pat_fixture", "fixture"),
+            ad("refs/heads/topic/fixture-only-not-a-real-token", "fixture"),
+            ad("refs/heads/other", TOKEN),
+        ] {
+            let mut fake = Fake::new([Ok(reply(RequestKind::Advertisement, &ad))]);
+            let error = discover_with_transport(discovery_grant(), &mut fake)
+                .err()
+                .unwrap();
+            assert!(!error.to_string().contains(TOKEN));
+            assert_eq!(fake.calls, [RequestKind::Advertisement]);
+            let mut fake = Fake::new([Ok(reply(RequestKind::Advertisement, &ad))]);
+            assert!(fetch_with_transport(fetch_grant(), &mut fake).is_err());
+            assert_eq!(fake.calls, [RequestKind::Advertisement]);
+        }
     }
 
     #[test]
