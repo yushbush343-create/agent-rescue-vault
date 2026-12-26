@@ -30,6 +30,10 @@ or prove a server enforced authentication merely because credentials were sent.
   scope. The transport selects either GET `info/refs?service=git-upload-pack`
   or POST `git-upload-pack` internally at the fixed HTTPS GitHub origin.
   No custom URLs, redirects, environment proxies or token forwarding.
+  Scope construction also rejects known GitHub credential-like prefixes in
+  repository/owner/branch components, and any component or reviewed OID
+  equal to the supplied token, before creating a request. This conservative
+  check does not establish that arbitrary metadata is secret-free.
   Ureq's default configuration constructor can inspect standard proxy
   environment variables, but the adapter immediately overrides that setting
   with `None` before creating an agent or making any request; no ambient

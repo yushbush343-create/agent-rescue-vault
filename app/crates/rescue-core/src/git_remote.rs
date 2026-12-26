@@ -16,6 +16,21 @@ fn invalid() -> io::Error {
         "invalid or unsupported Git ref advertisement",
     )
 }
+/// Reject token-shaped destination metadata before creating credentialed
+/// requests or write intents. This is a conservative prefix check, not a
+/// general secret scanner or proof that a string contains no credentials.
+#[cfg(feature = "authenticated-git")]
+pub(crate) fn is_credential_shaped_git_label(label: &str) -> bool {
+    const PREFIXES: &[&str] = &["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"];
+    label.split('/').any(|component| {
+        PREFIXES.iter().any(|prefix| {
+            component
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        })
+    })
+}
+
 /// Restrict network destinations upstream to explicit public GitHub repository names.
 pub fn public_github_endpoint(owner: &str, repo: &str) -> io::Result<String> {
     let component = |s: &str| {

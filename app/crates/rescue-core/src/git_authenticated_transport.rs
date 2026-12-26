@@ -19,7 +19,8 @@ use crate::{
         prepare_shallow_branch_fetch, verify_fetch_envelope,
     },
     git_remote::{
-        MAX_ADVERTISEMENT_BYTES, RemoteRefs, parse_advertisement, public_github_endpoint,
+        MAX_ADVERTISEMENT_BYTES, RemoteRefs, is_credential_shaped_git_label, parse_advertisement,
+        public_github_endpoint,
     },
     git_tree::{VerifiedTreeSnapshot, validate_wanted_tree},
 };
@@ -158,6 +159,13 @@ fn valid_oid(oid: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+fn credential_in_scope(label: &str, credentials: &GitReadCredentials) -> bool {
+    is_credential_shaped_git_label(label)
+        || label
+            .split('/')
+            .any(|part| part == credentials.token.as_str())
+}
+
 /// A consuming grant for one explicit read-only ref discovery. It cannot be
 /// converted into a pack-fetch or a write grant.
 pub struct AuthorizedGitRefDiscovery {
@@ -181,6 +189,13 @@ pub fn authorize_github_ref_discovery(
     repo: &str,
     credentials: GitReadCredentials,
 ) -> Result<AuthorizedGitRefDiscovery, GitAuthError> {
+    if owner.len() > 100
+        || repo.len() > 100
+        || credential_in_scope(owner, &credentials)
+        || credential_in_scope(repo, &credentials)
+    {
+        return Err(GitAuthError::InvalidScope);
+    }
     Ok(AuthorizedGitRefDiscovery {
         scope: RepoScope::new(owner, repo)?,
         credentials,
@@ -196,7 +211,16 @@ pub fn authorize_github_shallow_fetch(
     reviewed_oid: &str,
     credentials: GitReadCredentials,
 ) -> Result<AuthorizedGitShallowFetch, GitAuthError> {
-    if !valid_branch(branch) || !valid_oid(reviewed_oid) {
+    if owner.len() > 100
+        || repo.len() > 100
+        || branch.len() > 245
+        || credential_in_scope(owner, &credentials)
+        || credential_in_scope(repo, &credentials)
+        || credential_in_scope(branch, &credentials)
+        || reviewed_oid == credentials.token.as_str()
+        || !valid_branch(branch)
+        || !valid_oid(reviewed_oid)
+    {
         return Err(GitAuthError::InvalidScope);
     }
     Ok(AuthorizedGitShallowFetch {
@@ -729,6 +753,47 @@ mod tests {
             assert!(GitReadCredentials::new(USER, invalid_token.to_owned()).is_err());
         }
         assert!(GitReadCredentials::new(USER, "a".repeat(513)).is_err());
+    }
+
+    #[test]
+    fn credential_shaped_scope_metadata_is_rejected_before_requests() {
+        for bad in [
+            "ghp_mock",
+            "github_pat_mock",
+            "gho_mock",
+            "ghu_mock",
+            "ghs_mock",
+            "ghr_mock",
+            "GHP_mock",
+            TOKEN,
+        ] {
+            assert_eq!(
+                authorize_github_ref_discovery(bad, REPO, credentials())
+                    .err()
+                    .unwrap(),
+                GitAuthError::InvalidScope
+            );
+            assert_eq!(
+                authorize_github_ref_discovery(OWNER, bad, credentials())
+                    .err()
+                    .unwrap(),
+                GitAuthError::InvalidScope
+            );
+            let branch = format!("topic/{bad}");
+            let error = authorize_github_shallow_fetch(OWNER, REPO, &branch, tip(), credentials())
+                .err()
+                .unwrap();
+            assert_eq!(error, GitAuthError::InvalidScope);
+            assert!(!error.to_string().contains(bad));
+        }
+        let hex_token = "a".repeat(40);
+        let creds = GitReadCredentials::new(USER, hex_token.clone()).unwrap();
+        assert_eq!(
+            authorize_github_shallow_fetch(OWNER, REPO, "main", &hex_token, creds)
+                .err()
+                .unwrap(),
+            GitAuthError::InvalidScope
+        );
     }
 
     #[test]
