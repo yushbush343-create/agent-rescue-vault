@@ -16,4 +16,20 @@ rusqlite.workspace = true
 # Offline, read-only Git index parser; no Git transport or credential support.
 gix-index = { version = "=0.55.0", default-features = false, features = ["sha1", "sha256"] }
 gix-hash = { version = "=0.26.1", default-features = false, features = ["sha1", "sha256"] }
+gix-validate = "=0.11.4"
 filetime = "0.2"
+
+[features]
+remote-https = ["dep:ureq"]
+
+[target.'cfg(target_os = "android")'.dependencies.ureq]
+version = "=3.6.0"
+default-features = false
+features = ["rustls"]
+optional = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies.ureq]
+version = "=3.6.0"
+default-features = false
+features = ["rustls", "platform-verifier"]
+optional = true

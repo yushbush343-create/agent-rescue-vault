@@ -167,3 +167,16 @@
   Package, JNI, ELF/ZIP alignment, v2/v3 signature verified.
   SHA256 5ea4d3b50d21445a2a335954be88f45b88ff3224c5c2169ce493800f9c6445bb.
 - No physical Android, real agent sharing or live sync verified.
+
+## QA24 — anonymous live public Git reference discovery
+- 171 Rust tests passed, zero failures/skips, 90 JVM checks; formatting, host
+  and Android ARM64 Clippy pass. Actual upload-pack fixture plus strict
+  pkt-line and remote destination validation, controller ephemeral state.
+- Live desktop CLI observation with configured HTTPS proxy:
+  HEAD/main c23d494b3243e6c86c754c62f09b2837e24e45a2; no repository mutation.
+  Default cloud SOCKS configuration refused connection, while the already
+  configured HTTPS proxy completed a normal TLS-validated GET.
+- Android signed ARM64 package version 24/0.1.23, native worker/result JNI
+  symbols, ZIP/ELF alignment, signatures v2/v3 verified. SHA256
+  530d1065307c8aace308287f2ddb3010f65f3a0f68f66a9d539bb4235a889474.
+  No actual Android network/picker runtime verified; no object sync.

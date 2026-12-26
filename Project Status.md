@@ -311,3 +311,29 @@ currently separate. No credentials added or new account needed.
   23/0.1.22 SHA256 5ea4d3b50d21445a2a335954be88f45b88ff3224c5c2169ce493800f9c6445bb.
 - Original source-vault identity, Git transport and actual physical Android
   picker/accessibility/live Obsidian acceptance remain open.
+
+## QA24 — first live public Git remote reference discovery
+- Rust smart-HTTP GET ref advertisement only, following
+  https://git-scm.com/docs/http-protocol.html. Fixed HTTPS GitHub destination
+  composed from bounded owner/repository names, no redirects or credentials
+  provided by Agent Rescue; strict content type/status, bounded packet parsing,
+  256 KiB response, 1024 refs, 15 s request budget, exact object-format and
+  HEAD/default-branch validation. No object fetch, remote modification,
+  local checkout, or synchronization.
+- Memory → Public Git remote requires an explicit click with owner/repository.
+  Rust handles HTTPS (ureq 3.6.0 / Rustls; platform verifier on desktop,
+  WebPKI roots on Android); Java only schedules the worker and reports to
+  the active Android session. Cleartext traffic disabled; result ephemeral
+  and paginated. Android INTERNET permission added for this feature only.
+- Actual Git upload-pack fixture and invalid refs, duplicate/inconsistent
+  HEAD, empty repos, SHA-256, URL injection, controller pending/exit handling.
+  Actual anonymous HTTPS CLI check for public agent-rescue-vault via configured
+  HTTPS proxy succeeded: HEAD/main c23d494b3243e6c86c754c62f09b2837e24e45a2.
+  Generic SOCKS default in cloud refused connection; using already configured
+  HTTPS proxy succeeded with normal TLS checks. No remote mutation.
+- 171 Rust tests, 90 JVM policy checks, host/ARM64 Clippy, fmt and signed
+  APK gate passed. Updates QA21–23 package and key, 24/0.1.23.
+  SHA256 530d1065307c8aace308287f2ddb3010f65f3a0f68f66a9d539bb4235a889474.
+- Device HTTPS request/picker/performance still unverified. Git transport
+  currently only ref discovery; fetch/checkout/merge, original vault access,
+  authenticated sync and actual shared agent memory are not done.

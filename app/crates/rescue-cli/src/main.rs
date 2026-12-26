@@ -2,7 +2,7 @@ use rescue_core::memory_export::{render_task_history, write_new_markdown};
 use rescue_core::{Project, TaskState, database::DatabaseStore as Store};
 use std::path::{Path, PathBuf};
 fn usage() -> &'static str {
-    "usage: rescue-cli <store-dir> <projects | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256>"
+    "usage: rescue-cli <store-dir> <projects | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | check-public-remote OWNER REPO>"
 }
 fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let [root, command, rest @ ..] = args else {
@@ -10,6 +10,17 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     };
     let store = Store::new(PathBuf::from(root));
     let project = match (command.as_str(), rest) {
+        ("check-public-remote", [owner, repo]) => {
+            let bytes = rescue_core::git_remote::fetch_public_advertisement(owner, repo)?;
+            let refs = rescue_core::git_remote::parse_advertisement(&bytes)?;
+            println!("Read-only public Git ref advertisement: {owner}/{repo}");
+            println!("HEAD: {}", refs.head.as_deref().unwrap_or("not advertised"));
+            println!("Default branch: {:?}", refs.default_branch);
+            for (name, oid) in refs.branches {
+                println!("{name:?}: {oid}");
+            }
+            return Ok(());
+        }
         ("inspect-git-index", [index, format]) => {
             use rescue_core::git_index::{ObjectFormat, inspect_file};
             let format = match format.as_str() {

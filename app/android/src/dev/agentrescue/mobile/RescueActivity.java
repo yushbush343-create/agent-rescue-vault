@@ -234,6 +234,28 @@ public final class RescueActivity extends Activity {
         }},"agent-rescue-import").start();}
         catch(RuntimeException unavailable){importReading=false;reportImport(owner,"",2);}
     }
+    // Rust handles the fixed HTTPS request and validates the capped response.
+    // Java only schedules off-main-thread work and forwards a live-session result.
+    private native byte[] nativeFetchPublicRemote(String repoOwner,String repo);
+    private native void nativePublicRemoteResult(long owner,byte[] data);
+    private void beginPublicRemoteCheck(final String repoOwner,final String repo){
+        final long owner=session;
+        if(owner==0||isDestroyed())return;
+        try {new Thread(new Runnable(){public void run(){
+            byte[] bytes;
+            try {bytes=nativeFetchPublicRemote(repoOwner,repo);}
+            catch(RuntimeException failed){bytes=new byte[0];}
+            final byte[] result=bytes==null?new byte[0]:bytes;
+            new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
+                if(session==owner&&!isDestroyed())nativePublicRemoteResult(owner,result);
+            }});
+        }},"agent-rescue-remote-ref").start();}
+        catch(RuntimeException unavailable){
+            new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
+                if(session==owner&&!isDestroyed())nativePublicRemoteResult(owner,new byte[0]);
+            }});
+        }
+    }
     private long session;
     private LinearLayout content;
     private EditText input;

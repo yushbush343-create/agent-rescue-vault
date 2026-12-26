@@ -13,6 +13,7 @@ enum Screen {
     Memory,
     Notes,
     GitSnapshot,
+    RemoteRefs,
     ImportPath,
     Note,
     Relationships,
@@ -60,6 +61,8 @@ enum Command {
     BeginImportPath,
     BeginGitIndex(rescue_core::git_index::ObjectFormat),
     GitPage(usize),
+    CheckRemote,
+    RemotePage(usize),
     ConfirmRemoveNote,
     RemoveSelectedNote,
 
@@ -243,6 +246,11 @@ struct Controller {
     git_report: Option<rescue_core::git_index::ConflictReport>,
     git_notice: String,
     git_page: usize,
+    remote_pending: Option<(String, String)>,
+    remote_target: Option<String>,
+    remote_report: Option<rescue_core::git_remote::RemoteRefs>,
+    remote_notice: String,
+    remote_page: usize,
     notes_notice: String,
     history_page: usize,
     export_preview: Option<rescue_core::memory_export::HistoryExportPreview>,
@@ -307,6 +315,11 @@ impl Controller {
             git_report: None,
             git_notice: String::new(),
             git_page: 0,
+            remote_pending: None,
+            remote_target: None,
+            remote_report: None,
+            remote_notice: String::new(),
+            remote_page: 0,
             notes_notice: String::new(),
             history_page: 0,
             export_preview: None,
@@ -336,6 +349,12 @@ impl Controller {
             Screen::Projects => return false,
             Screen::Memory => Command::Action(Action::Navigate(Route::Dashboard)),
             Screen::ImportPath => Command::Screen(Screen::Notes),
+            Screen::RemoteRefs => {
+                if self.remote_pending.is_some() {
+                    return true;
+                }
+                Command::Screen(Screen::Memory)
+            }
             Screen::GitSnapshot => {
                 if self.git_pending.is_some() {
                     return true;
@@ -433,6 +452,12 @@ impl Controller {
             self.git_notice.clear();
             self.git_page = 0;
         }
+        if screen != Screen::RemoteRefs {
+            self.remote_report = None;
+            self.remote_target = None;
+            self.remote_notice.clear();
+            self.remote_page = 0;
+        }
         if screen == Screen::Memory {
             self.project_notes_filter = None;
             self.ui.refresh();
@@ -490,7 +515,11 @@ impl Controller {
         }
     }
     fn execute(&mut self, cmd: Command, input: String) {
-        if self.export_stage != 0 || self.import_pending || self.git_pending.is_some() {
+        if self.export_stage != 0
+            || self.import_pending
+            || self.git_pending.is_some()
+            || self.remote_pending.is_some()
+        {
             return;
         }
         self.error.clear();
@@ -513,7 +542,8 @@ impl Controller {
         }
         if matches!(
             self.screen,
-            Screen::ImportPath
+            Screen::RemoteRefs
+                | Screen::ImportPath
                 | Screen::NewProject
                 | Screen::NewTask
                 | Screen::NewAgent
@@ -620,6 +650,17 @@ impl Controller {
         self.note_page = 0;
         self.screen = Screen::Note;
         Ok(())
+    }
+    fn finish_remote(&mut self, bytes: &[u8]) {
+        if self.screen != Screen::RemoteRefs || self.remote_pending.take().is_none() {
+            return;
+        }
+        self.remote_report = None;
+        self.remote_page = 0;
+        self.remote_notice = match rescue_core::git_remote::parse_advertisement(bytes) {
+            Ok(report) => { self.remote_report=Some(report); "Remote refs observed. No repository changes.".into() }
+            Err(_) => "Unable to verify anonymous remote refs. Check repository name, connectivity or TLS; no credentials sent.".into(),
+        };
     }
     fn finish_git_index(&mut self, bytes: &[u8], status: i32) {
         if self.screen != Screen::GitSnapshot {
@@ -926,6 +967,33 @@ impl Controller {
             }
             Command::NotePage(page) => {
                 self.note_page = page;
+            }
+            Command::CheckRemote => {
+                if self.screen != Screen::RemoteRefs {
+                    return Err(rescue_core::RescueError::Invalid("remote check closed"));
+                }
+                let (owner, repo) = self
+                    .draft
+                    .trim()
+                    .split_once('/')
+                    .ok_or(rescue_core::RescueError::Invalid("enter owner/repository"))?;
+                rescue_core::git_remote::public_github_endpoint(owner, repo).map_err(|_| {
+                    rescue_core::RescueError::Invalid("enter public GitHub owner/repository only")
+                })?;
+                self.remote_pending = Some((owner.to_owned(), repo.to_owned()));
+                self.remote_target = Some(format!("{owner}/{repo}"));
+                self.remote_report = None;
+                self.remote_notice.clear();
+                self.remote_page = 0;
+            }
+            Command::RemotePage(page) => {
+                if self.screen == Screen::RemoteRefs {
+                    self.remote_page = page.min(
+                        self.remote_report
+                            .as_ref()
+                            .map_or(0, |r| r.branches.len().div_ceil(6).saturating_sub(1)),
+                    );
+                }
             }
             Command::BeginGitIndex(format) => {
                 if self.screen != Screen::GitSnapshot {
@@ -1513,6 +1581,7 @@ impl Controller {
             Screen::Recovery => self.recovery_page,
             Screen::Notes => self.notes_page,
             Screen::GitSnapshot => self.git_page,
+            Screen::RemoteRefs => self.remote_page,
             Screen::Note => self.note_page,
             Screen::Relationships => self.relationship_page,
             _ => 0,
@@ -1540,6 +1609,7 @@ impl Controller {
             Screen::Memory => "Memory",
             Screen::Notes => "Imported notes",
             Screen::GitSnapshot => "Git conflict snapshot",
+            Screen::RemoteRefs => "Public Git remote",
             Screen::ImportPath => "Import with path label",
             Screen::Note => "Read note",
             Screen::Relationships => "Note relationships",
@@ -1572,6 +1642,46 @@ impl Controller {
             p.error(format!("Error: {}", self.error));
         }
         match self.screen {
+            Screen::RemoteRefs => {
+                p.heading("Check a public GitHub repository");
+                p.secondary("Anonymous read-only HTTPS request for Git refs only. No credentials, fetch, push, or local repository modifications. The remote can change after the check.");
+                if self.remote_pending.is_some() {
+                    p.text("Checking remote refs (up to 15 seconds)…");
+                    return p;
+                }
+                p.input("GitHub owner/repository", self.draft.clone(), false);
+                p.button("Check public remote", Command::CheckRemote);
+                if let Some(target) = &self.remote_target {
+                    p.heading(target);
+                }
+                if !self.remote_notice.is_empty() {
+                    p.text(&self.remote_notice);
+                }
+                if let Some(report) = &self.remote_report {
+                    p.text(format!(
+                        "Default branch: {}",
+                        report.default_branch.as_deref().unwrap_or("not advertised")
+                    ));
+                    p.text(format!(
+                        "HEAD: {}",
+                        report.head.as_deref().unwrap_or("not advertised")
+                    ));
+                    let pages = report.branches.len().div_ceil(6).max(1);
+                    let page = self.remote_page.min(pages - 1);
+                    p.heading(format!("{} advertised branches", report.branches.len()));
+                    for (name, oid) in report.branches.iter().skip(page * 6).take(6) {
+                        p.text(format!("{name:?}"));
+                        p.secondary(oid);
+                    }
+                    if page > 0 {
+                        p.button("Previous branches", Command::RemotePage(page - 1));
+                    }
+                    if page + 1 < pages {
+                        p.button("Next branches", Command::RemotePage(page + 1));
+                    }
+                }
+                p.button("Back to Memory", Command::Screen(Screen::Memory));
+            }
             Screen::ImportPath => {
                 p.heading("Label the source note");
                 p.secondary("Enter the original vault-relative path, e.g. Plans/Guide.md, then select that document. The label is supplied by you, not verified against a vault. No source path is opened.");
@@ -1961,6 +2071,12 @@ impl Controller {
                     "Read notes explicitly linked to this workspace",
                     "Open",
                     Command::ProjectNotes,
+                );
+                p.row(
+                    "Public Git remote",
+                    "Read live public GitHub branch references",
+                    "Check",
+                    Command::Screen(Screen::RemoteRefs),
                 );
                 p.row(
                     "Git conflict snapshot",
@@ -2691,6 +2807,7 @@ fn primary_action(cmd: &Command) -> bool {
                     | Screen::Recovery
                     | Screen::Assignment
             )
+            | Command::CheckRemote
             | Command::BeginGitIndex(_)
             | Command::BeginImportPath
             | Command::BeginImport
@@ -3111,8 +3228,24 @@ mod jni_bridge {
                                 && !s.controller.import_pending;
                         let git = matches!(command, Command::BeginGitIndex(_))
                             && s.controller.git_pending.is_none();
+                        let remote = matches!(command, Command::CheckRemote)
+                            && s.controller.remote_pending.is_none();
                         s.controller.execute(command, value);
                         render(env, &activity, s)?;
+                        if remote && let Some((owner, repo)) = &s.controller.remote_pending {
+                            let owner = env.new_string(owner)?;
+                            let repo = env.new_string(repo)?;
+                            env.call_method(
+                                &activity,
+                                jni_str!("beginPublicRemoteCheck"),
+                                jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"),
+                                &[
+                                    JValue::Object(owner.as_ref()),
+                                    JValue::Object(repo.as_ref()),
+                                ],
+                            )?
+                            .v()?;
+                        }
                         if git && s.controller.git_pending.is_some() {
                             env.call_method(
                                 &activity,
@@ -3147,6 +3280,51 @@ mod jni_bridge {
                             )?
                             .v()?;
                         }
+                    }
+                    Ok(())
+                })
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    }
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_agentrescue_mobile_RescueActivity_nativeFetchPublicRemote<
+        'a,
+    >(
+        mut owner: EnvUnowned<'a>,
+        _activity: JObject<'a>,
+        repo_owner: JString<'a>,
+        repo: JString<'a>,
+    ) -> JByteArray<'a> {
+        owner
+            .with_env(|env| -> jni::errors::Result<JByteArray<'a>> {
+                let repo_owner = repo_owner.try_to_string(env)?;
+                let repo = repo.try_to_string(env)?;
+                let bytes = rescue_core::git_remote::fetch_public_advertisement(&repo_owner, &repo)
+                    .unwrap_or_default();
+                env.byte_array_from_slice(&bytes)
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_agentrescue_mobile_RescueActivity_nativePublicRemoteResult<
+        'a,
+    >(
+        mut owner: EnvUnowned<'a>,
+        activity: JObject<'a>,
+        session: jlong,
+        bytes: JByteArray<'a>,
+    ) {
+        owner
+            .with_env(|env| -> jni::errors::Result<()> {
+                SESSION.with(|slot| {
+                    if let Some(s) = slot
+                        .borrow_mut()
+                        .as_mut()
+                        .filter(|s| s.id == session && s.controller.remote_pending.is_some())
+                    {
+                        let bytes = env.convert_byte_array(&bytes)?;
+                        s.controller.finish_remote(&bytes);
+                        render(env, &activity, s)?;
                     }
                     Ok(())
                 })
@@ -3258,7 +3436,8 @@ mod jni_bridge {
                         // changing font scale; Android handles its existing layout.
                         if !matches!(
                             s.controller.screen,
-                            Screen::ImportPath
+                            Screen::RemoteRefs
+                                | Screen::ImportPath
                                 | Screen::NewProject
                                 | Screen::NewTask
                                 | Screen::NewAgent
@@ -3362,6 +3541,40 @@ mod jni_bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remote_ref_check_requires_explicit_public_repo_and_keeps_ephemeral_report() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::RemoteRefs), "");
+        c.execute(Command::CheckRemote, "https://bad.test/x".into());
+        assert!(c.remote_pending.is_none());
+        command(&mut c, Command::CheckRemote, "owner/repo");
+        assert_eq!(
+            c.remote_pending
+                .as_ref()
+                .map(|(a, b)| (a.as_str(), b.as_str())),
+            Some(("owner", "repo"))
+        );
+        let a = "a".repeat(40);
+        let line = format!("{a} HEAD\0symref=HEAD:refs/heads/main object-format=sha1\n");
+        let main = format!("{a} refs/heads/main\n");
+        let bytes = format!(
+            "001e# service=git-upload-pack\n0000{:04x}{line}{:04x}{main}0000",
+            line.len() + 4,
+            main.len() + 4
+        );
+        c.finish_remote(bytes.as_bytes());
+        assert_eq!(
+            c.remote_report.as_ref().unwrap().head.as_deref(),
+            Some(a.as_str())
+        );
+        assert!(format!("{:?}", c.presentation().widgets).contains("owner/repo"));
+        command(&mut c, Command::Screen(Screen::Memory), "");
+        assert!(c.remote_report.is_none());
+        assert!(c.remote_target.is_none());
+        c.finish_remote(bytes.as_bytes());
+        assert!(c.remote_report.is_none());
+    }
     #[test]
     fn project_notes_are_explicitly_linked_and_filtered() {
         let root = tempfile::tempdir().unwrap();

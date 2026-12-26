@@ -91,3 +91,11 @@ QA23: within a selected project, open a copied note and explicitly associate
 or unlink it. Memory → Project notes shows associated notes only; this is
 private local organization, not agent sharing. Unlinking leaves the note body
 unchanged. No source or Git repository is edited.
+
+QA24: `rescue-cli STORE check-public-remote OWNER REPO` or Memory → Public
+Git remote → enter `owner/repository`. Explicit anonymous HTTPS read-only
+Git ref discovery for public GitHub repos. No tokens, HTTP redirects,
+packfiles, commits, local checkout or push. A failed request is not a status
+observation. Desktop uses system TLS verification, Android bundled WebPKI
+roots; Android network runtime still needs a device check. Ref parser
+supports smart HTTP v0 advertisement with SHA-1/SHA-256 and ASCII ref names.

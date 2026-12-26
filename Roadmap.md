@@ -66,7 +66,8 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [ ] Verified original source-vault paths, richer cross-agent context sharing and physical import/reopen verification
 - [x] Explicit read-only comparison of two local copies and possible conflict-marker lines (QA20, not Git index detection)
 - [x] Read-only actual staged Git conflicts from explicitly selected index snapshots (QA21; SHA-1/SHA-256, v2–4)
-- [ ] Native Git synchronization, live repository status and shared agent memory; Android picker/runtime verification
+- [x] Explicit anonymous public GitHub smart-HTTP reference discovery (QA24; desktop live test, native Android built)
+- [ ] Native Git object fetch/checkout, authenticated synchronization, live local status and shared agent memory; Android picker/runtime verification
 - [ ] UI accessibility/large-text and lifecycle acceptance on Android
 
 See [[Master Development Prompt]], [[Project Status]], [[Architecture]].
