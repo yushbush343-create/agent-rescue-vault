@@ -29,6 +29,8 @@ pub mod memory_reconciliation;
 pub mod memory_sync_state;
 pub mod note_reconciliation;
 pub mod preferences;
+#[cfg(all(test, feature = "authenticated-git"))]
+mod qa36_adversarial;
 pub mod recovery;
 pub mod simulation;
 pub mod tasks;

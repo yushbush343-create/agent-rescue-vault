@@ -1,7 +1,7 @@
 #![cfg(feature = "authenticated-git")]
 //! Independent write-ahead and reconciliation boundary regressions.
 //! Only temporary Git repositories; no real tokens, remote calls or writes.
-use rescue_core::{
+use crate::{
     Project,
     database::DatabaseStore,
     git_fetch::{
@@ -119,10 +119,10 @@ fn store_fixture(
 }
 #[test]
 fn exact_write_ahead_scope_survives_reopen_and_does_not_accept_local_evidence() {
-    use rescue_core::git_authenticated_transport::{
+    use crate::git_authenticated_transport::{
         GitAuthError, GitReadCredentials, authorize_github_write_reconciliation,
     };
-    use rescue_core::git_authenticated_write_transport::GitWriteScope;
+    use crate::git_authenticated_write_transport::GitWriteScope;
     let (repo, ad, response) = fixture();
     let old = pack(&ad, &response).wanted_commit().to_owned();
     let remote = VerifiedPublicGitSnapshot::from_local_snapshot(
