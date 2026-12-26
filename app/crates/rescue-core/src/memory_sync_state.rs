@@ -2513,10 +2513,15 @@ mod authenticated_journal_tests {
                 .unwrap();
             assert_eq!(result.status(), expected);
             let reopened = SyncStateStore::new(dir.path());
+            let historical = reopened.attempts_read_only(&db, "proj").unwrap().remove(0);
+            assert_eq!(historical.status(), expected);
             assert_eq!(
-                reopened.attempts(&db, "proj").unwrap()[0].status(),
-                expected
+                historical.ref_observation(),
+                Some(map_ref_observation(observation))
             );
+            assert_eq!(historical.evidence(), result.evidence());
+            assert_eq!(historical.observed_tip(), result.observed_tip());
+            assert_eq!(historical.revision(), result.revision());
             if expected == SyncAttemptStatus::Uncertain
                 || expected == SyncAttemptStatus::ReportAccepted
                 || expected == SyncAttemptStatus::VerifiedRef

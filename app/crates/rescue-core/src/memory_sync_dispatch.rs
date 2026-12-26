@@ -610,4 +610,154 @@ mod tests {
             SyncAttemptStatus::Planned
         );
     }
+
+    #[test]
+    fn concurrent_threads_cannot_cancel_armed_or_dispatch_duplicate_branch_work() {
+        use std::{sync::mpsc, time::Duration};
+        let (_dir, db, store, remote, start) = fixture();
+        let scope = OwnedScope::from_start(&start);
+        let (_other_dir, other_db, other_store, other_remote, other_start) =
+            fixture_with_repo(&scope.repo.to_ascii_uppercase());
+        let other_scope = OwnedScope::from_start(&other_start);
+        let (entered_tx, entered_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        std::thread::scope(|threads| {
+            let scope_ref = &scope;
+            let db_ref = &db;
+            let store_ref = &store;
+            let remote_ref = &remote;
+            let writer = threads.spawn(move || {
+                dispatch_with(
+                    store_ref,
+                    db_ref,
+                    start,
+                    remote_ref,
+                    scope_ref.view(),
+                    credentials(),
+                    |_, intent| {
+                        // Transport seam sees the actual durable write-ahead record.
+                        let current = store_ref
+                            .attempts_read_only(db_ref, "proj")
+                            .unwrap()
+                            .remove(0);
+                        entered_tx.send(current).unwrap();
+                        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        Ok(journal_fixture_outcome(
+                            &intent,
+                            R::Unknown,
+                            O::NotAttempted,
+                        ))
+                    },
+                )
+            });
+            let current = entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let cancel =
+                store.cancel_planned_attempt(&db, "proj", current.sequence(), current.revision());
+            let request = ReconciliationRequest {
+                project_id: "proj",
+                sequence: current.sequence(),
+                expected_revision: current.revision(),
+                scope: scope.view(),
+            };
+            let mut reads = 0;
+            let concurrent_read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                reconcile_with(&store, &db, request, read_credentials(), |_| {
+                    reads += 1;
+                    panic!("unexpected concurrent read")
+                })
+            }));
+            let mut writes = 0;
+            let concurrent_write = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                dispatch_with(
+                    &other_store,
+                    &other_db,
+                    other_start,
+                    &other_remote,
+                    other_scope.view(),
+                    credentials(),
+                    |_, _| {
+                        writes += 1;
+                        panic!("unexpected concurrent write")
+                    },
+                )
+            }));
+            release_tx.send(()).unwrap();
+            let record = writer.join().unwrap().unwrap();
+            assert_eq!(current.status(), SyncAttemptStatus::Uncertain);
+            assert!(cancel.is_err());
+            assert!(matches!(
+                concurrent_read,
+                Ok(Err(SyncDispatchError::InFlight))
+            ));
+            assert!(matches!(
+                concurrent_write,
+                Ok(Err(SyncDispatchError::InFlight))
+            ));
+            assert_eq!((reads, writes), (0, 0));
+            assert_eq!(record.status(), SyncAttemptStatus::Uncertain);
+            assert_eq!(
+                other_store.attempts_read_only(&other_db, "proj").unwrap()[0].status(),
+                SyncAttemptStatus::Planned
+            );
+        });
+    }
+
+    #[test]
+    fn reconciliation_crash_releases_reservation_but_never_changes_journal_or_auto_retries() {
+        let (dir, db, store, remote, start) = fixture();
+        let scope = OwnedScope::from_start(&start);
+        let mut later_read = None;
+        let unresolved = dispatch_with(
+            &store,
+            &db,
+            start,
+            &remote,
+            scope.view(),
+            credentials(),
+            |_, intent| {
+                later_read = Some(journal_fixture_reconciliation(
+                    &intent,
+                    O::MatchesReviewedNew,
+                ));
+                Ok(journal_fixture_outcome(
+                    &intent,
+                    R::Unknown,
+                    O::NotAttempted,
+                ))
+            },
+        )
+        .unwrap();
+        let request = ReconciliationRequest {
+            project_id: "proj",
+            sequence: unresolved.sequence(),
+            expected_revision: unresolved.revision(),
+            scope: scope.view(),
+        };
+        let mut calls = 0usize;
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = reconcile_with(&store, &db, request, read_credentials(), |_| {
+                calls += 1;
+                panic!("synthetic interrupted read");
+            });
+        }));
+        assert!(crashed.is_err());
+        assert_eq!(calls, 1);
+        let reopened = SyncStateStore::new(dir.path());
+        let retained = reopened.attempts_read_only(&db, "proj").unwrap().remove(0);
+        assert_eq!(retained.revision(), unresolved.revision());
+        assert_eq!(retained.status(), SyncAttemptStatus::Uncertain);
+        let resolved = reconcile_with(&reopened, &db, request, read_credentials(), |_| {
+            calls += 1;
+            later_read.take().unwrap()
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(resolved.status(), SyncAttemptStatus::VerifiedRef);
+        assert!(
+            reconcile_with(&reopened, &db, request, read_credentials(), |_| panic!(
+                "stale read repeated transport"
+            ))
+            .is_err()
+        );
+    }
 }

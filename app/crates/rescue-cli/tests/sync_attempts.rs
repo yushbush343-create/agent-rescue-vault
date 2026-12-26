@@ -146,6 +146,10 @@ fn scoped_journal_counts_and_opt_in_details_do_not_reveal_private_labels_or_bodi
     assert!(summary.contains("Retained attempts: 1"));
     assert!(summary.contains("NotSent: 1"));
     assert!(summary.contains("LocalSnapshotReconciled: 1"));
+    assert!(summary.contains("AuthenticatedRefRead: 0"));
+    assert!(summary.contains("Historical ref observation NotAttempted: 0"));
+    assert!(summary.contains("Historical ref observation none recorded: 1"));
+    assert!(summary.contains("does not prove causality or authorize a retry"));
     assert!(
         summary.contains("historical journal, not live remote verification or proof of execution")
     );
@@ -160,6 +164,7 @@ fn scoped_journal_counts_and_opt_in_details_do_not_reveal_private_labels_or_bodi
     )));
     assert!(details.contains("Status: NotSent"));
     assert!(details.contains("Evidence: LocalSnapshotReconciled"));
+    assert!(details.contains("Historical ref observation: none recorded"));
     assert!(details.contains(&format!(
         "Historical observed tip: {}",
         first.observed_tip().unwrap()

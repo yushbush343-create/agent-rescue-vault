@@ -384,9 +384,14 @@ fn print_sync_attempts(
     records: &[rescue_core::memory_sync_state::SyncAttemptRecord],
     show_details: bool,
 ) {
-    use rescue_core::memory_sync_state::{SyncAttemptEvidence as E, SyncAttemptStatus as S};
+    use rescue_core::memory_sync_state::{
+        SyncAttemptEvidence as E, SyncAttemptStatus as S, SyncRefObservation as O,
+    };
     const MAX_DETAILS: usize = 20;
     println!("Read-only historical journal, not live remote verification or proof of execution");
+    println!(
+        "An independently observed matching ref does not prove causality or authorize a retry"
+    );
     println!(
         "A private journal lock file may be created; no attempt, key or project is initialized"
     );
@@ -410,6 +415,7 @@ fn print_sync_attempts(
         E::LocalRehearsalReport,
         E::LocalSnapshotReconciled,
         E::AuthenticatedTransport,
+        E::AuthenticatedRefRead,
         E::AuthenticatedRefVerified,
     ] {
         println!(
@@ -417,6 +423,29 @@ fn print_sync_attempts(
             records.iter().filter(|r| r.evidence() == kind).count()
         );
     }
+    for observation in [
+        O::NotAttempted,
+        O::MatchesReviewedNew,
+        O::MatchesReviewedOld,
+        O::DifferentTip,
+        O::MissingBranch,
+        O::Unavailable,
+    ] {
+        println!(
+            "Historical ref observation {observation:?}: {}",
+            records
+                .iter()
+                .filter(|r| r.ref_observation() == Some(observation))
+                .count()
+        );
+    }
+    println!(
+        "Historical ref observation none recorded: {}",
+        records
+            .iter()
+            .filter(|r| r.ref_observation().is_none())
+            .count()
+    );
     if !show_details {
         return;
     }
@@ -426,6 +455,10 @@ fn print_sync_attempts(
         println!("Association revision: {}", record.association_revision());
         println!("Status: {:?}", record.status());
         println!("Evidence: {:?}", record.evidence());
+        match record.ref_observation() {
+            Some(observation) => println!("Historical ref observation: {observation:?}"),
+            None => println!("Historical ref observation: none recorded"),
+        }
         println!(
             "Historical observed tip: {}",
             record.observed_tip().unwrap_or("none")
