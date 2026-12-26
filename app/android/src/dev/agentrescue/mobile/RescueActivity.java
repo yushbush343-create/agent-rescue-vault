@@ -20,6 +20,7 @@ import android.animation.ValueAnimator;
 import android.graphics.Insets;
 import android.os.Build;
 import android.view.accessibility.AccessibilityManager;
+import android.view.inputmethod.EditorInfo;
 import android.view.animation.PathInterpolator;
 import android.text.TextUtils;
 import java.util.ArrayList;
@@ -877,6 +878,7 @@ public final class RescueActivity extends Activity {
         if(state!=null&&state.getBoolean("markdown_export_pending"))Toast.makeText(this,"Previous export status unavailable; check the chosen file before retrying.",Toast.LENGTH_LONG).show();
     }
     @Override public void onConfigurationChanged(Configuration configuration) {
+        clearPrivateMetadataInput();
         clearAuthenticatedLifecycleState();
         super.onConfigurationChanged(configuration);
         if(session!=0){
@@ -892,13 +894,14 @@ public final class RescueActivity extends Activity {
         }
     }
     @Override public void onBackPressed() {
+        clearPrivateMetadataInput();
         cancelAuthenticatedForLifecycle();
         animateNext=true;
         if (session == 0 || !nativeBack(session)) super.onBackPressed();
         animateNext=false;
     }
     private void resetMotion(View view){if(view!=null){view.animate().cancel();view.setAlpha(1);view.setTranslationY(0);}}
-    @Override public void onPause(){clearAuthenticatedLifecycleState();resetMotion(content);resetMotion(feedbackTarget);super.onPause();}
+    @Override public void onPause(){clearPrivateMetadataInput();clearAuthenticatedLifecycleState();resetMotion(content);resetMotion(feedbackTarget);super.onPause();}
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putBoolean("markdown_export_pending",markdownExport.busy());
@@ -912,6 +915,7 @@ public final class RescueActivity extends Activity {
         state.putInt("vault_next_request",vaultImport.nextRequest());
     }
     @Override public void onDestroy() {
+        clearPrivateMetadataInput();
         discardAuthenticatedGit();
         markdownExport.destroy();
         discardPublicNoteFetch();
@@ -980,6 +984,7 @@ public final class RescueActivity extends Activity {
     }
     // Rust decides what is presented; Android handles keyboard, widgets and drawing.
     private void beginScreen(boolean isDark, String title, String destinationKey, long revision, boolean confirmed) {
+        clearPrivateMetadataInput();
         cancelAuthenticatedForLifecycle();
         dark=isDark;
         // Never lower protection while the previous private view is still
@@ -1124,8 +1129,8 @@ public final class RescueActivity extends Activity {
                 }
             });
         }else if(position>0)mounted.post(new Runnable(){@Override public void run(){if(scroll==mounted)mounted.scrollTo(0,position);}});
-        MotionPolicy.Plan plan=MotionPolicy.plan(animateNext&&!jumpPage,ValueAnimator.areAnimatorsEnabled(),exploring,
-                displayedKey,pendingKey,same&&committedFeedback);
+        MotionPolicy.Plan plan=MotionPolicy.planForScreen(animateNext,ValueAnimator.areAnimatorsEnabled(),exploring,
+                displayedKey,pendingKey,same&&committedFeedback,pendingTitle,jumpPage);
         animateNext=false;displayedTitle=pendingTitle;displayedKey=pendingKey;committedFeedback=false;
         View target=plan.target==MotionPolicy.Target.CONTENT?content:plan.target==MotionPolicy.Target.CONFIRMED_FEEDBACK?feedbackTarget:null;
         if(target!=null&&plan.durationMs>0){
@@ -1200,15 +1205,24 @@ public final class RescueActivity extends Activity {
             }
         }};
     }
+    private void clearPrivateMetadataInput(){
+        if(input==null||!(LayoutPolicy.privateDraftInput(displayedTitle)
+                ||LayoutPolicy.credentialTargetInput(displayedTitle)))return;
+        try{input.getText().clear();}catch(RuntimeException ignored){}
+        try{input.setText("");}catch(RuntimeException ignored){}
+    }
+
     private String ordinaryActionValue(){
         if(input==null)return "";
         android.text.Editable text=input.getText();
-        if(LayoutPolicy.credentialTargetInput(displayedTitle)
-                &&CredentialWorkerPolicy.looksCredentialLikeTarget(text)){
-            // A known token-shaped paste does not belong in target metadata.
-            // Clear and pass no credential text to the generic JNI route.
+        boolean target=LayoutPolicy.credentialTargetInput(displayedTitle);
+        boolean draft=LayoutPolicy.privateDraftInput(displayedTitle);
+        if((target&&CredentialWorkerPolicy.looksCredentialLikeTarget(text))
+                ||(draft&&PrivateDraftInputPolicy.looksCredentialLikeMetadata(text))){
+            // Never turn a known token-shaped metadata paste into a generic JNI String.
             try{text.clear();input.setText("");}catch(RuntimeException ignored){}
-            Toast.makeText(this,"Enter only the repository owner/name; use the masked token field after review.",
+            Toast.makeText(this,draft?"Do not enter credentials in commit details."
+                    :"Enter only the repository owner/name; use the masked token field after review.",
                     Toast.LENGTH_LONG).show();
             return "";
         }
@@ -1243,11 +1257,31 @@ public final class RescueActivity extends Activity {
         LinearLayout.LayoutParams r=new LinearLayout.LayoutParams(-1,-2);r.topMargin=dp(2);
         row.setOnClickListener(click(action));content.addView(row,r);divider(content);
     }
+    /** Whole-edit UTF-8 budget: reject the edit, never silently clip commit metadata. */
+    private InputFilter privateDraftFilter(final String title){
+        final int cap=PrivateDraftInputPolicy.byteCap(pendingTitle,title);
+        return new InputFilter(){@Override public CharSequence filter(CharSequence source,int start,int end,
+                Spanned dest,int dstart,int dend){
+            if(PrivateDraftInputPolicy.fitsReplacement(dest,dstart,dend,source,start,end,cap))return null;
+            Toast.makeText(RescueActivity.this,"Input exceeds the reviewed field limit or is invalid; edit not inserted.",
+                    Toast.LENGTH_SHORT).show();
+            return dest.subSequence(dstart,dend);
+        }};
+    }
+
+    private void configurePrivateMetadataInput(EditText field){
+        field.setSaveEnabled(false);field.setSaveFromParentEnabled(false);field.setFreezesText(false);
+        field.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        if(Build.VERSION.SDK_INT>=29)field.setImportantForContentCapture(View.IMPORTANT_FOR_CONTENT_CAPTURE_NO);
+    }
+
     private void addInput(String title,String value,boolean numeric) {
         metricRow=null;metricCount=0;space(content,14);
         TextView fieldLabel=label(title,14,secondary,true);
         input=new EditText(this);input.setId(View.generateViewId());input.setSingleLine(true);
-        input.setFilters(new InputFilter[]{new InputFilter(){
+        final boolean privateDraft=LayoutPolicy.privateDraftInput(pendingTitle);
+        if(privateDraft)input.setFilters(new InputFilter[]{privateDraftFilter(title)});
+        else input.setFilters(new InputFilter[]{new InputFilter(){
             @Override public CharSequence filter(CharSequence source,int start,int end,Spanned dest,int dstart,int dend){
                 if(dest.length()-(dend-dstart)+(end-start)>1024){
                     Toast.makeText(RescueActivity.this,"Input too long; text was not inserted",Toast.LENGTH_SHORT).show();
@@ -1255,16 +1289,16 @@ public final class RescueActivity extends Activity {
                 }return null;
             }
         }});
-        boolean vaultPath=LayoutPolicy.exactPrivateInput(pendingTitle);
-        if(vaultPath){input.setSaveEnabled(false);input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);}
+        boolean exactPrivate=LayoutPolicy.exactPrivateInput(pendingTitle);
+        if(exactPrivate)configurePrivateMetadataInput(input);
         input.setInputType(numeric?InputType.TYPE_CLASS_NUMBER:InputType.TYPE_CLASS_TEXT
-                |(vaultPath?InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                |(exactPrivate?InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
                 :"GitHub owner/repository".equals(title)?InputType.TYPE_TEXT_VARIATION_URI:InputType.TYPE_TEXT_FLAG_CAP_SENTENCES));
         input.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE
-                |(vaultPath?android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING:0));
+                |(exactPrivate?(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING|EditorInfo.IME_FLAG_NO_EXTRACT_UI):0));
         input.setTextColor(foreground);input.setHintTextColor(secondary);input.setBackground(interactive(panel,border,6));
-        input.setTextSize(17);input.setText(vaultPath&&retainedInputDraft!=null?retainedInputDraft:value);
-        retainedInputDraft=null;input.setHint(numeric?"0–100":title);
+        input.setTextSize(17);input.setText(exactPrivate&&retainedInputDraft!=null?retainedInputDraft:value);
+        retainedInputDraft=null;input.setHint(numeric&&!privateDraft?"0–100":title);
         input.setMinHeight(dp(56));input.setPadding(dp(14),dp(12),dp(14),dp(12));
         fieldLabel.setLabelFor(input.getId());
         content.addView(fieldLabel,new LinearLayout.LayoutParams(-1,-2));space(content,8);
@@ -1273,9 +1307,18 @@ public final class RescueActivity extends Activity {
     private void addContextInput(String title,String value){
         TextView field=label(title,15,foreground,true);space(content,12);content.addView(field);space(content,8);
         input=new EditText(this);input.setId(View.generateViewId());field.setLabelFor(input.getId());
-        input.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE|InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        boolean privateDraft=LayoutPolicy.privateDraftInput(pendingTitle);
+        if(privateDraft)configurePrivateMetadataInput(input);
+        input.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                |(privateDraft?InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS:InputType.TYPE_TEXT_FLAG_CAP_SENTENCES));
+        if(privateDraft)input.setImeOptions(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING|EditorInfo.IME_FLAG_NO_EXTRACT_UI);
         input.setSingleLine(false);input.setMinLines(4);input.setMaxLines(8);input.setGravity(Gravity.TOP|Gravity.START);
-        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(4096)});
+        if(privateDraft){
+            input.setHorizontallyScrolling(false);
+            input.setBreakStrategy(android.text.Layout.BREAK_STRATEGY_SIMPLE);
+            input.setHyphenationFrequency(android.text.Layout.HYPHENATION_FREQUENCY_NONE);
+            input.setFilters(new InputFilter[]{privateDraftFilter(title)});
+        }else input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(4096)});
         input.setTextColor(foreground);input.setHintTextColor(secondary);input.setTextSize(16);input.setText(value);
         input.setBackground(interactive(panel,border,8));input.setPadding(dp(14),dp(12),dp(14),dp(12));
         content.addView(input,new LinearLayout.LayoutParams(-1,-2));space(content,10);

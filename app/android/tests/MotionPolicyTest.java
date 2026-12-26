@@ -29,6 +29,22 @@ public class MotionPolicyTest {
             expect(MotionPolicy.plan(true,true,false,"projects",unknown,true), MotionPolicy.Target.NONE,0,0,1f);
             checked += 2;
         }
+        // Locally planned/receipt views never animate as if a remote action
+        // succeeded; explicit paging remains still for the focus jump.
+        for(String title:new String[]{"Replacement commit details","Review offline replacement",
+                "Local replacement planned","Sync attempt journal","Review cancel planned attempt"}){
+            expect(MotionPolicy.planForScreen(true,true,false,"old","new",true,title,false),
+                    MotionPolicy.Target.NONE,0,0,1f);
+            expect(MotionPolicy.planForScreen(true,true,false,"same","same",true,title,false),
+                    MotionPolicy.Target.NONE,0,0,1f);
+            checked+=2;
+        }
+        expect(MotionPolicy.planForScreen(true,true,false,"old","new",false,"Read note",true),
+                MotionPolicy.Target.NONE,0,0,1f);checked++;
+        expect(MotionPolicy.planForScreen(true,true,false,"old","new",false,"Overview",false),
+                MotionPolicy.Target.CONTENT,180,6,.92f);checked++;
+        expect(MotionPolicy.planForScreen(true,true,false,"same","same",true,"Overview",false),
+                MotionPolicy.Target.CONFIRMED_FEEDBACK,120,0,.85f);checked++;
         System.out.println("Motion policy: " + checked + " cases passed");
     }
 }

@@ -55,8 +55,8 @@ echo "Default credential-entry method bytecode is a no-op."
 
 # Explicit inventory keeps omitted or renamed tests from silently disappearing.
 # Minimum case counts are an additional regression guard; adding cases is fine.
-HARNESS=(LayoutPolicyTest MotionPolicyTest PublicTreeGateTest VaultImportGateTest VaultTreePolicyTest MarkdownExportPolicyTest CredentialEntryPolicyTest VaultAssociationPolicyTest CredentialWorkerPolicyTest)
-MINIMUM=(112 36 46 39 44 47 47 67 104)
+HARNESS=(LayoutPolicyTest MotionPolicyTest PublicTreeGateTest VaultImportGateTest VaultTreePolicyTest MarkdownExportPolicyTest CredentialEntryPolicyTest VaultAssociationPolicyTest CredentialWorkerPolicyTest PrivateDraftInputPolicyTest)
+MINIMUM=(127 49 46 39 44 47 47 67 104 43)
 SOURCES=()
 for name in "${HARNESS[@]}"; do
     test -f "$HERE/tests/$name.java"

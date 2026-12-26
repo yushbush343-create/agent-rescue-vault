@@ -1,0 +1,62 @@
+package dev.agentrescue.mobile;
+
+public final class PrivateDraftInputPolicyTest {
+    private static int checked;
+    private static void ok(boolean pass){if(!pass)throw new AssertionError("case "+checked);checked++;}
+    private static boolean accepts(String destination,int ds,int de,String source,int cap){
+        return PrivateDraftInputPolicy.fitsReplacement(destination,ds,de,source,0,source.length(),cap);
+    }
+    public static void main(String[] args){
+        String screen="Replacement commit details";
+        ok(PrivateDraftInputPolicy.byteCap(screen,"Author name")==128);
+        ok(PrivateDraftInputPolicy.byteCap(screen,"Author email")==254);
+        ok(PrivateDraftInputPolicy.byteCap(screen,"Commit Unix seconds")==12);
+        ok(PrivateDraftInputPolicy.byteCap(screen,"Commit timezone (+HHMM or -HHMM)")==5);
+        ok(PrivateDraftInputPolicy.byteCap(screen,"Commit message")==512);
+        ok(PrivateDraftInputPolicy.byteCap("New task","Author name")==0);
+        ok(PrivateDraftInputPolicy.byteCap(screen,"unknown")==0);
+        ok(accepts("",0,0,"a".repeat(128),128));
+        ok(!accepts("",0,0,"a".repeat(129),128));
+        ok(accepts("",0,0,"é".repeat(64),128));
+        ok(!accepts("",0,0,"é".repeat(65),128));
+        ok(accepts("",0,0,"😀".repeat(32),128));
+        ok(!accepts("",0,0,"😀".repeat(33),128));
+        ok(accepts("",0,0,"a".repeat(511)+"\n",512));
+        ok(!accepts("",0,0,"a".repeat(512)+"\n",512));
+        ok(accepts("a".repeat(128),0,2,"é",128));
+        ok(!accepts("a".repeat(128),0,1,"é",128));
+        ok(accepts("abcdef",1,5,"",2));
+        ok(accepts("😀",0,2,"a",1));
+        ok(!accepts("😀",0,1,"",3)); // malformed remaining surrogate
+        ok(accepts("",0,0,"",128)); // deletion/empty during edit allowed
+        ok(accepts("abc",1,2,"\t",3)); // shape remains Rust's job
+        ok(accepts("abc",1,2,"\n",3));
+        ok(!accepts("abc",2,1,"x",3));
+        ok(!accepts("abc",-1,1,"x",3));
+        ok(!accepts("abc",1,4,"x",3));
+        ok(!PrivateDraftInputPolicy.fitsReplacement("abc",1,2,"x",0,2,3));
+        ok(!PrivateDraftInputPolicy.fitsReplacement(null,0,0,"x",0,1,3));
+        ok(PrivateDraftInputPolicy.fitsReplacement("a",1,1,"abc",1,2,2));
+        CharSequence noString=new CharSequence(){
+            public int length(){return 2;}
+            public char charAt(int i){return i==0?'é':'x';}
+            public CharSequence subSequence(int a,int b){throw new AssertionError();}
+            public String toString(){throw new AssertionError();}
+        };
+        ok(PrivateDraftInputPolicy.fitsReplacement("",0,0,noString,0,2,3));
+        ok(!PrivateDraftInputPolicy.fitsReplacement("",0,0,noString,0,2,2));
+        ok(!accepts("",0,0,"\ud800",4));
+        ok(!accepts("",0,0,"\udc00",4));
+        ok(PrivateDraftInputPolicy.fitsReplacement("\ud800",1,1,"\udc00",0,1,4));
+        ok(!PrivateDraftInputPolicy.fitsReplacement("\ud800",1,1,"\udc00",0,1,3));
+        ok(!PrivateDraftInputPolicy.looksCredentialLikeMetadata(null));
+        ok(!PrivateDraftInputPolicy.looksCredentialLikeMetadata("Refactor task-board"));
+        ok(!PrivateDraftInputPolicy.looksCredentialLikeMetadata("normal author name"));
+        ok(PrivateDraftInputPolicy.looksCredentialLikeMetadata("metadata ghp_mock"));
+        ok(PrivateDraftInputPolicy.looksCredentialLikeMetadata("metadata SK-test-only"));
+        ok(PrivateDraftInputPolicy.looksCredentialLikeMetadata("metadata XOXB-test-only"));
+        ok(PrivateDraftInputPolicy.looksCredentialLikeMetadata("(xoxp-test-only)"));
+        ok(!PrivateDraftInputPolicy.looksCredentialLikeMetadata(noString));
+        System.out.println("Private draft input policy: "+checked+" cases passed");
+    }
+}

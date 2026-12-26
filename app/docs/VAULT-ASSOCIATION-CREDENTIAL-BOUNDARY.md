@@ -272,3 +272,21 @@ all host policy harnesses and repeats credential source/ABI/ownership tests
 on the generated opt-in class variant. Both feature variants compile against
 API 35; shell tests verify exact JNI symbol gates. Actual authenticated HTTP,
 physical Android behavior and GitSync synchronization are still separate gates.
+
+
+## QA27 wave 6: private offline replacement review
+
+The offline replacement draft/attempt UI has no new Java credential purpose,
+no authenticated write widget and no remote operation. Its five screens are
+protected by the secure-window policy; author/email/timezone/time/message
+inputs disable saved view state, autofill, content capture, keyboard
+personalization and automatic Java draft restoration. The byte-budget filter
+checks the complete hypothetical edit in UTF-8 without normalization or
+silent truncation, with Rust retaining authority over format, scope and exact
+review. Conservative known credential-pattern metadata paste guards clear the
+input without a generic credential String. Unsubmitted Java field contents
+are logically cleared on lifecycle/navigation; already submitted Rust draft
+data is separate. Exact review bodies remain inert paged text, not editable
+input. Offline planned/receipt/history screens disable motion/confirmation
+pulses and navigate to the current page counter on explicit paging controls.
+No local planned state is evidence of committed or synchronized remote data.

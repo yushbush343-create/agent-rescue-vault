@@ -94,3 +94,47 @@ the protected native field, never in chat, screenshots, logs or notes.
 
 Record device/build feature flag, actual runtime observations and failures.
 Do not mark these physical acceptance items complete from the JVM/SDK gates.
+
+
+## Offline replacement draft and attempt history (physical acceptance pending)
+
+Use a disposable already-imported private note and local offline draft only.
+No credential entry, authenticated write, push, remote mutation or actual
+provider access is required by these tests.
+
+1. Verify screenshot/recent-task protection in Replacement commit details,
+   Review offline replacement, Local replacement planned, Sync attempt
+   journal and Review cancel planned attempt. Exit to Overview; the private
+   frame must remain protected until the replacement view is drawn.
+2. At normal and 200% text size, enter dummy author name/email, Unix seconds,
+   timezone and commit message. These are exact explicit metadata fields:
+   no autocorrect/capitalization, autofill, personalized keyboard learning,
+   extracted fullscreen input or saved Java view-state restoration. Rotate,
+   background or Back before submitting a changed value; unsaved Java text
+   must be discarded. Already submitted values may be intentionally retained
+   and re-presented by Rust's local draft; that is distinct from Java restoring
+   unsubmitted text. No password or actual token should be entered.
+3. Check UTF-8 boundaries with ordinary dummy text (author 128 bytes, email
+   254, Unix-seconds text 12, timezone text 5, message 512). Oversized pasted
+   changes must be rejected as a whole, not silently truncated, and the
+   prior field contents remain exact. Test multibyte Unicode and a selected
+   replacement around the byte limit. Known fake token-shaped metadata
+   should clear with an explanatory error and not advance the draft.
+4. Review the exact offline replacement using a note with long unbroken
+   lines, Unicode, empty lines and visible Markdown. At 200% font and
+   TalkBack, every page counter, exact content block, previous/next button
+   and cancel/review control must remain readable and reachable without
+   horizontal clipping, hyphenation, link activation or a focus trap. Explicit
+   page navigation should focus the current counter; source metadata remains
+   reachable above it. First entry should begin at the normal top.
+5. Local replacement planned and sync attempt journal must clearly describe
+   local intent/attempt metadata, not remote success, deployment, push or
+   synchronization. These screens should remain static (no success-like
+   feedback animation). Previous/next attempt pages should focus or announce
+   the page counter. Review cancellation separately; canceling a planned
+   attempt changes only local attempt state and never touches a repository.
+   Verify no hidden credential/read/write request is launched.
+
+Record actual results, font/display scaling, orientation, theme and
+TalkBack/keyboard settings. This host/SDK work does not certify the above
+Android behavior or authorize any actual write.

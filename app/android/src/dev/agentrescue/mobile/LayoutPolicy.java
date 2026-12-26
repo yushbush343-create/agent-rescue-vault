@@ -38,7 +38,9 @@ final class LayoutPolicy {
             case "Sync plan history": case "Review authenticated access": case "Authenticated Git credential entry":
             case "Authenticated Git read": case "Review credentialed Git target":
             case "Review one-time Git read": case "One-time Git credential entry": case "Credentialed Git refs result":
-            case "Credentialed Git tree result":
+            case "Credentialed Git tree result": case "Replacement commit details":
+            case "Review offline replacement": case "Local replacement planned": case "Sync attempt journal":
+            case "Review cancel planned attempt":
                 return true;
             default:return false;
         }
@@ -48,23 +50,31 @@ final class LayoutPolicy {
     }
     static boolean exactPrivateInput(String title) {
         return "Vault source path".equals(title)||"Import with path label".equals(title)||"Reconciliation label".equals(title)
-                ||credentialTargetInput(title);
+                ||credentialTargetInput(title)||privateDraftInput(title);
     }
     static boolean credentialTargetInput(String title){return "Review credentialed Git target".equals(title);}
+    static boolean privateDraftInput(String title){return "Replacement commit details".equals(title);}
+    static boolean offlineReplacementScreen(String title){
+        return privateDraftInput(title)||"Review offline replacement".equals(title)
+                ||"Local replacement planned".equals(title)||"Sync attempt journal".equals(title)
+                ||"Review cancel planned attempt".equals(title);
+    }
     static boolean preserveInputDraft(boolean lifecycleRefresh,boolean sameDestination,String title) {
         // Preserve only an in-memory draft across a configuration/resume redraw;
         // never override a new destination or a normal Rust action's field value.
-        return lifecycleRefresh&&sameDestination&&exactPrivateInput(title)&&!credentialTargetInput(title);
+        return lifecycleRefresh&&sameDestination&&exactPrivateInput(title)&&!credentialTargetInput(title)&&!privateDraftInput(title);
     }
     static boolean pagedReview(String title) {
         return "Review exact context".equals(title)||"Review vault source".equals(title)
                 ||"Review downloaded Git note".equals(title)||"Read note".equals(title)
                 ||"Context preparation history".equals(title)||"Review private note export".equals(title)
                 ||"Review local sync plan".equals(title)||"Credentialed Git refs result".equals(title)
-                ||"Credentialed Git tree result".equals(title);
+                ||"Credentialed Git tree result".equals(title)||"Review offline replacement".equals(title)
+                ||"Sync attempt journal".equals(title);
     }
     static boolean reviewPageButton(String screen,String button) {
-        if("Review exact context".equals(screen)||"Review vault source".equals(screen)||"Review local sync plan".equals(screen))
+        if("Review exact context".equals(screen)||"Review vault source".equals(screen)||"Review local sync plan".equals(screen)
+                ||"Review offline replacement".equals(screen))
             return "Next review page".equals(button)||"Previous review page".equals(button);
         if("Review downloaded Git note".equals(screen))
             return "Next note page".equals(button)||"Previous note page".equals(button);
@@ -78,6 +88,8 @@ final class LayoutPolicy {
             return "Next branches".equals(button)||"Previous branches".equals(button);
         if("Credentialed Git tree result".equals(screen))
             return "Next paths".equals(button)||"Previous paths".equals(button);
+        if("Sync attempt journal".equals(screen))
+            return "Next attempts".equals(button)||"Previous attempts".equals(button);
         return false;
     }
     static boolean reviewPageAnchor(String screen,String text,int role) {
@@ -96,6 +108,12 @@ final class LayoutPolicy {
             return role==1&&text.matches("Branches page [1-9][0-9]* of [1-9][0-9]*");
         if("Credentialed Git tree result".equals(screen))
             return role==2&&text.matches("Markdown paths page [1-9][0-9]* of [1-9][0-9]*");
+        // Review/journal counters may be a heading or secondary metadata.
+        // Exact role 1/2 only: body role 6 never becomes a navigation anchor.
+        if("Review offline replacement".equals(screen))
+            return (role==1||role==2)&&text.matches("Review page [1-9][0-9]* of [1-9][0-9]*");
+        if("Sync attempt journal".equals(screen))
+            return (role==1||role==2)&&text.matches("Attempts page [1-9][0-9]* of [1-9][0-9]*");
         return false;
     }
     static boolean jumpReviewPage(boolean pageAction,boolean sameDestination,String oldScreen,String newScreen) {

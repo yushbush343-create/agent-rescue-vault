@@ -41,7 +41,8 @@ public class LayoutPolicyTest {
                 "Choose sync comparison copies","Review local sync plan","Sync plan receipt","Sync plan history",
                 "Review authenticated access","Authenticated Git credential entry","Authenticated Git read",
                 "Review credentialed Git target","Review one-time Git read","One-time Git credential entry","Credentialed Git refs result",
-                "Credentialed Git tree result"};
+                "Credentialed Git tree result","Replacement commit details","Review offline replacement",
+                "Local replacement planned","Sync attempt journal","Review cancel planned attempt"};
         for(String title:privateScreens){
             if(!LayoutPolicy.secureWindow(title))throw new AssertionError("private screen unprotected: "+title);
             checked++;
@@ -67,6 +68,28 @@ public class LayoutPolicyTest {
                 ||LayoutPolicy.preserveInputDraft(true,true,"Review credentialed Git target"))
             throw new AssertionError("credential target input must not restore after lifecycle");
         checked++;
+        if(!LayoutPolicy.privateDraftInput("Replacement commit details")
+                ||!LayoutPolicy.exactPrivateInput("Replacement commit details")
+                ||LayoutPolicy.privateDraftInput("Review offline replacement")
+                ||LayoutPolicy.privateDraftInput("One-time Git credential entry")
+                ||LayoutPolicy.preserveInputDraft(true,true,"Replacement commit details"))
+            throw new AssertionError("private draft must not restore Java state");
+        checked++;
+        for(String title:new String[]{"Replacement commit details","Review offline replacement","Local replacement planned",
+                "Sync attempt journal","Review cancel planned attempt"}){
+            if(!LayoutPolicy.offlineReplacementScreen(title))throw new AssertionError("offline replacement screen");
+            checked++;
+        }
+        if(!LayoutPolicy.reviewPageAnchor("Review offline replacement","Review page 2 of 5",1)
+                ||!LayoutPolicy.reviewPageAnchor("Sync attempt journal","Attempts page 2 of 5",2))
+            throw new AssertionError("offline page heading/secondary metadata");
+        checked++;
+        if(LayoutPolicy.offlineReplacementScreen("One-time Git credential entry")
+                ||LayoutPolicy.offlineReplacementScreen("Overview")
+                ||LayoutPolicy.reviewPageAnchor("Sync attempt journal","Attempts page 2 of 5",6)
+                ||LayoutPolicy.reviewPageAnchor("Review offline replacement","Review page 2 of 5",6))
+            throw new AssertionError("offline source metadata only");
+        checked++;
         if(!LayoutPolicy.preserveInputDraft(true,true,"Vault source path")
                 ||LayoutPolicy.preserveInputDraft(false,true,"Vault source path")
                 ||LayoutPolicy.preserveInputDraft(true,false,"Vault source path")
@@ -81,7 +104,9 @@ public class LayoutPolicyTest {
                 {"Review private note export","Next export page","Previous export page","Review page 2 of 4","2"},
                 {"Review local sync plan","Next review page","Previous review page","Review page 2 of 4","2"},
                 {"Credentialed Git refs result","Next branches","Previous branches","Branches page 2 of 4","1"},
-                {"Credentialed Git tree result","Next paths","Previous paths","Markdown paths page 3 of 6","2"}};
+                {"Credentialed Git tree result","Next paths","Previous paths","Markdown paths page 3 of 6","2"},
+                {"Review offline replacement","Next review page","Previous review page","Review page 2 of 4","2"},
+                {"Sync attempt journal","Next attempts","Previous attempts","Attempts page 2 of 5","1"}};
         for(String[] page:pages){
             int role=Integer.parseInt(page[4]);
             if(!LayoutPolicy.pagedReview(page[0])
