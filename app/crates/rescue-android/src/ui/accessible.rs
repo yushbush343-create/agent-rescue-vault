@@ -17,6 +17,10 @@ enum Screen {
     RemoteTreeReview,
     RemoteTreeWaiting,
     RemoteTreeResult,
+    GitNoteRequest,
+    GitNoteWaiting,
+    GitNoteReview,
+    GitNoteApproved,
     ImportPath,
     VaultSourcePath,
     VaultSourceWaiting,
@@ -82,6 +86,11 @@ enum Command {
     BeginRemoteTree,
     CancelRemoteTree,
     RemoteTreePage(usize),
+    ReviewPublicNote(String),
+    BeginPublicNote,
+    CancelPublicNote,
+    GitNotePage(usize),
+    ApprovePublicNote,
     ConfirmRemoveNote,
     RemoveSelectedNote,
 
@@ -306,7 +315,7 @@ impl PublicTreeReport {
 }
 #[cfg(target_os = "android")]
 fn fetch_public_tree_json(request: PublicTreeRequest) -> Option<String> {
-    let response = rescue_core::git_fetch_transport::fetch_public_pack(
+    let response = rescue_core::git_fetch_transport::fetch_public_shallow_pack(
         &request.owner,
         &request.repo,
         &request.branch,
@@ -343,6 +352,152 @@ fn fetch_public_tree_json(request: PublicTreeRequest) -> Option<String> {
     let json = serde_json::to_string(&report).ok()?;
     (json.len() <= MAX_TREE_REPORT_JSON_BYTES).then_some(json)
 }
+// A typed candidate is scope-bound, never serialized into the Java worker
+// result. The process owns at most one candidate and one active worker token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GitNotePick {
+    request: PublicTreeRequest,
+    root_tree_id: String,
+    path: String,
+    blob_id: String,
+    byte_count: usize,
+}
+impl GitNotePick {
+    fn matches_candidate(
+        &self,
+        candidate: &rescue_core::git_public_snapshot::PublicGitNoteCandidate,
+    ) -> bool {
+        let review = candidate.review();
+        let source = review.source();
+        self.request.owner == source.owner()
+            && self.request.repo == source.repo()
+            && self.request.branch == source.branch()
+            && self.request.reviewed_oid == source.commit_id()
+            && self.root_tree_id == source.root_tree_id()
+            && self.path == source.path()
+            && self.blob_id == source.blob_id()
+            && self.byte_count == review.byte_count()
+    }
+    fn matches_fields(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        tip: &str,
+        path: &str,
+        blob: &str,
+    ) -> bool {
+        self.request.owner == owner
+            && self.request.repo == repo
+            && self.request.branch == branch
+            && self.request.reviewed_oid == tip
+            && self.path == path
+            && self.blob_id == blob
+    }
+}
+type GitNoteCandidate = rescue_core::git_public_snapshot::PublicGitNoteCandidate;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NoteWorkerToken {
+    session: i64,
+    request: i64,
+}
+struct NoteWorkerSlot {
+    token: NoteWorkerToken,
+    pick: GitNotePick,
+    started: bool,
+    candidate: Option<GitNoteCandidate>,
+}
+#[derive(Default)]
+struct NoteWorkerRegistry {
+    active: Option<NoteWorkerSlot>,
+}
+impl NoteWorkerRegistry {
+    fn register(&mut self, token: NoteWorkerToken, pick: GitNotePick) -> bool {
+        if self.active.is_some() || token.request <= 0 || token.session <= 0 {
+            return false;
+        }
+        self.active = Some(NoteWorkerSlot {
+            token,
+            pick,
+            started: false,
+            candidate: None,
+        });
+        true
+    }
+    fn start(
+        &mut self,
+        token: NoteWorkerToken,
+        fields: (&str, &str, &str, &str, &str, &str),
+    ) -> Option<GitNotePick> {
+        let slot = self.active.as_mut()?;
+        if slot.token != token
+            || slot.started
+            || !slot
+                .pick
+                .matches_fields(fields.0, fields.1, fields.2, fields.3, fields.4, fields.5)
+        {
+            return None;
+        }
+        slot.started = true;
+        Some(slot.pick.clone())
+    }
+    fn publish(&mut self, token: NoteWorkerToken, candidate: GitNoteCandidate) -> bool {
+        let Some(slot) = self
+            .active
+            .as_mut()
+            .filter(|s| s.token == token && s.started && s.candidate.is_none())
+        else {
+            return false;
+        };
+        if !slot.pick.matches_candidate(&candidate) {
+            return false;
+        }
+        slot.candidate = Some(candidate);
+        true
+    }
+    fn take(&mut self, token: NoteWorkerToken) -> Option<GitNoteCandidate> {
+        if self.active.as_ref().is_some_and(|s| s.token == token) {
+            self.active.take().and_then(|s| s.candidate)
+        } else {
+            None
+        }
+    }
+    fn discard_session(&mut self, session: i64) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|s| s.token.session == session)
+        {
+            self.active = None;
+        }
+    }
+}
+#[cfg(target_os = "android")]
+static NOTE_WORKER: std::sync::Mutex<NoteWorkerRegistry> =
+    std::sync::Mutex::new(NoteWorkerRegistry { active: None });
+static NEXT_PUBLIC_NOTE_REQUEST: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(1);
+fn next_public_note_request() -> rescue_core::Result<i64> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut id = NEXT_PUBLIC_NOTE_REQUEST.load(Relaxed);
+    loop {
+        let next = id.checked_add(1).ok_or(rescue_core::RescueError::Invalid(
+            "note request limit reached",
+        ))?;
+        match NEXT_PUBLIC_NOTE_REQUEST.compare_exchange_weak(id, next, Relaxed, Relaxed) {
+            Ok(_) => return Ok(id),
+            Err(current) => id = current,
+        }
+    }
+}
+struct LocalGitNoteReview {
+    candidate: GitNoteCandidate,
+    digest: String,
+    ranges: Vec<std::ops::Range<usize>>,
+    viewed: Vec<bool>,
+    page: usize,
+}
+
 struct LocalVaultReview {
     review: rescue_core::memory_library::ProviderImportReview,
     ranges: Vec<std::ops::Range<usize>>,
@@ -476,6 +631,9 @@ struct Controller {
     tree_report: Option<PublicTreeReport>,
     tree_notice: String,
     tree_page: usize,
+    note_pick: Option<GitNotePick>,
+    public_note_pending: Option<i64>,
+    git_note_review: Option<LocalGitNoteReview>,
     remote_notice: String,
     remote_page: usize,
     notes_notice: String,
@@ -558,6 +716,9 @@ impl Controller {
             tree_report: None,
             tree_notice: String::new(),
             tree_page: 0,
+            note_pick: None,
+            public_note_pending: None,
+            git_note_review: None,
             remote_notice: String::new(),
             remote_page: 0,
             notes_notice: String::new(),
@@ -604,6 +765,10 @@ impl Controller {
             Screen::RemoteTreeReview | Screen::RemoteTreeWaiting | Screen::RemoteTreeResult => {
                 Command::CancelRemoteTree
             }
+            Screen::GitNoteRequest
+            | Screen::GitNoteWaiting
+            | Screen::GitNoteReview
+            | Screen::GitNoteApproved => Command::CancelPublicNote,
             Screen::GitSnapshot => {
                 if self.git_pending.is_some() {
                     Command::DiscardRead
@@ -724,7 +889,28 @@ impl Controller {
         }
         if !matches!(
             screen,
-            Screen::RemoteTreeReview | Screen::RemoteTreeWaiting | Screen::RemoteTreeResult
+            Screen::GitNoteRequest
+                | Screen::GitNoteWaiting
+                | Screen::GitNoteReview
+                | Screen::GitNoteApproved
+        ) {
+            self.note_pick = None;
+        }
+        if screen != Screen::GitNoteWaiting {
+            self.public_note_pending = None;
+        }
+        if screen != Screen::GitNoteReview {
+            self.git_note_review = None;
+        }
+        if !matches!(
+            screen,
+            Screen::RemoteTreeReview
+                | Screen::RemoteTreeWaiting
+                | Screen::RemoteTreeResult
+                | Screen::GitNoteRequest
+                | Screen::GitNoteWaiting
+                | Screen::GitNoteReview
+                | Screen::GitNoteApproved
         ) {
             self.tree_request = None;
             self.tree_report = None;
@@ -740,6 +926,10 @@ impl Controller {
                 | Screen::RemoteTreeReview
                 | Screen::RemoteTreeWaiting
                 | Screen::RemoteTreeResult
+                | Screen::GitNoteRequest
+                | Screen::GitNoteWaiting
+                | Screen::GitNoteReview
+                | Screen::GitNoteApproved
         ) {
             self.remote_report = None;
             self.remote_target = None;
@@ -808,6 +998,7 @@ impl Controller {
     fn execute(&mut self, cmd: Command, input: String) {
         if self.export_stage != 0
             || self.import_pending
+            || (self.public_note_pending.is_some() && !matches!(cmd, Command::CancelPublicNote))
             || (self.tree_pending && !matches!(cmd, Command::CancelRemoteTree))
             || (self.vault_pending.is_some() && !matches!(cmd, Command::CancelVaultSource))
             || (!matches!(cmd, Command::DiscardRead)
@@ -1003,6 +1194,62 @@ impl Controller {
         };
         self.tree_report = report;
         self.choose_screen(Screen::RemoteTreeResult);
+    }
+
+    fn current_note_pick(&self, path: &str) -> Option<GitNotePick> {
+        let request = self.tree_request.as_ref()?;
+        let report = self.tree_report.as_ref()?;
+        if !report.matches_request(request) {
+            return None;
+        }
+        let item = report.markdown.iter().find(|n| n.path == path)?;
+        Some(GitNotePick {
+            request: request.clone(),
+            root_tree_id: report.root_tree_id.clone(),
+            path: item.path.clone(),
+            blob_id: item.object_id.clone(),
+            byte_count: item.byte_count,
+        })
+    }
+
+    fn finish_public_note(
+        &mut self,
+        request_id: i64,
+        candidate: Option<GitNoteCandidate>,
+        status: i32,
+    ) {
+        if self.screen != Screen::GitNoteWaiting || self.public_note_pending != Some(request_id) {
+            return;
+        }
+        self.public_note_pending = None;
+        if status == 1
+            && let Some(candidate) = candidate
+            && let Some(pick) = &self.note_pick
+            && self.current_note_pick(&pick.path).as_ref() == Some(pick)
+            && pick.matches_candidate(&candidate)
+            && (cfg!(test)
+                || candidate.review().source().origin()
+                    == rescue_core::git_note_review::GitNoteOrigin::PublicGitHubShallowFetch)
+        {
+            let review = candidate.review();
+            let ranges = context_page_ranges(review.body());
+            let digest = review.digest().to_owned();
+            if !ranges.is_empty() {
+                let mut viewed = vec![false; ranges.len()];
+                viewed[0] = true;
+                self.git_note_review = Some(LocalGitNoteReview {
+                    candidate,
+                    digest,
+                    ranges,
+                    viewed,
+                    page: 0,
+                });
+                self.choose_screen(Screen::GitNoteReview);
+                return;
+            }
+        }
+        self.choose_screen(Screen::RemoteTreeResult);
+        self.error = "Unable to validate the exact selected Git note. The branch may have changed, a request may still be finishing, or a bound may apply. No copy imported.".into();
     }
 
     fn finish_git_index(&mut self, bytes: &[u8], status: i32) {
@@ -1678,6 +1925,90 @@ impl Controller {
                 }
                 self.choose_screen(Screen::RemoteRefs);
             }
+            Command::ReviewPublicNote(path) => {
+                if self.screen != Screen::RemoteTreeResult {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "open a validated tree first",
+                    ));
+                }
+                self.note_pick = Some(self.current_note_pick(&path).ok_or(
+                    rescue_core::RescueError::Invalid("note not in validated tree candidate list"),
+                )?);
+                self.choose_screen(Screen::GitNoteRequest);
+            }
+            Command::BeginPublicNote => {
+                if self.screen != Screen::GitNoteRequest || self.public_note_pending.is_some() {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "note retrieval review closed",
+                    ));
+                }
+                let pick = self
+                    .note_pick
+                    .as_ref()
+                    .ok_or(rescue_core::RescueError::Invalid(
+                        "missing reviewed note selection",
+                    ))?;
+                if self.current_note_pick(&pick.path).as_ref() != Some(pick) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "selected note changed; review again",
+                    ));
+                }
+                let id = next_public_note_request()?;
+                self.public_note_pending = Some(id);
+                self.choose_screen(Screen::GitNoteWaiting);
+            }
+            Command::CancelPublicNote => {
+                if !matches!(
+                    self.screen,
+                    Screen::GitNoteRequest
+                        | Screen::GitNoteWaiting
+                        | Screen::GitNoteReview
+                        | Screen::GitNoteApproved
+                ) {
+                    return Err(rescue_core::RescueError::Invalid("note review closed"));
+                }
+                self.choose_screen(Screen::RemoteTreeResult);
+            }
+            Command::GitNotePage(page) => {
+                if self.screen == Screen::GitNoteReview
+                    && let Some(r) = self.git_note_review.as_mut()
+                    && page < r.ranges.len()
+                    && page.abs_diff(r.page) == 1
+                {
+                    r.page = page;
+                    r.viewed[page] = true;
+                }
+            }
+            Command::ApprovePublicNote => {
+                if self.screen != Screen::GitNoteReview {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "downloaded note review closed",
+                    ));
+                }
+                let r = self
+                    .git_note_review
+                    .as_ref()
+                    .ok_or(rescue_core::RescueError::Invalid("review unavailable"))?;
+                if r.viewed.is_empty() || !r.viewed.iter().all(|v| *v) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "view every page before approval",
+                    ));
+                }
+                let review = self.git_note_review.take().unwrap();
+                let valid = self.note_pick.as_ref().is_some_and(|pick| {
+                    self.current_note_pick(&pick.path).as_ref() == Some(pick)
+                        && pick.matches_candidate(&review.candidate)
+                });
+                if valid && review.candidate.confirm(&review.digest).is_ok() {
+                    // Approved artifact and its bounded pack are now discarded.
+                    self.choose_screen(Screen::GitNoteApproved);
+                } else {
+                    self.choose_screen(Screen::RemoteTreeResult);
+                    return Err(rescue_core::RescueError::Invalid(
+                        "note review changed or unavailable; retrieve and review again",
+                    ));
+                }
+            }
             Command::RemoteTreePage(page) => {
                 if self.screen == Screen::RemoteTreeResult {
                     self.tree_page = page.min(
@@ -2186,6 +2517,10 @@ impl Controller {
                         | Screen::RemoteTreeReview
                         | Screen::RemoteTreeWaiting
                         | Screen::RemoteTreeResult
+                        | Screen::GitNoteRequest
+                        | Screen::GitNoteWaiting
+                        | Screen::GitNoteReview
+                        | Screen::GitNoteApproved
                 ) {
                     return Err(rescue_core::RescueError::Invalid(
                         "use the explicit context workflow",
@@ -2372,6 +2707,7 @@ impl Controller {
             Screen::GitSnapshot => self.git_page,
             Screen::RemoteRefs => self.remote_page,
             Screen::RemoteTreeResult => self.tree_page,
+            Screen::GitNoteReview => self.git_note_review.as_ref().map_or(0, |r| r.page),
             Screen::ContextSelect => self.context_review.as_ref().map_or(0, |r| r.selection_page),
             Screen::ContextReview => self.context_review.as_ref().map_or(0, |r| r.review_page),
             Screen::VaultSourceReview => self.vault_review.as_ref().map_or(0, |r| r.page),
@@ -2407,6 +2743,10 @@ impl Controller {
             Screen::RemoteTreeReview => "Review Git tree inspection",
             Screen::RemoteTreeWaiting => "Git tree inspection",
             Screen::RemoteTreeResult => "Git tree result",
+            Screen::GitNoteRequest => "Review Git note request",
+            Screen::GitNoteWaiting => "Public Git note retrieval",
+            Screen::GitNoteReview => "Review downloaded Git note",
+            Screen::GitNoteApproved => "Git note review approved",
             Screen::ImportPath => "Import with path label",
             Screen::VaultSourcePath => "Vault source path",
             Screen::VaultSourceWaiting => "Vault source selection",
@@ -2666,7 +3006,7 @@ impl Controller {
                 }
                 match self.screen {
                     Screen::RemoteTreeReview => {
-                        p.text("Confirm an anonymous, read-only Git upload-pack request for this reviewed SHA-1 branch tip. We recheck the branch before fetching, then validate the selected commit's tree.");
+                        p.text("Confirm an anonymous, read-only depth-one Git upload-pack request for this reviewed SHA-1 branch tip. We recheck the branch before fetching, then validate the selected commit's tree. No fallback to full history.");
                         p.secondary("Bounded 2 MiB pack, 8 MiB expanded data and 512 KiB result metadata limits. The protocol may transfer additional Git objects; only the selected tree's metadata is displayed. No checkout, file import, push, source changes, or history verification.");
                         p.button(
                             "Confirm read-only tree inspection",
@@ -2705,6 +3045,13 @@ impl Controller {
                                         "{} bytes · blob {}",
                                         item.byte_count, item.object_id
                                     ));
+                                    p.button(
+                                        format!(
+                                            "Review retrieval of {:?}",
+                                            safe_context_text(&item.path)
+                                        ),
+                                        Command::ReviewPublicNote(item.path.clone()),
+                                    );
                                 }
                                 if self.tree_page > 0 {
                                     p.button(
@@ -2730,6 +3077,84 @@ impl Controller {
                         "Back to refs"
                     },
                     Command::CancelRemoteTree,
+                );
+            }
+            Screen::GitNoteRequest
+            | Screen::GitNoteWaiting
+            | Screen::GitNoteReview
+            | Screen::GitNoteApproved => {
+                if let Some(pick) = &self.note_pick {
+                    p.heading("Selected public Git source");
+                    p.text(format!(
+                        "Repository: {}/{}",
+                        pick.request.owner, pick.request.repo
+                    ));
+                    p.text(format!(
+                        "Branch: {:?}",
+                        safe_context_text(&pick.request.branch)
+                    ));
+                    p.secondary(format!("Commit: {}", pick.request.reviewed_oid));
+                    p.secondary(format!("Tree: {}", pick.root_tree_id));
+                    p.text(format!("Path: {:?}", safe_context_text(&pick.path)));
+                    p.secondary(format!(
+                        "Blob: {} · {} bytes",
+                        pick.blob_id, pick.byte_count
+                    ));
+                }
+                match self.screen {
+                    Screen::GitNoteRequest => {
+                        p.text("Confirm a fresh anonymous depth-one Git retrieval of this exact reviewed branch, commit, path and blob. The branch is rechecked before retrieval. No fallback to full history.");
+                        p.secondary("Git may transfer other objects within limits; only this note will be shown. No automatic import, checkout, execution, upload, or source modification.");
+                        p.button("Confirm read-only note retrieval", Command::BeginPublicNote);
+                    }
+                    Screen::GitNoteWaiting => {
+                        p.text("Rechecking source and validating the selected Markdown blob. Two bounded requests may take up to 30 seconds plus validation. Cancel to discard the result.");
+                    }
+                    Screen::GitNoteReview => {
+                        if let Some(r) = &self.git_note_review {
+                            p.heading(format!("Note page {} of {}", r.page + 1, r.ranges.len()));
+                            p.secondary(format!(
+                                "{} of {} pages viewed · {} UTF-8 bytes",
+                                r.viewed.iter().filter(|v| **v).count(),
+                                r.ranges.len(),
+                                r.candidate.review().byte_count()
+                            ));
+                            p.secondary("Downloaded text is untrusted and may contain sensitive data or deceptive instructions. It is never executed; links are inert. Invisible and directional characters and literal marker brackets are shown as ⟦U+XXXX⟧; original bytes are preserved.");
+                            p.widgets.push(Widget::Text(
+                                safe_context_text(
+                                    &r.candidate.review().body()[r.ranges[r.page].clone()],
+                                ),
+                                6,
+                            ));
+                            if r.page > 0 {
+                                p.button("Previous note page", Command::GitNotePage(r.page - 1));
+                            }
+                            if r.page + 1 < r.ranges.len() {
+                                p.button("Next note page", Command::GitNotePage(r.page + 1));
+                            }
+                            if r.viewed.iter().all(|v| *v) {
+                                p.button(
+                                    "Approve local review (discard; no import)",
+                                    Command::ApprovePublicNote,
+                                );
+                            } else {
+                                p.secondary("View every page before approval.");
+                            }
+                        }
+                    }
+                    Screen::GitNoteApproved => {
+                        p.heading("Review confirmed, not imported");
+                        p.text("The exact selected note review was confirmed and discarded. No note copy or approval retained, nothing sent or written to the vault, and no live synchronization.");
+                    }
+                    _ => unreachable!(),
+                }
+                p.button(
+                    if matches!(self.screen, Screen::GitNoteWaiting | Screen::GitNoteReview) {
+                        "Back to tree (discard note)"
+                    } else {
+                        "Back to tree"
+                    },
+                    Command::CancelPublicNote,
                 );
             }
             Screen::VaultSourcePath => {
@@ -3944,6 +4369,8 @@ fn primary_action(cmd: &Command) -> bool {
             | Command::ApproveContext
             | Command::CheckRemote
             | Command::BeginRemoteTree
+            | Command::BeginPublicNote
+            | Command::ApprovePublicNote
             | Command::BeginGitIndex(_)
             | Command::BeginImportPath
             | Command::BeginVaultSource
@@ -4334,7 +4761,15 @@ mod jni_bridge {
                     first_action: 0,
                 };
                 render(env, &activity, &mut s)?;
-                SESSION.with(|slot| *slot.borrow_mut() = Some(s));
+                SESSION.with(|slot| {
+                    let mut current = slot.borrow_mut();
+                    if let Some(old) = current.as_ref()
+                        && let Ok(mut registry) = NOTE_WORKER.lock()
+                    {
+                        registry.discard_session(old.id);
+                    }
+                    *current = Some(s);
+                });
                 Ok(id)
             })
             .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
@@ -4373,8 +4808,38 @@ mod jni_bridge {
                         let vault_was_pending = s.controller.vault_pending.is_some();
                         let tree = matches!(command, Command::BeginRemoteTree) && !s.controller.tree_pending;
                         let tree_was_pending = s.controller.tree_pending;
+                        let note_launch = matches!(command, Command::BeginPublicNote) && s.controller.public_note_pending.is_none();
+                        let note_was_pending = s.controller.public_note_pending;
                         s.controller.execute(command, value);
+                        // Invalidate worker storage before UI render or Java discard.
+                        if let Some(id) = note_was_pending
+                            && s.controller.public_note_pending != Some(id)
+                            && let Ok(mut registry) = NOTE_WORKER.lock() {
+                            registry.take(NoteWorkerToken {session, request: id});
+                        }
+                        if note_launch && let Some(id) = s.controller.public_note_pending {
+                            let registered = s.controller.note_pick.clone().is_some_and(|pick|
+                                NOTE_WORKER.lock().is_ok_and(|mut registry| registry.register(NoteWorkerToken {session,request:id}, pick)));
+                            if !registered {
+                                s.controller.finish_public_note(id, None, 2);
+                            }
+                        }
                         render(env, &activity, s)?;
+                        if note_was_pending.is_some() && s.controller.public_note_pending.is_none() {
+                            env.call_method(&activity, jni_str!("discardPublicNoteFetch"), jni_sig!("()V"), &[])?.v()?;
+                        }
+                        if note_launch && let Some(id) = s.controller.public_note_pending && let Some(pick) = &s.controller.note_pick {
+                            let repo_owner = env.new_string(&pick.request.owner)?;
+                            let repo = env.new_string(&pick.request.repo)?;
+                            let branch = env.new_string(&pick.request.branch)?;
+                            let tip = env.new_string(&pick.request.reviewed_oid)?;
+                            let path = env.new_string(&pick.path)?;
+                            let blob = env.new_string(&pick.blob_id)?;
+                            env.call_method(&activity, jni_str!("beginPublicNoteFetch"),
+                                jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;J)V"),
+                                &[JValue::Object(repo_owner.as_ref()), JValue::Object(repo.as_ref()),
+                                JValue::Object(branch.as_ref()), JValue::Object(tip.as_ref()), JValue::Object(path.as_ref()), JValue::Object(blob.as_ref()), JValue::Long(id)])?.v()?;
+                        }
                         if tree_was_pending && !s.controller.tree_pending {
                             env.call_method(&activity, jni_str!("discardPublicTreeFetch"), jni_sig!("()V"), &[])?.v()?;
                         }
@@ -4477,6 +4942,92 @@ mod jni_bridge {
                 env.byte_array_from_slice(&bytes)
             })
             .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_agentrescue_mobile_RescueActivity_nativeFetchPublicNote<'a>(
+        mut owner: EnvUnowned<'a>,
+        _activity: JObject<'a>,
+        session: jlong,
+        request_id: jlong,
+        repo_owner: JString<'a>,
+        repo: JString<'a>,
+        branch: JString<'a>,
+        reviewed_oid: JString<'a>,
+        path: JString<'a>,
+        blob_id: JString<'a>,
+    ) -> jboolean {
+        owner
+            .with_env(|env| -> jni::errors::Result<jboolean> {
+                let owner = repo_owner.try_to_string(env)?;
+                let repo = repo.try_to_string(env)?;
+                let branch = branch.try_to_string(env)?;
+                let tip = reviewed_oid.try_to_string(env)?;
+                let path = path.try_to_string(env)?;
+                let blob = blob_id.try_to_string(env)?;
+                let token = NoteWorkerToken {
+                    session,
+                    request: request_id,
+                };
+                let Some(pick) = NOTE_WORKER.lock().ok().and_then(|mut registry| {
+                    registry.start(token, (&owner, &repo, &branch, &tip, &path, &blob))
+                }) else {
+                    return Ok(false);
+                };
+                // Never hold the mutex during network, pack decoding or graph validation.
+                let Ok(candidate) = rescue_core::git_public_snapshot::fetch_public_git_note(
+                    &pick.request.owner,
+                    &pick.request.repo,
+                    &pick.request.branch,
+                    &pick.request.reviewed_oid,
+                    &pick.path,
+                    &pick.blob_id,
+                ) else {
+                    return Ok(false);
+                };
+                if candidate.review().source().origin()
+                    != rescue_core::git_note_review::GitNoteOrigin::PublicGitHubShallowFetch
+                {
+                    return Ok(false);
+                }
+                Ok(NOTE_WORKER
+                    .lock()
+                    .is_ok_and(|mut registry| registry.publish(token, candidate)))
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_agentrescue_mobile_RescueActivity_nativePublicNoteResult<'a>(
+        mut owner: EnvUnowned<'a>,
+        activity: JObject<'a>,
+        session: jlong,
+        request_id: jlong,
+        status: jint,
+    ) {
+        owner
+            .with_env(|env| -> jni::errors::Result<()> {
+                let token = NoteWorkerToken {
+                    session,
+                    request: request_id,
+                };
+                let candidate = NOTE_WORKER
+                    .lock()
+                    .ok()
+                    .and_then(|mut registry| registry.take(token));
+                SESSION.with(|slot| {
+                    if let Some(s) = slot.borrow_mut().as_mut().filter(|s| {
+                        s.id == session
+                            && s.controller.public_note_pending == Some(request_id)
+                            && s.controller.screen == Screen::GitNoteWaiting
+                    }) {
+                        s.controller
+                            .finish_public_note(request_id, candidate, status);
+                        render(env, &activity, s)?;
+                    }
+                    Ok(())
+                })
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
     }
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_dev_agentrescue_mobile_RescueActivity_nativeFetchPublicTree<'a>(
@@ -4744,8 +5295,29 @@ mod jni_bridge {
                     if let Some(s) = current.as_mut().filter(|s| s.id == session) {
                         let vault_was_pending = s.controller.vault_pending.is_some();
                         let tree_was_pending = s.controller.tree_pending;
+                        let note_was_pending = s.controller.public_note_pending;
                         if s.controller.back() {
+                            if let Some(id) = note_was_pending
+                                && s.controller.public_note_pending != Some(id)
+                                && let Ok(mut registry) = NOTE_WORKER.lock()
+                            {
+                                registry.take(NoteWorkerToken {
+                                    session,
+                                    request: id,
+                                });
+                            }
                             render(env, &activity, s)?;
+                            if note_was_pending.is_some()
+                                && s.controller.public_note_pending.is_none()
+                            {
+                                env.call_method(
+                                    &activity,
+                                    jni_str!("discardPublicNoteFetch"),
+                                    jni_sig!("()V"),
+                                    &[],
+                                )?
+                                .v()?;
+                            }
                             if tree_was_pending && !s.controller.tree_pending {
                                 env.call_method(
                                     &activity,
@@ -4816,17 +5388,33 @@ mod jni_bridge {
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_dev_agentrescue_mobile_RescueActivity_nativeDestroy<'a>(
         mut owner: EnvUnowned<'a>,
-        _activity: JObject<'a>,
+        activity: JObject<'a>,
         session: jlong,
     ) {
         owner
-            .with_env(|_| -> jni::errors::Result<()> {
-                SESSION.with(|slot| {
+            .with_env(|env| -> jni::errors::Result<()> {
+                if let Ok(mut registry) = NOTE_WORKER.lock() {
+                    registry.discard_session(session);
+                }
+                let had_note = SESSION.with(|slot| {
                     let mut current = slot.borrow_mut();
-                    if current.as_ref().is_some_and(|s| s.id == session) {
+                    if let Some(s) = current.as_ref().filter(|s| s.id == session) {
+                        let pending = s.controller.public_note_pending.is_some();
                         *current = None;
+                        pending
+                    } else {
+                        false
                     }
                 });
+                if had_note {
+                    env.call_method(
+                        &activity,
+                        jni_str!("discardPublicNoteFetch"),
+                        jni_sig!("()V"),
+                        &[],
+                    )?
+                    .v()?;
+                }
                 Ok(())
             })
             .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
@@ -5228,6 +5816,278 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    fn public_note_fixture(body: &str) -> (GitNotePick, GitNoteCandidate) {
+        use std::io::Write;
+        use std::process::{Command as Git, Stdio};
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let output = Git::new("git")
+                .current_dir(dir.path())
+                .args(args)
+                .env("GIT_AUTHOR_DATE", "2025-01-01T00:00:00Z")
+                .env("GIT_COMMITTER_DATE", "2025-01-01T00:00:00Z")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git fixture command failed");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.path().join("Note.md"), body).unwrap();
+        run(&["add", "Note.md"]);
+        run(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "Fixture",
+        ]);
+        let oid = run(&["rev-parse", "HEAD"]).trim().to_owned();
+        let refs = rescue_core::git_remote::RemoteRefs {
+            head: Some(oid.clone()),
+            default_branch: Some("main".into()),
+            branches: std::collections::BTreeMap::from([("main".into(), oid.clone())]),
+        };
+        let request = rescue_core::git_fetch::prepare_branch_fetch(&refs, "main").unwrap();
+        let mut upload = Git::new("git")
+            .current_dir(dir.path())
+            .args(["upload-pack", "--stateless-rpc", "."])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        upload
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(request.as_bytes())
+            .unwrap();
+        let output = upload.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let envelope =
+            rescue_core::git_fetch::verify_fetch_envelope(&request, &output.stdout).unwrap();
+        let pack = rescue_core::git_fetch::decode_fetch_pack(&request, &envelope).unwrap();
+        let snapshot = rescue_core::git_tree::validate_wanted_tree(&pack).unwrap();
+        let item = &snapshot.markdown()[0];
+        let pick = GitNotePick {
+            request: PublicTreeRequest {
+                owner: "owner".into(),
+                repo: "repo".into(),
+                branch: "main".into(),
+                reviewed_oid: oid,
+            },
+            root_tree_id: snapshot.root_tree_id().to_owned(),
+            path: item.path().to_owned(),
+            blob_id: item.object_id().to_owned(),
+            byte_count: item.byte_count(),
+        };
+        let selection = rescue_core::git_note_review::GitNoteSelection {
+            owner: &pick.request.owner,
+            repo: &pick.request.repo,
+            branch: &pick.request.branch,
+            commit_id: &pick.request.reviewed_oid,
+            path: &pick.path,
+            blob_id: &pick.blob_id,
+        };
+        let candidate = GitNoteCandidate::from_local_snapshot(pack, selection).unwrap();
+        assert!(pick.matches_candidate(&candidate));
+        (pick, candidate)
+    }
+
+    fn show_note_fixture_tree(c: &mut Controller, pick: &GitNotePick) {
+        c.tree_request = Some(pick.request.clone());
+        c.tree_report = Some(PublicTreeReport {
+            version: 1,
+            request: pick.request.clone(),
+            commit_id: pick.request.reviewed_oid.clone(),
+            root_tree_id: pick.root_tree_id.clone(),
+            entry_count: 1,
+            expanded_bytes: pick.byte_count + 40,
+            skipped_markdown_count: 0,
+            markdown: vec![PublicTreeCandidate {
+                path: pick.path.clone(),
+                object_id: pick.blob_id.clone(),
+                byte_count: pick.byte_count,
+            }],
+        });
+        c.choose_screen(Screen::RemoteTreeResult);
+    }
+
+    #[test]
+    fn note_worker_tokens_bind_scope_and_never_publish_after_cancel() {
+        let (pick, candidate) = public_note_fixture("# Local test note");
+        let mut registry = NoteWorkerRegistry::default();
+        let old = NoteWorkerToken {
+            session: 1,
+            request: 1,
+        };
+        let next = NoteWorkerToken {
+            session: 2,
+            request: 2,
+        };
+        assert!(registry.register(old, pick.clone()));
+        assert!(!registry.register(next, pick.clone()));
+        assert!(
+            registry
+                .start(
+                    old,
+                    (
+                        "owner",
+                        "repo",
+                        "main",
+                        &pick.request.reviewed_oid,
+                        "Different.md",
+                        &pick.blob_id
+                    )
+                )
+                .is_none()
+        );
+        assert!(
+            registry
+                .start(
+                    old,
+                    (
+                        "owner",
+                        "repo",
+                        "main",
+                        &pick.request.reviewed_oid,
+                        &pick.path,
+                        &pick.blob_id
+                    )
+                )
+                .is_some()
+        );
+        assert!(
+            registry
+                .start(
+                    old,
+                    (
+                        "owner",
+                        "repo",
+                        "main",
+                        &pick.request.reviewed_oid,
+                        &pick.path,
+                        &pick.blob_id
+                    )
+                )
+                .is_none()
+        );
+        registry.discard_session(1);
+        assert!(registry.register(next, pick.clone()));
+        assert!(!registry.publish(old, candidate));
+        assert!(registry.take(old).is_none());
+        let (second_pick, candidate) = public_note_fixture("# Local test note");
+        assert_eq!(pick, second_pick);
+        assert!(
+            registry
+                .start(
+                    next,
+                    (
+                        "owner",
+                        "repo",
+                        "main",
+                        &pick.request.reviewed_oid,
+                        &pick.path,
+                        &pick.blob_id
+                    )
+                )
+                .is_some()
+        );
+        assert!(registry.publish(next, candidate));
+        registry.discard_session(1);
+        assert!(registry.take(old).is_none());
+        assert!(registry.take(next).is_some());
+        assert!(registry.take(next).is_none());
+    }
+
+    #[test]
+    fn git_note_requires_exact_request_all_pages_and_consumes_without_import() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        let body = format!(
+            "# Selected fixture\n{}\r\nPRIVATE_CANARY \u{202e} ⟦",
+            "漢字🙂".repeat(160)
+        );
+        let (pick, candidate) = public_note_fixture(&body);
+        show_note_fixture_tree(&mut c, &pick);
+        c.execute(Command::BeginPublicNote, String::new());
+        assert!(!c.error.is_empty());
+        c.execute(Command::ReviewPublicNote("absent.md".into()), String::new());
+        assert!(!c.error.is_empty());
+        command(&mut c, Command::ReviewPublicNote(pick.path.clone()), "");
+        assert_eq!(c.screen, Screen::GitNoteRequest);
+        assert!(c.public_note_pending.is_none());
+        let before = format!("{:?}", c.presentation().widgets);
+        assert!(
+            before.contains(&pick.blob_id)
+                && before.contains("owner/repo")
+                && !before.contains("PRIVATE_CANARY")
+        );
+        command(&mut c, Command::BeginPublicNote, "");
+        let id = c.public_note_pending.unwrap();
+        c.finish_public_note(id + 1, None, 2);
+        assert_eq!(c.public_note_pending, Some(id));
+        c.finish_public_note(id, Some(candidate), 1);
+        assert_eq!(c.screen, Screen::GitNoteReview);
+        let count = c.git_note_review.as_ref().unwrap().ranges.len();
+        assert!(count > 2);
+        c.execute(Command::ApprovePublicNote, String::new());
+        assert!(!c.error.is_empty());
+        command(&mut c, Command::GitNotePage(count - 1), "");
+        assert_eq!(c.git_note_review.as_ref().unwrap().page, 0);
+        let mut rendered = String::new();
+        for page in 0..count {
+            if page > 0 {
+                command(&mut c, Command::GitNotePage(page), "");
+            }
+            for widget in c.presentation().widgets {
+                if let Widget::Text(text, 6) = widget {
+                    rendered.push_str(&text);
+                }
+            }
+        }
+        assert_eq!(rendered, safe_context_text(&body));
+        assert!(!rendered.contains('\u{202e}'));
+        assert!(rendered.contains("⟦U+202E⟧"));
+        assert!(rendered.contains("⟦U+000D⟧"));
+        command(&mut c, Command::ApprovePublicNote, "");
+        assert_eq!(c.screen, Screen::GitNoteApproved);
+        assert!(c.git_note_review.is_none());
+        assert!(c.memory_library().list().unwrap().is_empty());
+        assert!(!format!("{:?}", c.presentation().widgets).contains("PRIVATE_CANARY"));
+        assert!(c.back());
+        assert_eq!(c.screen, Screen::RemoteTreeResult);
+        assert!(c.note_pick.is_none());
+    }
+
+    #[test]
+    fn git_note_cancellation_and_mismatch_discard_typed_candidate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        let (pick, candidate) = public_note_fixture("# Local copy");
+        show_note_fixture_tree(&mut c, &pick);
+        command(&mut c, Command::ReviewPublicNote(pick.path.clone()), "");
+        command(&mut c, Command::BeginPublicNote, "");
+        let id = c.public_note_pending.unwrap();
+        assert!(c.back());
+        c.finish_public_note(id, Some(candidate), 1);
+        assert_eq!(c.screen, Screen::RemoteTreeResult);
+        assert!(c.git_note_review.is_none());
+        assert!(c.public_note_pending.is_none());
+        let (other, candidate) = public_note_fixture("# Different local copy");
+        assert_ne!(pick, other);
+        command(&mut c, Command::ReviewPublicNote(pick.path.clone()), "");
+        command(&mut c, Command::BeginPublicNote, "");
+        let id = c.public_note_pending.unwrap();
+        c.finish_public_note(id, Some(candidate), 1);
+        assert_eq!(c.screen, Screen::RemoteTreeResult);
+        assert!(c.git_note_review.is_none());
+        assert!(!c.error.is_empty());
+        assert!(c.memory_library().list().unwrap().is_empty());
     }
 
     #[test]
@@ -5655,6 +6515,24 @@ mod tests {
             &mut out,
         );
         assert!(c.back());
+        let (pick, candidate) =
+            public_note_fixture("# Selected fixture note\nRead-only review, no import");
+        show_note_fixture_tree(&mut c, &pick);
+        command(&mut c, Command::ReviewPublicNote(pick.path.clone()), "");
+        dump(c.presentation(), "Public Git / note request", &mut out);
+        command(&mut c, Command::BeginPublicNote, "");
+        dump(c.presentation(), "Public Git / note waiting", &mut out);
+        let id = c.public_note_pending.unwrap();
+        c.finish_public_note(id, Some(candidate), 1);
+        dump(c.presentation(), "Public Git / exact note review", &mut out);
+        command(&mut c, Command::ApprovePublicNote, "");
+        dump(
+            c.presentation(),
+            "Public Git / note review approved",
+            &mut out,
+        );
+        assert!(c.back());
+
         command(&mut c, Command::Screen(Screen::GitSnapshot), "");
         dump(c.presentation(), "Git snapshot / ready", &mut out);
         command(

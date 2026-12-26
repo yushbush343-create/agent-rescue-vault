@@ -63,11 +63,16 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [x] Resolve supported imported-note title links and unique backlinks, with missing/ambiguous states and bounded navigation (QA19)
 - [x] User-labelled relative Markdown paths, path-qualified local wiki links, ambiguity and metadata search (QA22)
 - [x] Explicit private note associations with current project, filtering/search and stale-safe removal (QA23)
-- [ ] Verified original source-vault paths, richer cross-agent context sharing and physical import/reopen verification
+- [x] Explicit provider-relative SAF selected folder/note path resolution and reviewed private copy provenance (QA25 host/Java/APK; provider runtime unverified)
+- [x] Explicit project-scoped simulated agent context preview, database/library identity binding and metadata-only preparation history (QA25)
+- [ ] Verify actual original vault identity, physical Android import/reopen and real authorized cross-agent delivery
 - [x] Explicit read-only comparison of two local copies and possible conflict-marker lines (QA20, not Git index detection)
 - [x] Read-only actual staged Git conflicts from explicitly selected index snapshots (QA21; SHA-1/SHA-256, v2–4)
 - [x] Explicit anonymous public GitHub smart-HTTP reference discovery (QA24; desktop live test, native Android built)
-- [ ] Native Git object fetch/checkout, authenticated synchronization, live local status and shared agent memory; Android picker/runtime verification
+- [x] Bounded Git upload-pack, REF/OFS delta verification, canonical object IDs, wanted tree validation and public GitHub live full/depth-one snapshot checks (QA25)
+- [x] Explicit local three-way reconciliation planning and bounded CLI file observations, no automatic writes (QA25)
+- [x] Explicit native public selected-tree inspection and metadata-only paging (QA25 host/ARM build checks)
+- [ ] Native checkout, authenticated synchronization/commit/push, live local status and actual shared agent memory; Android runtime verification
 - [ ] UI accessibility/large-text and lifecycle acceptance on Android
 
 See [[Master Development Prompt]], [[Project Status]], [[Architecture]].

@@ -1,6 +1,9 @@
 //! User-selected Markdown copies in app-private storage; no source URI or Git sync.
+pub use crate::memory_git_evidence::GitSnapshotSource;
 use crate::{
     RescueError, Result,
+    git_note_review::ApprovedGitNote,
+    memory_git_evidence::{self, GitEvidence},
     memory_provider::{self, ProviderEvidence},
     open_regular,
 };
@@ -27,6 +30,8 @@ pub struct LibraryNote {
     pub project_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provider_evidence: Option<ProviderEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    git_evidence: Option<GitEvidence>,
     #[serde(skip)]
     verified_copy: Option<blake3::Hash>,
 }
@@ -39,6 +44,14 @@ pub struct NoteSummary {
     pub project_ids: Vec<String>,
     /// Verified at the local snapshot boundary, not a live source check.
     pub provider_verified: bool,
+    git_source: Option<GitSnapshotSource>,
+}
+impl NoteSummary {
+    /// Local Git object snapshot evidence; source labels are user-selected,
+    /// not an independently authenticated remote repository identity.
+    pub fn git_source(&self) -> Option<&GitSnapshotSource> {
+        self.git_source.as_ref()
+    }
 }
 impl LibraryNote {
     fn copy_digest(&self) -> blake3::Hash {
@@ -55,6 +68,15 @@ impl LibraryNote {
     pub fn provider_verified(&self) -> bool {
         self.provider_evidence.is_some()
             && self.verified_copy.is_some_and(|h| h == self.copy_digest())
+    }
+    /// Git provenance is only exposed for an unchanged note from the
+    /// validated app-private library, never raw external deserialization.
+    pub fn git_source(&self) -> Option<&GitSnapshotSource> {
+        if self.verified_copy.is_some_and(|h| h == self.copy_digest()) {
+            self.git_evidence.as_ref().map(GitEvidence::source)
+        } else {
+            None
+        }
     }
     pub fn same_provider_vault(&self, other: &Self) -> bool {
         self.provider_verified()
@@ -97,6 +119,7 @@ impl LibraryNote {
             source_path: self.source_path.clone(),
             project_ids: self.project_ids.clone(),
             provider_verified: self.provider_verified(),
+            git_source: self.git_source().cloned(),
         }
     }
 }
@@ -149,8 +172,13 @@ impl Snapshot {
             if let Some(path) = &n.source_path {
                 validate_source_path(path)?;
             }
-            if n.provider_evidence.is_some() && n.source_path.is_none() {
-                return Err(RescueError::Invalid("provider note requires a source path"));
+            if (n.provider_evidence.is_some() || n.git_evidence.is_some())
+                && n.source_path.is_none()
+            {
+                return Err(RescueError::Invalid("verified note requires a source path"));
+            }
+            if n.provider_evidence.is_some() && n.git_evidence.is_some() {
+                return Err(RescueError::Invalid("conflicting note source evidence"));
             }
             if n.project_ids.len() > 16 || n.project_ids.windows(2).any(|pair| pair[0] >= pair[1]) {
                 return Err(RescueError::Invalid(
@@ -171,7 +199,7 @@ impl Snapshot {
         }
         Ok(())
     }
-    fn verify_provider_evidence(&mut self, root: &Path) -> Result<()> {
+    fn verify_evidence(&mut self, root: &Path) -> Result<()> {
         if self
             .notes
             .iter()
@@ -180,6 +208,16 @@ impl Snapshot {
             let key = memory_provider::load_key(root)?;
             for note in &mut self.notes {
                 if let Some(evidence) = &note.provider_evidence {
+                    let path = note.source_path.as_deref().ok_or(RescueError::Integrity)?;
+                    evidence.verify(&key, note.id, path, &note.body)?;
+                    note.verified_copy = Some(note.copy_digest());
+                }
+            }
+        }
+        if self.notes.iter().any(|note| note.git_evidence.is_some()) {
+            let key = memory_git_evidence::load_key(root)?;
+            for note in &mut self.notes {
+                if let Some(evidence) = &note.git_evidence {
                     let path = note.source_path.as_deref().ok_or(RescueError::Integrity)?;
                     evidence.verify(&key, note.id, path, &note.body)?;
                     note.verified_copy = Some(note.copy_digest());
@@ -292,7 +330,7 @@ impl MemoryLibrary {
         }
         let mut s: Snapshot = serde_json::from_slice(&bytes)?;
         s.validate()?;
-        s.verify_provider_evidence(root)?;
+        s.verify_evidence(root)?;
         Ok(s)
     }
     fn save(&self, root: &Path, s: &Snapshot) -> Result<()> {
@@ -303,6 +341,19 @@ impl MemoryLibrary {
             let key = memory_provider::load_key(root)?;
             for note in &s.notes {
                 if let Some(evidence) = &note.provider_evidence {
+                    evidence.verify(
+                        &key,
+                        note.id,
+                        note.source_path.as_deref().ok_or(RescueError::Integrity)?,
+                        &note.body,
+                    )?;
+                }
+            }
+        }
+        if s.notes.iter().any(|note| note.git_evidence.is_some()) {
+            let key = memory_git_evidence::load_key(root)?;
+            for note in &s.notes {
+                if let Some(evidence) = &note.git_evidence {
                     evidence.verify(
                         &key,
                         note.id,
@@ -343,6 +394,7 @@ impl MemoryLibrary {
         let mut s = self.load(&root)?;
         if let Some(n) = s.notes.iter().find(|n| {
             n.provider_evidence.is_none()
+                && n.git_evidence.is_none()
                 && n.body == body
                 && n.source_path.as_deref() == source_path
         }) {
@@ -359,6 +411,7 @@ impl MemoryLibrary {
             source_path: source_path.map(str::to_owned),
             project_ids: Vec::new(),
             provider_evidence: None,
+            git_evidence: None,
             verified_copy: None,
         });
         self.save(&root, &s)?;
@@ -429,9 +482,57 @@ impl MemoryLibrary {
             source_path: Some(review.path),
             project_ids: Vec::new(),
             provider_evidence: Some(review.evidence),
+            git_evidence: None,
             verified_copy: None,
         });
         self.save(&root, &s)?;
+        Ok((id, true))
+    }
+
+    /// Import only a consumed, explicitly approved Git snapshot artifact.
+    /// No remote read or source write occurs. Labels are part of copy identity,
+    /// not an independently attested origin. Project associations remain empty.
+    /// MAC protects evidence itself, not the whole legacy snapshot: removing
+    /// every evidence field can downgrade to manual but cannot forge provenance.
+    pub fn import_approved_git_note(&self, approved: ApprovedGitNote) -> Result<(u64, bool)> {
+        validate_body(approved.body())?;
+        validate_source_path(approved.source().path())?;
+        let root = self.checked_root()?;
+        let _lock = self.lock(&root)?;
+        let mut snapshot = self.load(&root)?;
+        if let Some(existing) = snapshot.notes.iter().find(|note| {
+            note.body == approved.body()
+                && note.git_source().is_some_and(|source| {
+                    source.owner() == approved.source().owner()
+                        && source.repo() == approved.source().repo()
+                        && source.branch() == approved.source().branch()
+                        && source.commit_id() == approved.source().commit_id()
+                        && source.root_tree_id() == approved.source().root_tree_id()
+                        && source.path() == approved.source().path()
+                        && source.blob_id() == approved.source().blob_id()
+                })
+        }) {
+            return Ok((existing.id, false));
+        }
+        if snapshot.notes.len() >= MAX_NOTES {
+            return Err(RescueError::Invalid("memory snapshot note quota"));
+        }
+        let id = snapshot.next_id;
+        snapshot.next_id = id
+            .checked_add(1)
+            .ok_or(RescueError::Invalid("memory note ID overflow"))?;
+        let key = memory_git_evidence::load_or_create_key(&root)?;
+        let evidence = GitEvidence::prepare(&key, id, &approved)?;
+        snapshot.notes.push(LibraryNote {
+            id,
+            body: approved.body().to_owned(),
+            source_path: Some(approved.source().path().to_owned()),
+            project_ids: Vec::new(),
+            provider_evidence: None,
+            git_evidence: Some(evidence),
+            verified_copy: None,
+        });
+        self.save(&root, &snapshot)?;
         Ok((id, true))
     }
 

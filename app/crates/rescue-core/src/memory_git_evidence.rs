@@ -1,0 +1,198 @@
+//! Private MAC for an explicitly approved Git-object snapshot copy. The public
+//! repository/branch labels describe the selected source, not independent
+//! proof of remote origin, authorship, current tip, or provider observation.
+use crate::{
+    RescueError, Result,
+    git_note_review::{ApprovedGitNote, GitNoteSource},
+    git_remote::public_github_endpoint,
+    memory_library::validate_source_path,
+    open_regular,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, OpenOptions},
+    io::{Read, Write},
+    path::Path,
+};
+
+const KEY_FILE: &str = ".memory-git-key";
+type Key = [u8; 32];
+
+/// Reviewed Git source labels and object identity. Only the library's
+/// validated note/summary getters confer evidence; standalone metadata is
+/// not an attestation and is never a filesystem path or network destination.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitSnapshotSource {
+    owner: String,
+    repo: String,
+    branch: String,
+    commit_id: String,
+    root_tree_id: String,
+    path: String,
+    blob_id: String,
+}
+impl GitSnapshotSource {
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+    pub fn repo(&self) -> &str {
+        &self.repo
+    }
+    pub fn branch(&self) -> &str {
+        &self.branch
+    }
+    pub fn commit_id(&self) -> &str {
+        &self.commit_id
+    }
+    pub fn root_tree_id(&self) -> &str {
+        &self.root_tree_id
+    }
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+    pub fn blob_id(&self) -> &str {
+        &self.blob_id
+    }
+
+    fn from_review(source: &GitNoteSource) -> Self {
+        Self {
+            owner: source.owner().to_owned(),
+            repo: source.repo().to_owned(),
+            branch: source.branch().to_owned(),
+            commit_id: source.commit_id().to_owned(),
+            root_tree_id: source.root_tree_id().to_owned(),
+            path: source.path().to_owned(),
+            blob_id: source.blob_id().to_owned(),
+        }
+    }
+    fn validate(&self, path: &str, body: &str) -> Result<()> {
+        public_github_endpoint(&self.owner, &self.repo).map_err(|_| invalid())?;
+        if self.path != path
+            || validate_source_path(path).is_err()
+            || self.branch.is_empty()
+            || self.branch.len() > 245
+            || !self.branch.is_ascii()
+            || self.branch.chars().any(char::is_control)
+            || gix_validate::reference::name(
+                format!("refs/heads/{}", self.branch).as_bytes().into(),
+            )
+            .is_err()
+            || [&self.commit_id, &self.root_tree_id, &self.blob_id]
+                .iter()
+                .any(|s| !valid_oid(s))
+        {
+            return Err(invalid());
+        }
+        // Recheck exact Git blob bytes as well as local evidence integrity.
+        let mut hasher = gix_hash::hasher(gix_hash::Kind::Sha1);
+        hasher.update(format!("blob {}\0", body.len()).as_bytes());
+        hasher.update(body.as_bytes());
+        if hasher.try_finalize().map_err(|_| invalid())?.to_string() != self.blob_id {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GitEvidence {
+    source: GitSnapshotSource,
+    binding: String,
+}
+impl GitEvidence {
+    pub(crate) fn prepare(key: &Key, note_id: u64, approved: &ApprovedGitNote) -> Result<Self> {
+        let source = GitSnapshotSource::from_review(approved.source());
+        source.validate(source.path(), approved.body())?;
+        let mut evidence = Self {
+            source,
+            binding: String::new(),
+        };
+        evidence.binding = evidence.current_binding(key, note_id, approved.body());
+        Ok(evidence)
+    }
+    pub(crate) fn source(&self) -> &GitSnapshotSource {
+        &self.source
+    }
+    fn current_binding(&self, key: &Key, id: u64, body: &str) -> String {
+        let mut hasher = blake3::Hasher::new_keyed(key);
+        hasher.update(b"agent-rescue/git-object-snapshot-copy/v1\0");
+        for field in [
+            id.to_le_bytes().as_slice(),
+            self.source.owner.as_bytes(),
+            self.source.repo.as_bytes(),
+            self.source.branch.as_bytes(),
+            self.source.commit_id.as_bytes(),
+            self.source.root_tree_id.as_bytes(),
+            self.source.path.as_bytes(),
+            self.source.blob_id.as_bytes(),
+            body.as_bytes(),
+        ] {
+            hasher.update(&(field.len() as u64).to_le_bytes());
+            hasher.update(field);
+        }
+        hasher.finalize().to_hex().to_string()
+    }
+    pub(crate) fn verify(&self, key: &Key, id: u64, path: &str, body: &str) -> Result<()> {
+        self.source.validate(path, body)?;
+        if id == 0
+            || self.binding.len() != 64
+            || self.binding != self.current_binding(key, id, body)
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+fn valid_oid(oid: &str) -> bool {
+    oid.len() == 40
+        && !oid.bytes().all(|b| b == b'0')
+        && oid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn invalid() -> RescueError {
+    RescueError::Invalid("invalid Git snapshot note evidence")
+}
+
+fn read_key(root: &Path) -> Result<Key> {
+    let file = open_regular(OpenOptions::new().read(true), &root.join(KEY_FILE))?;
+    let metadata = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 || metadata.mode() & 0o077 != 0 {
+            return Err(invalid());
+        }
+    }
+    if metadata.len() != 32 {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::new();
+    file.take(33).read_to_end(&mut bytes)?;
+    bytes.try_into().map_err(|_| invalid())
+}
+/// Caller must hold the existing library lock and have validated any preceding
+/// snapshot including all extant evidence before creating a new private key.
+pub(crate) fn load_or_create_key(root: &Path) -> Result<Key> {
+    match read_key(root) {
+        Ok(key) => Ok(key),
+        Err(RescueError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut key = [0; 32];
+            getrandom::fill(&mut key).map_err(|_| invalid())?;
+            let mut file = tempfile::NamedTempFile::new_in(root)?;
+            file.write_all(&key)?;
+            file.as_file().sync_all()?;
+            file.persist_noclobber(root.join(KEY_FILE))
+                .map_err(|e| e.error)?;
+            #[cfg(unix)]
+            fs::File::open(root)?.sync_all()?;
+            Ok(key)
+        }
+        Err(error) => Err(error),
+    }
+}
+pub(crate) fn load_key(root: &Path) -> Result<Key> {
+    read_key(root).map_err(|_| invalid())
+}

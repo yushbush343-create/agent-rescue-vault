@@ -1,9 +1,10 @@
 //! Explicit, one-shot review of a single Markdown blob in a verified Git
 //! snapshot. No network, filesystem, automatic import, or provider evidence.
-//! The caller must bind repository and branch labels to its actual selected
-//! fetch request. Object verification alone does not attest their origin.
+//! Standalone object verification never attests repository/branch origin.
+//! Only the public snapshot transport wrapper creates public fetch evidence.
 use crate::{
     git_fetch::{DecodedPack, PackObjectKind},
+    git_public_snapshot::GitSnapshotSource,
     git_remote::public_github_endpoint,
     git_tree::validate_wanted_tree,
     memory_library::{MAX_NOTE_BYTES, validate_source_path},
@@ -23,11 +24,22 @@ pub struct GitNoteSelection<'a> {
     pub blob_id: &'a str,
 }
 
+/// Distinguishes user-labelled immutable local content from an anonymous
+/// public GitHub depth-one fetch validated by the crate's transport boundary.
+/// Neither is a signature, live freshness guarantee, or provider observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitNoteOrigin {
+    LocalSnapshot,
+    PublicGitHubShallowFetch,
+}
+
 /// Bound source labels and SHA-1 object IDs, not a signature, remote freshness
 /// guarantee, or verified provider observation. Do not interpret path as a
 /// filesystem location; it is a reviewed Git-relative label only.
 #[derive(PartialEq, Eq, Serialize)]
 pub struct GitNoteSource {
+    origin: GitNoteOrigin,
     owner: String,
     repo: String,
     branch: String,
@@ -37,6 +49,9 @@ pub struct GitNoteSource {
     blob_id: String,
 }
 impl GitNoteSource {
+    pub fn origin(&self) -> GitNoteOrigin {
+        self.origin
+    }
     pub fn owner(&self) -> &str {
         &self.owner
     }
@@ -70,6 +85,14 @@ struct ReviewedContent {
 /// every page of the untrusted body, using a plain text widget. Never execute
 /// or automatically follow embedded links or instructions. No Debug/Serialize
 /// implementation is provided for the sensitive reviewed body.
+///
+/// External callers cannot mark standalone packs as public transport evidence:
+/// ```compile_fail
+/// use rescue_core::{git_fetch::DecodedPack, git_note_review::{GitNoteReview, GitNoteSelection, GitNoteOrigin}};
+/// fn forge(pack: &DecodedPack, selection: GitNoteSelection<'_>) {
+///     let _ = GitNoteReview::prepare_with_origin(pack, selection, GitNoteOrigin::PublicGitHubShallowFetch);
+/// }
+/// ```
 pub struct GitNoteReview(ReviewedContent);
 
 /// Consuming confirmation creates only an approved local artifact. No copy has
@@ -81,7 +104,39 @@ fn invalid(message: &'static str) -> io::Error {
 }
 
 impl GitNoteReview {
+    /// Construct a local snapshot review. Caller-provided repository labels
+    /// are not verified remote origin, even for a valid Git pack.
     pub fn prepare(pack: &DecodedPack, selection: GitNoteSelection<'_>) -> io::Result<Self> {
+        Self::prepare_with_origin(pack, selection, GitNoteOrigin::LocalSnapshot)
+    }
+
+    /// Internal binding requires a source whose private constructor is owned
+    /// by the transport/snapshot module. No caller may pass a bare origin flag.
+    pub(crate) fn prepare_bound(
+        pack: &DecodedPack,
+        source: &GitSnapshotSource,
+        path: &str,
+        blob_id: &str,
+    ) -> io::Result<Self> {
+        Self::prepare_with_origin(
+            pack,
+            GitNoteSelection {
+                owner: source.owner(),
+                repo: source.repo(),
+                branch: source.branch(),
+                commit_id: source.commit_id(),
+                path,
+                blob_id,
+            },
+            source.origin(),
+        )
+    }
+
+    fn prepare_with_origin(
+        pack: &DecodedPack,
+        selection: GitNoteSelection<'_>,
+        origin: GitNoteOrigin,
+    ) -> io::Result<Self> {
         public_github_endpoint(selection.owner, selection.repo)?;
         if selection.branch.is_empty()
             || selection.branch.len() > 245
@@ -132,6 +187,7 @@ impl GitNoteReview {
             return Err(invalid("selected Git Markdown body is invalid"));
         }
         let source = GitNoteSource {
+            origin,
             owner: selection.owner.to_owned(),
             repo: selection.repo.to_owned(),
             branch: selection.branch.to_owned(),
@@ -142,7 +198,7 @@ impl GitNoteReview {
         };
         // Serialize a version-tagged tuple to frame every field unambiguously.
         // BLAKE3 is an equality binding for this review, not authentication.
-        let material = serde_json::to_vec(&("agent-rescue/git-note-review/v1", &source, body))
+        let material = serde_json::to_vec(&("agent-rescue/git-note-review/v2", &source, body))
             .map_err(|_| invalid("could not encode reviewed Git note"))?;
         let digest = blake3::hash(&material).to_hex().to_string();
         Ok(Self(ReviewedContent {
@@ -203,7 +259,7 @@ impl GitNoteReview {
         if self.digest() != approved_digest {
             return Err(invalid("Git note approval does not match reviewed digest"));
         }
-        let fresh = Self::prepare(pack, current_selection)?;
+        let fresh = Self::prepare_with_origin(pack, current_selection, self.0.source.origin)?;
         if self.0.source != fresh.0.source
             || self.0.body != fresh.0.body
             || self.0.digest != fresh.0.digest
@@ -226,5 +282,49 @@ impl ApprovedGitNote {
     }
     pub fn byte_count(&self) -> usize {
         self.0.body.len()
+    }
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+    use crate::git_fetch::{
+        decode_fetch_pack, prepare_shallow_branch_fetch, verify_fetch_envelope,
+    };
+
+    #[test]
+    fn review_digest_binds_origin_and_confirmation_preserves_it() {
+        let ad = include_bytes!("../tests/fixtures/upload-pack/shallow-advertisement.bin");
+        let raw = include_bytes!("../tests/fixtures/upload-pack/shallow-response.bin");
+        let request = prepare_shallow_branch_fetch(ad, "main").unwrap();
+        let pack =
+            decode_fetch_pack(&request, &verify_fetch_envelope(&request, raw).unwrap()).unwrap();
+        let selection = GitNoteSelection {
+            owner: "fixture-owner",
+            repo: "fixture-repo",
+            branch: "main",
+            commit_id: pack.wanted_commit(),
+            path: "Note.md",
+            blob_id: "f1613c438267cc9e34d1b3f0b232e090ceb749f0",
+        };
+        let local = GitNoteReview::prepare(&pack, selection).unwrap();
+        // Internal unit-only synthetic origin tests digest separation. It is
+        // not evidence of a real network request and no such origin constructor
+        // is exposed to callers outside the crate.
+        let marked = GitNoteReview::prepare_with_origin(
+            &pack,
+            selection,
+            GitNoteOrigin::PublicGitHubShallowFetch,
+        )
+        .unwrap();
+        assert_eq!(local.body(), marked.body());
+        assert_ne!(local.digest(), marked.digest());
+        let digest = marked.digest().to_owned();
+        let approved = marked.confirm(&pack, selection, &digest).unwrap();
+        assert_eq!(
+            approved.source().origin(),
+            GitNoteOrigin::PublicGitHubShallowFetch
+        );
+        assert_eq!(approved.digest(), digest);
     }
 }

@@ -10,6 +10,7 @@ import android.os.Looper;
 import java.io.OutputStream;
 import java.lang.ref.WeakReference;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.io.InputStream;
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
@@ -372,15 +373,29 @@ public final class RescueActivity extends Activity {
     private native void nativePublicRemoteResult(long owner,byte[] data);
     private native String nativeFetchPublicTree(String owner,String repo,String branch,String reviewedOid);
     private native void nativePublicTreeResult(long session,String json,int status);
+    private native boolean nativeFetchPublicNote(long session,long requestId,String owner,String repo,
+            String branch,String reviewedOid,String path,String blobId);
+    private native void nativePublicNoteResult(long session,long requestId,int status);
     private static final int MAX_TREE_JSON_BYTES=512*1024;
-    // A reference or tree worker keeps this process-wide reservation until the
-    // native call actually returns, including after Activity destruction.
-    private static final AtomicBoolean publicNetworkBusy=new AtomicBoolean(false);
     private final PublicTreeGate publicTree=new PublicTreeGate();
+    private final PublicTreeGate publicNote=new PublicTreeGate();
 
     /** Main-thread identity gate, including deferred launch failures. */
     static final class PublicTreeGate {
-        private Object latest;
+        // Every reference, tree or note worker keeps the process-wide
+        // reservation until its native call returns, even after Activity
+        // destruction. Only that exact worker can release its reservation.
+        private static final AtomicReference<Object> networkOwner=new AtomicReference<>();
+        static boolean networkBusy(){return networkOwner.get()!=null;}
+        static boolean reserveNetwork(Object attempt){
+            return attempt!=null&&networkOwner.compareAndSet(null,attempt);
+        }
+        static boolean releaseNetwork(Object attempt){
+            return attempt!=null&&networkOwner.compareAndSet(attempt,null);
+        }
+
+        // The worker may skip a request discarded before it actually starts.
+        private volatile Object latest;
         private Object active;
         Object newAttempt(){latest=new Object();return latest;}
         boolean isLatest(Object attempt){return attempt!=null&&attempt==latest;}
@@ -404,7 +419,7 @@ public final class RescueActivity extends Activity {
     }
 
     private boolean networkWorkPending(){
-        return remoteChecking||publicTree.busy()||publicNetworkBusy.get();
+        return remoteChecking||publicTree.busy()||publicNote.busy()||PublicTreeGate.networkBusy();
     }
     private boolean storageWorkPending(){
         return importPicking||importReading||exportPicking||exportWriting
@@ -416,7 +431,8 @@ public final class RescueActivity extends Activity {
     private void beginPublicRemoteCheck(final String repoOwner,final String repo){
         final long owner=session;
         if(owner==0||isDestroyed()||remoteChecking)return;
-        if(storageWorkPending()||networkWorkPending()||!publicNetworkBusy.compareAndSet(false,true)){
+        final Object attempt=new Object();
+        if(storageWorkPending()||networkWorkPending()||!PublicTreeGate.reserveNetwork(attempt)){
             new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
                 reportRemote(owner,new byte[0]);
             }});
@@ -427,7 +443,7 @@ public final class RescueActivity extends Activity {
             byte[] bytes;
             try {bytes=nativeFetchPublicRemote(repoOwner,repo);}
             catch(RuntimeException failed){bytes=new byte[0];}
-            finally {publicNetworkBusy.set(false);}
+            finally {PublicTreeGate.releaseNetwork(attempt);}
             final byte[] result=bytes==null?new byte[0]:bytes;
             new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
                 remoteChecking=false;
@@ -435,7 +451,7 @@ public final class RescueActivity extends Activity {
             }});
         }},"agent-rescue-remote-ref").start();}
         catch(RuntimeException unavailable){
-            publicNetworkBusy.set(false);
+            PublicTreeGate.releaseNetwork(attempt);
             new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
                 remoteChecking=false;
                 reportRemote(owner,new byte[0]);
@@ -448,19 +464,19 @@ public final class RescueActivity extends Activity {
         final long owner=session;
         if(owner==0||isDestroyed())return;
         final Object attempt=publicTree.newAttempt();
-        if(storageWorkPending()||networkWorkPending()||!publicNetworkBusy.compareAndSet(false,true)){
+        if(storageWorkPending()||networkWorkPending()||!PublicTreeGate.reserveNetwork(attempt)){
             postPublicTreeFailure(owner,attempt);
             return;
         }
         if(!publicTree.claim(attempt)){
-            publicNetworkBusy.set(false);
+            PublicTreeGate.releaseNetwork(attempt);
             postPublicTreeFailure(owner,attempt);
             return;
         }
         try {
             launchPublicTreeWorker(new WeakReference<>(this),owner,attempt,repoOwner,repo,branch,reviewedOid);
         } catch(RuntimeException unavailable) {
-            publicNetworkBusy.set(false);
+            PublicTreeGate.releaseNetwork(attempt);
             new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
                 finishPublicTree(owner,attempt,"",2);
             }});
@@ -473,7 +489,7 @@ public final class RescueActivity extends Activity {
             String json="";
             try {
                 RescueActivity live=activity.get();
-                if(live!=null){
+                if(live!=null&&live.publicTree.isLatest(attempt)){
                     String response=live.nativeFetchPublicTree(repoOwner,repo,branch,reviewedOid);
                     // Bound the bridge response again before posting it. Rust has
                     // already enforced byte and JSON limits before creating it.
@@ -482,7 +498,7 @@ public final class RescueActivity extends Activity {
             } catch(RuntimeException ignored) {
                 // No raw response, repository details or private data in logs.
             } finally {
-                publicNetworkBusy.set(false);
+                PublicTreeGate.releaseNetwork(attempt);
             }
             final String checked=json;
             new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
@@ -510,6 +526,77 @@ public final class RescueActivity extends Activity {
     // Rust has invalidated its pending selection; do not deliver any late
     // callback. Do not release the actual worker reservation early.
     private void discardPublicTreeFetch(){publicTree.discard();}
+
+    // Public note bodies and decoded pack objects stay in Rust at the worker
+    // boundary. Java receives only the explicitly reviewed public source labels
+    // and returns a request-scoped status, not JSON, content bytes or objects.
+    private void beginPublicNoteFetch(final String repoOwner,final String repo,final String branch,
+            final String reviewedOid,final String path,final String blobId,final long requestId){
+        final long owner=session;
+        if(owner==0||isDestroyed())return;
+        final Object attempt=publicNote.newAttempt();
+        if(requestId<=0||storageWorkPending()||networkWorkPending()
+                ||!PublicTreeGate.reserveNetwork(attempt)){
+            postPublicNoteFailure(owner,requestId,attempt);
+            return;
+        }
+        if(!publicNote.claim(attempt)){
+            PublicTreeGate.releaseNetwork(attempt);
+            postPublicNoteFailure(owner,requestId,attempt);
+            return;
+        }
+        try {
+            launchPublicNoteWorker(new WeakReference<>(this),owner,requestId,attempt,
+                    repoOwner,repo,branch,reviewedOid,path,blobId);
+        } catch(RuntimeException unavailable) {
+            PublicTreeGate.releaseNetwork(attempt);
+            new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
+                finishPublicNote(owner,requestId,attempt,2);
+            }});
+        }
+    }
+
+    private static void launchPublicNoteWorker(WeakReference<RescueActivity> activity,long owner,
+            long requestId,Object attempt,String repoOwner,String repo,String branch,
+            String reviewedOid,String path,String blobId){
+        new Thread(new Runnable(){public void run(){
+            boolean success=false;
+            try {
+                RescueActivity live=activity.get();
+                if(live!=null&&live.publicNote.isLatest(attempt))
+                    success=live.nativeFetchPublicNote(owner,requestId,repoOwner,repo,branch,
+                            reviewedOid,path,blobId);
+            } catch(RuntimeException ignored) {
+                // No source labels, returned note text or raw objects in logs.
+            } finally {
+                PublicTreeGate.releaseNetwork(attempt);
+            }
+            final int status=success?1:2;
+            new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
+                RescueActivity live=activity.get();
+                if(live!=null)live.finishPublicNote(owner,requestId,attempt,status);
+            }});
+        }},"agent-rescue-public-note").start();
+    }
+
+    private void postPublicNoteFailure(long owner,long requestId,Object attempt){
+        new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
+            if(publicNote.isLatest(attempt))reportPublicNote(owner,requestId,2);
+        }});
+    }
+
+    private void finishPublicNote(long owner,long requestId,Object attempt,int status){
+        if(publicNote.complete(attempt))reportPublicNote(owner,requestId,status);
+    }
+
+    private void reportPublicNote(long owner,long requestId,int status){
+        if(owner!=0&&session==owner&&!isDestroyed())
+            nativePublicNoteResult(owner,requestId,status==1?1:2);
+    }
+
+    // Rust owns and invalidates the corresponding candidate/request registry.
+    // Java suppresses callbacks immediately but never releases a running worker.
+    private void discardPublicNoteFetch(){publicNote.discard();}
     private long session;
     private LinearLayout content;
     private EditText input;
@@ -531,6 +618,7 @@ public final class RescueActivity extends Activity {
         if(state!=null&&state.getBoolean("git_read_pending"))Toast.makeText(this,"Previous Git snapshot inspection interrupted. No result retained.",Toast.LENGTH_LONG).show();
         if(state!=null&&state.getBoolean("remote_check_pending"))Toast.makeText(this,"Previous remote check interrupted. No result retained.",Toast.LENGTH_LONG).show();
         if(state!=null&&state.getBoolean("public_tree_pending"))Toast.makeText(this,"Previous Git tree inspection interrupted. No result retained.",Toast.LENGTH_LONG).show();
+        if(state!=null&&state.getBoolean("public_note_pending"))Toast.makeText(this,"Previous Git note retrieval interrupted. No result retained.",Toast.LENGTH_LONG).show();
         if(state!=null&&state.getBoolean("markdown_import_pending"))Toast.makeText(this,"Previous import interrupted; check copied notes before retrying.",Toast.LENGTH_LONG).show();
         if(state!=null&&state.getBoolean("markdown_export_pending"))Toast.makeText(this,"Previous export status unavailable; check the chosen file before retrying.",Toast.LENGTH_LONG).show();
     }
@@ -556,10 +644,12 @@ public final class RescueActivity extends Activity {
         state.putBoolean("git_read_pending",(importPicking&&importGit)||gitReading);
         state.putBoolean("remote_check_pending",remoteChecking);
         state.putBoolean("public_tree_pending",publicTree.busy());
+        state.putBoolean("public_note_pending",publicNote.busy());
         state.putBoolean("vault_source_pending",vaultImport.busy());
         state.putInt("vault_next_request",vaultImport.nextRequest());
     }
     @Override public void onDestroy() {
+        discardPublicNoteFetch();
         discardPublicTreeFetch();
         cancelVaultSourceImport();
         vaultImport.destroy();
@@ -625,7 +715,9 @@ public final class RescueActivity extends Activity {
         dark=isDark;
         if("Select context notes".equals(title)||"Review exact context".equals(title)
                 ||"Vault source path".equals(title)||"Vault source selection".equals(title)
-                ||"Review vault source".equals(title)||"Context preparation history".equals(title)){
+                ||"Review vault source".equals(title)||"Context preparation history".equals(title)
+                ||"Review Git note request".equals(title)||"Public Git note retrieval".equals(title)
+                ||"Review downloaded Git note".equals(title)||"Git note review approved".equals(title)){
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         }else{
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);

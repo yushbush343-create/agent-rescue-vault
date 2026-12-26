@@ -431,3 +431,25 @@ Six specialists integrated after QA24 remote main 913835a.
   prior signing key unavailable. SHA256
   dfa056c43c78d3dbc60cb7e56b7d9dbbc00906138d227aa597bc8a679ffe5469.
   No physical phone test.
+
+## QA25 development — swarm wave 5/7
+- Live explicit shallow fetch on public main 913835a5a568e56be0077b1a9579ba66b9fcdbc9:
+  97 decoded objects vs 729 full (632 fewer, 86.7% reduction), same verified
+  tree 3c78734663cda4f0647e4e2a867a56778463870e, 95 entries and 20 Markdown
+  candidates. No fallback, checkout, remote writes or parent-history claim.
+- Immutable verified public snapshot origin and selected note candidate;
+  local fixtures cannot claim public-fetch origin. Exact path/blob/body
+  review, typed consuming approval and digest binding.
+- Native tree now uses explicitly selected depth-one fetch. Selected-note
+  retrieval uses typed Rust candidate registry with session/request token,
+  capped one-slot worker, status-only Java callback, stale/discard protection
+  and secure paged inert review. Approval currently creates/discards local
+  artifact; not imported or sent yet.
+- Core durable private Git note import binds exact reviewed source labels,
+  object IDs and body with separate keyed MAC; distinct from SAF/manual
+  copies, old snapshots remain readable. Typed remote origin persistence and
+  native consuming import integration next wave.
+- Adversarial shallow historical-blob and review-scope tests passed.
+  Integrated 310 Rust test entries, 219 JVM policy cases, Java API35
+  compile, host Clippy and fmt passed. Wave4 ARM64 Clippy passed.
+  No physical Android or authenticated sync claims.

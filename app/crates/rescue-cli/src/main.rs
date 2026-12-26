@@ -2,7 +2,7 @@ use rescue_core::memory_export::{render_task_history, write_new_markdown};
 use rescue_core::{Project, TaskState, database::DatabaseStore as Store};
 use std::path::{Path, PathBuf};
 fn usage() -> &'static str {
-    "usage: rescue-cli <store-dir> <projects | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | check-public-remote OWNER REPO | inspect-public-pack OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-tree-response RESPONSE_FILE REVIEWED_SHA1 | reconcile-note VAULT_ID NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE> (each reconciliation SOURCE: absent or file:PATH; Unix only)"
+    "usage: rescue-cli <store-dir> <projects | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | check-public-remote OWNER REPO | inspect-public-pack OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-tree-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-shallow-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-shallow-tree-response ADVERTISEMENT_FILE RESPONSE_FILE BRANCH REVIEWED_SHA1 | reconcile-note VAULT_ID NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE> (each reconciliation SOURCE: absent or file:PATH; Unix only)"
 }
 /// Read only a caller-selected regular snapshot. Missing or inaccessible
 /// files are errors, never evidence of a deleted note. The input is not
@@ -100,6 +100,13 @@ fn print_tree_summary(
     let pack = rescue_core::git_fetch::decode_fetch_pack(request, envelope)?;
     let tree = rescue_core::git_tree::validate_wanted_tree(&pack)?;
     println!("Read-only selected Git tree (not verified parent history or checkout authorization)");
+    if let Some(boundary) = pack.shallow_tip() {
+        println!("Fetch mode: depth-one (shallow)");
+        println!("Shallow boundary: {boundary}");
+    } else {
+        println!("Fetch mode: whole-history request");
+    }
+    println!("Decoded objects: {}", pack.object_count());
     println!("Selected commit: {}", tree.commit_id());
     println!("Root tree: {}", tree.root_tree_id());
     println!(
@@ -172,6 +179,42 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 "Read-only selected note snapshots (not live Git status or verified ancestry)"
             );
             println!("{:?}", result.kind());
+            return Ok(());
+        }
+        ("inspect-public-shallow-tree", [owner, repo, branch, reviewed_oid]) => {
+            // A distinct command and transport primitive: never fall back to
+            // whole history if shallow capability, boundary or decoding fails.
+            let response = rescue_core::git_fetch_transport::fetch_public_shallow_pack(
+                owner,
+                repo,
+                branch,
+                reviewed_oid,
+            )?;
+            print_tree_summary(response.request(), &response.envelope()?)?;
+            return Ok(());
+        }
+        (
+            "inspect-pack-shallow-tree-response",
+            [advertisement_file, response_file, branch, reviewed_oid],
+        ) => {
+            use rescue_core::{
+                git_fetch::{
+                    MAX_PACK_BYTES, MAX_SHALLOW_RESPONSE_OVERHEAD, prepare_shallow_branch_fetch,
+                    verify_fetch_envelope,
+                },
+                git_remote::MAX_ADVERTISEMENT_BYTES,
+            };
+            let ad = read_regular_snapshot(advertisement_file, MAX_ADVERTISEMENT_BYTES)?;
+            let request = prepare_shallow_branch_fetch(&ad, branch)?;
+            if request.object_id() != reviewed_oid {
+                return Err("selected branch tip changed; review the advertisement again".into());
+            }
+            let bytes = read_regular_snapshot(
+                response_file,
+                MAX_PACK_BYTES + MAX_SHALLOW_RESPONSE_OVERHEAD,
+            )?;
+            let envelope = verify_fetch_envelope(&request, &bytes)?;
+            print_tree_summary(&request, &envelope)?;
             return Ok(());
         }
         (
