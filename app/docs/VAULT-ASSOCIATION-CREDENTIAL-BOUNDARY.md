@@ -110,3 +110,47 @@ instantiate Android Keystore or an actual password view, connect an account,
 reach a provider, or certify UI/IME/runtime behavior. Integrate with the
 separate typed Rust boundaries and run physical Android acceptance before
 making any credential storage, account connection or synchronized-vault claim.
+
+## QA27 wave 2: typed worker and masked-input adapter
+
+The new CredentialWorkerPolicy accepts an immutable reviewed operation:
+one exact GitHub owner/repository, session/request, and either read-only ref
+discovery or one reviewed shallow tree branch/commit. Matching user submission
+consumes that review once. Username and token are independently copied out
+of mutable CharSequence input to bounded ASCII byte buffers (39 and 512 bytes,
+matching Rust transport input constraints), never converted to Java Strings.
+The task owns them while queued; an off-main-thread trusted synchronous
+operation consumes the buffers only once. The task wipes both arrays in
+finally after success or failure. Queued cancellation wipes immediately;
+if the operation already started, cancellation suppresses delivery and
+retains the worker reservation until it returns, then wipes the buffers.
+This cannot promise to interrupt native I/O, erase every memory copy or
+remove bytes already sent in an approved operation.
+
+SecureCredentialFields is a small Android API 26+ adapter for a dedicated
+username field and masked token field, with FLAG_SECURE, no saved view state,
+content-capture/autofill opt-out, password transformation and no personalized
+IME learning or extraction. Its one-review instance binds the exact mounted editable fields, clears both
+on submit/discard and drops its own references; caller must also drop view
+references. Stale views cannot clear a newer review or discard its worker. Android's lifecycle may recreate
+an Activity or enter pause without destruction, including multi-window or
+configuration changes. Invoke discard on navigation, cancel, onPause,
+onConfigurationChanged, destruction and every worker-launch failure; do not
+restore credential fields from state. Do not collect credentials on a
+generic action or retain the submitted bytes in a Java String, callback,
+saved-state fragment, or unscheduled task.
+Sources: [Android lifecycle](https://developer.android.com/guide/components/activities/activity-lifecycle),
+[Android input types](https://developer.android.com/reference/android/text/InputType),
+[secure sensitive activities](https://developer.android.com/security/fraud-prevention/activities),
+[EditorInfo](https://developer.android.com/reference/android/view/inputmethod/EditorInfo).
+
+The adapter is compiled but not attached to RescueActivity in this wave.
+A future integration must also reserve the shared network/storage gate before
+entry, clear the actual fields on each lifecycle exit, call only the typed
+Rust worker using the exact reviewed request, and validate the live native
+session/request again before delivering a non-secret status. The credential
+task's separate process-wide reservation prevents multiple pending/running
+credential buffers even across Activity recreation, but does not substitute
+for the shared reference/tree/note/network gate. No actual account operation,
+token entry, token persistence or Android runtime verification is claimed by
+the host policy tests.
