@@ -153,6 +153,13 @@ impl ReadTicket {
         self.finish_with(outcome)
     }
 
+    /// Complete a started ticket when the dedicated native credential copy
+    /// cannot be validated. No request is made; the caller still finalizes
+    /// the exact slot rather than leaving a permanently occupied worker.
+    pub fn reject_credentials(self) -> ReadCompletion {
+        self.finish_with(Err(GitAuthError::InvalidCredential))
+    }
+
     fn finish_with(self, outcome: ReadOutcome) -> ReadCompletion {
         ReadCompletion {
             token: self.token,
@@ -356,6 +363,19 @@ mod tests {
             registry.take(id(1, 1)),
             Some(Err(GitAuthError::InvalidScope))
         ));
+    }
+
+    #[test]
+    fn invalid_credential_completion_releases_slot() {
+        let mut registry = CredentialReadRegistry::default();
+        assert!(registry.register(id(1, 1), scope()));
+        let ticket = registry.start(id(1, 1), &scope()).unwrap();
+        assert!(registry.finish(ticket.reject_credentials()));
+        assert!(matches!(
+            registry.take(id(1, 1)),
+            Some(Err(GitAuthError::InvalidCredential))
+        ));
+        assert!(registry.register(id(1, 2), scope()));
     }
 
     #[test]
