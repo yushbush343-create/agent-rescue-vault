@@ -12,6 +12,10 @@ enum Screen {
     Projects,
     Memory,
     SyncReadiness,
+    AuthTarget,
+    AuthReview,
+    AuthEntry,
+    AuthRefsResult,
     Notes,
     GitSnapshot,
     RemoteRefs,
@@ -68,6 +72,12 @@ enum Command {
     OpenProject(String),
     SearchHistory,
     RefreshSyncReadiness,
+    OpenAuthenticatedRefs,
+    ReviewAuthenticatedTarget,
+    BeginAuthenticatedRefs,
+    CancelAuthenticatedRefs,
+    #[cfg(feature = "authenticated-git")]
+    AuthRefsPage(usize),
     SearchNotes,
     ProjectNotes,
     AllNotes,
@@ -191,6 +201,12 @@ enum Widget {
     Check(String, Command, bool),
     Progress(Option<u8>),
     ContextInput(String, String),
+    #[cfg(feature = "authenticated-git")]
+    CredentialFields {
+        request_id: i64,
+        owner: String,
+        repo: String,
+    },
     SecondaryButton(String, Command),
     FocusRow(String, String, String),
 }
@@ -805,6 +821,31 @@ impl SyncReadinessFacts {
     }
 }
 
+#[cfg(all(feature = "authenticated-git", target_os = "android"))]
+static AUTH_WORKER: std::sync::LazyLock<
+    std::sync::Mutex<crate::credential_read::CredentialReadRegistry>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(crate::credential_read::CredentialReadRegistry::default())
+});
+#[cfg(feature = "authenticated-git")]
+fn auth_token(session: i64, request: i64) -> Option<crate::credential_read::ReadToken> {
+    crate::credential_read::ReadToken::new(
+        u64::try_from(session).ok()?,
+        u64::try_from(request).ok()?,
+    )
+}
+#[cfg(feature = "authenticated-git")]
+fn safe_auth_ref_label(value: &str) -> String {
+    let lower = value.to_ascii_lowercase();
+    if ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"]
+        .iter()
+        .any(|prefix| lower.contains(prefix))
+    {
+        return "[Potential credential-like ref label omitted]".into();
+    }
+    safe_context_text(value)
+}
+
 struct Controller {
     ui: Ui,
     screen: Screen,
@@ -828,6 +869,12 @@ struct Controller {
     checkpoint_revisions: Vec<u64>,
     history_query: String,
     sync_readiness: Option<SyncReadinessFacts>,
+    auth_target: Option<(String, String)>,
+    auth_pending: Option<i64>,
+    auth_page: usize,
+    auth_notice: String,
+    #[cfg(feature = "authenticated-git")]
+    auth_refs: Option<rescue_core::git_authenticated_transport::AuthenticatedGitRefs>,
     association_readiness: AssociationReadiness,
     association_review: Option<LocalAssociationReview>,
     sync_plan: Option<LocalSyncPlan>,
@@ -930,6 +977,12 @@ impl Controller {
             checkpoint_revisions: Vec::new(),
             history_query: String::new(),
             sync_readiness: None,
+            auth_target: None,
+            auth_pending: None,
+            auth_page: 0,
+            auth_notice: String::new(),
+            #[cfg(feature = "authenticated-git")]
+            auth_refs: None,
             association_readiness: AssociationReadiness::Unknown,
             association_review: None,
             sync_plan: None,
@@ -1010,6 +1063,10 @@ impl Controller {
             Screen::Projects => return false,
             Screen::Memory => Command::Action(Action::Navigate(Route::Dashboard)),
             Screen::SyncReadiness => Command::Screen(Screen::Memory),
+            Screen::AuthTarget
+            | Screen::AuthReview
+            | Screen::AuthEntry
+            | Screen::AuthRefsResult => Command::CancelAuthenticatedRefs,
             Screen::ImportPath | Screen::VaultSourcePath => Command::Screen(Screen::Notes),
             Screen::VaultSourceWaiting | Screen::VaultSourceReview => Command::CancelVaultSource,
             Screen::RemoteRefs => {
@@ -1123,6 +1180,23 @@ impl Controller {
             .ok_or(rescue_core::RescueError::Invalid("no open project"))
     }
     fn choose_screen(&mut self, screen: Screen) {
+        if !matches!(
+            screen,
+            Screen::AuthReview | Screen::AuthEntry | Screen::AuthRefsResult
+        ) {
+            self.auth_target = None;
+        }
+        if screen != Screen::AuthEntry {
+            self.auth_pending = None;
+        }
+        if screen != Screen::AuthRefsResult {
+            self.auth_notice.clear();
+            self.auth_page = 0;
+            #[cfg(feature = "authenticated-git")]
+            {
+                self.auth_refs = None;
+            }
+        }
         if screen == Screen::Settings && self.screen != Screen::Settings {
             self.settings_return = self.screen;
         }
@@ -1336,6 +1410,7 @@ impl Controller {
     fn execute(&mut self, cmd: Command, input: String) {
         if self.export_stage != 0
             || self.import_pending
+            || (self.auth_pending.is_some() && !matches!(cmd, Command::CancelAuthenticatedRefs))
             || (self.public_note_pending.is_some() && !matches!(cmd, Command::CancelPublicNote))
             || (self.tree_pending && !matches!(cmd, Command::CancelRemoteTree))
             || (self.vault_pending.is_some() && !matches!(cmd, Command::CancelVaultSource))
@@ -1358,6 +1433,23 @@ impl Controller {
         {
             self.error = "Previous document read still finishing; retry when it finishes.".into();
             return;
+        }
+        if self.screen == Screen::AuthTarget && matches!(cmd, Command::ReviewAuthenticatedTarget) {
+            self.auth_target = None;
+            self.draft.clear();
+            #[cfg(feature = "authenticated-git")]
+            {
+                if input.len() <= 201
+                    && let Some((owner, repo)) = input.trim().split_once('/')
+                    && crate::credential_read::ReadScope::refs(owner, repo).is_some()
+                {
+                    self.auth_target = Some((owner.to_owned(), repo.to_owned()));
+                }
+            }
+            if self.auth_target.is_none() {
+                self.error="Enter only the GitHub owner/repository label. Credentials are accepted only in the separate masked entry.".into();
+                return;
+            }
         }
         if matches!(cmd, Command::SearchNotes) {
             if input.len() > 256 || input.chars().any(char::is_control) {
@@ -1422,6 +1514,50 @@ impl Controller {
     }
     fn memory_library(&self) -> rescue_core::memory_library::MemoryLibrary {
         rescue_core::memory_library::MemoryLibrary::new(&self.root)
+    }
+    #[cfg(feature = "authenticated-git")]
+    fn auth_scope(&self) -> Option<crate::credential_read::ReadScope> {
+        let (owner, repo) = self.auth_target.as_ref()?;
+        crate::credential_read::ReadScope::refs(owner, repo)
+    }
+    fn discard_auth_state(&mut self) -> bool {
+        if matches!(
+            self.screen,
+            Screen::AuthTarget | Screen::AuthReview | Screen::AuthEntry | Screen::AuthRefsResult
+        ) {
+            self.choose_screen(Screen::SyncReadiness);
+            true
+        } else {
+            false
+        }
+    }
+    #[cfg(feature = "authenticated-git")]
+    fn finish_authenticated_refs(
+        &mut self,
+        id: i64,
+        status: i32,
+        outcome: Option<crate::credential_read::ReadOutcome>,
+    ) {
+        use crate::credential_read::ReadObservation;
+        use rescue_core::git_authenticated_transport::GitAuthError;
+        if self.screen != Screen::AuthEntry || self.auth_pending != Some(id) {
+            return;
+        }
+        self.auth_pending = None;
+        self.auth_refs = None;
+        self.auth_page = 0;
+        self.auth_notice=match (status,outcome){
+            (1,Some(Ok(ReadObservation::Refs(refs)))) if self.auth_target.as_ref().is_some_and(|(owner,repo)|refs.owner()==owner && refs.repo()==repo)=>{
+                self.auth_refs=Some(refs);
+                "Credentialed repository references observed. This is a historical read, not proof of account ownership or a connected account.".into()
+            }
+            (1,Some(Err(GitAuthError::Unauthorized)))=>"Credentials rejected or access forbidden. No retry made; enter a fresh reviewed request.".into(),
+            (1,Some(Err(GitAuthError::InvalidCredential|GitAuthError::InvalidScope)))=>"Credential or reviewed target was invalid. No account connection established.".into(),
+            (1,Some(Err(GitAuthError::RateLimited)))=>"Repository read rate limited. No retry made.".into(),
+            (0,_)=>"One-time read cancelled; result and credentials discarded. A running request may already have contacted the reviewed host.".into(),
+            _=>"Credentialed refs not confirmed. No result retained; the target, connection or a response limit may be unavailable, or another request may still be finishing.".into(),
+        };
+        self.choose_screen(Screen::AuthRefsResult);
     }
     fn sync_store(&self) -> rescue_core::memory_sync_state::SyncStateStore {
         rescue_core::memory_sync_state::SyncStateStore::new(&self.root)
@@ -2202,6 +2338,57 @@ impl Controller {
                 self.screen = Screen::Note;
                 self.refresh_relationships()?;
                 self.screen = Screen::Relationships;
+            }
+            Command::OpenAuthenticatedRefs => {
+                if !cfg!(feature = "authenticated-git")
+                    || !matches!(self.screen, Screen::SyncReadiness | Screen::RemoteRefs)
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "credentialed reads are not enabled here",
+                    ));
+                }
+                self.choose_screen(Screen::AuthTarget);
+            }
+            Command::ReviewAuthenticatedTarget => {
+                if !cfg!(feature = "authenticated-git")
+                    || self.screen != Screen::AuthTarget
+                    || self.auth_target.is_none()
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "review a valid repository target first",
+                    ));
+                }
+                self.choose_screen(Screen::AuthReview);
+            }
+            Command::BeginAuthenticatedRefs => {
+                if !cfg!(feature = "authenticated-git")
+                    || self.screen != Screen::AuthReview
+                    || self.auth_target.is_none()
+                    || self.auth_pending.is_some()
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "review exact one-time read scope first",
+                    ));
+                }
+                self.auth_pending = Some(next_public_note_request()?);
+                self.choose_screen(Screen::AuthEntry);
+            }
+            Command::CancelAuthenticatedRefs => {
+                if !self.discard_auth_state() {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "credentialed read closed",
+                    ));
+                }
+            }
+            #[cfg(feature = "authenticated-git")]
+            Command::AuthRefsPage(page) => {
+                if self.screen == Screen::AuthRefsResult {
+                    self.auth_page = page.min(
+                        self.auth_refs
+                            .as_ref()
+                            .map_or(0, |r| r.refs().branches.len().div_ceil(6).saturating_sub(1)),
+                    );
+                }
             }
             Command::RefreshSyncReadiness => {
                 if self.screen != Screen::SyncReadiness {
@@ -3685,6 +3872,10 @@ impl Controller {
                 if matches!(
                     screen,
                     Screen::PrivateNoteExport
+                        | Screen::AuthTarget
+                        | Screen::AuthReview
+                        | Screen::AuthEntry
+                        | Screen::AuthRefsResult
                         | Screen::ReconcileLabel
                         | Screen::ReconcileSelect
                         | Screen::ReconcileResult
@@ -3893,6 +4084,7 @@ impl Controller {
             Screen::Notes => self.notes_page,
             Screen::GitSnapshot => self.git_page,
             Screen::RemoteRefs => self.remote_page,
+            Screen::AuthRefsResult => self.auth_page,
             Screen::RemoteTreeResult => self.tree_page,
             Screen::PlanSelect => self.sync_plan.as_ref().map_or(0, |r| r.page),
             Screen::PlanReview => self.sync_plan.as_ref().map_or(0, |r| r.review_page),
@@ -3941,6 +4133,10 @@ impl Controller {
             Screen::Projects => "Projects",
             Screen::Memory => "Memory",
             Screen::SyncReadiness => "Sync readiness",
+            Screen::AuthTarget => "Review credentialed Git target",
+            Screen::AuthReview => "Review one-time Git read",
+            Screen::AuthEntry => "One-time Git credential entry",
+            Screen::AuthRefsResult => "Credentialed Git refs result",
             Screen::Notes => "Imported notes",
             Screen::GitSnapshot => "Git conflict snapshot",
             Screen::RemoteRefs => "Public Git remote",
@@ -4148,6 +4344,95 @@ impl Controller {
                     );
                 }
                 p.button("Return to task", Command::Screen(Screen::Main));
+            }
+            Screen::AuthTarget
+            | Screen::AuthReview
+            | Screen::AuthEntry
+            | Screen::AuthRefsResult => {
+                if !cfg!(feature = "authenticated-git") {
+                    p.text("Credentialed Git reads are not enabled in this build.");
+                    p.button("Back to Sync readiness", Command::CancelAuthenticatedRefs);
+                    return p;
+                }
+                if self.screen == Screen::AuthTarget {
+                    p.heading("Choose exact repository");
+                    p.secondary("Opt-in one-time credentialed refs read. Enter only the GitHub owner/repository label, never a token, password or URL. No account connection or sync is created.");
+                    p.input("GitHub owner/repository", String::new(), false);
+                    p.button("Review exact target", Command::ReviewAuthenticatedTarget);
+                    p.button("Cancel", Command::CancelAuthenticatedRefs);
+                } else if let Some((owner, repo)) = &self.auth_target {
+                    p.heading(format!("{owner}/{repo}"));
+                    match self.screen {
+                        Screen::AuthReview => {
+                            p.text("Purpose: discover Git references once from this exact GitHub repository over HTTPS.");
+                            p.secondary("Use an appropriately read-scoped GitHub token. Agent Rescue cannot inspect its permissions. The next screen takes one-time masked credentials, never stores them, and only submits after your explicit action. No checkout, account connection, upload, commit, push or sync.");
+                            p.button(
+                                "Continue to one-time credential entry",
+                                Command::BeginAuthenticatedRefs,
+                            );
+                            p.button("Cancel", Command::CancelAuthenticatedRefs);
+                        }
+                        Screen::AuthEntry => {
+                            p.secondary("One-time masked entry. Leaving or rotating discards this request. No credential is retained in the native controller.");
+                            #[cfg(feature = "authenticated-git")]
+                            if let Some(request_id) = self.auth_pending {
+                                p.widgets.push(Widget::CredentialFields {
+                                    request_id,
+                                    owner: owner.clone(),
+                                    repo: repo.clone(),
+                                });
+                            }
+                        }
+                        Screen::AuthRefsResult => {
+                            p.text(&self.auth_notice);
+                            #[cfg(feature = "authenticated-git")]
+                            if let Some(result) = &self.auth_refs {
+                                let refs = result.refs();
+                                p.secondary(format!(
+                                    "Default branch: {}",
+                                    refs.default_branch
+                                        .as_deref()
+                                        .map(safe_auth_ref_label)
+                                        .unwrap_or_else(|| "not advertised".into())
+                                ));
+                                p.secondary(format!(
+                                    "HEAD: {}",
+                                    refs.head.as_deref().unwrap_or("not advertised")
+                                ));
+                                p.heading(format!("{} branches observed", refs.branches.len()));
+                                let pages = refs.branches.len().div_ceil(6).max(1);
+                                p.secondary(format!(
+                                    "Branches page {} of {pages}",
+                                    self.auth_page + 1
+                                ));
+                                for (name, oid) in
+                                    refs.branches.iter().skip(self.auth_page * 6).take(6)
+                                {
+                                    p.text(format!("{:?}", safe_auth_ref_label(name)));
+                                    p.secondary(oid);
+                                }
+                                if self.auth_page > 0 {
+                                    p.button(
+                                        "Previous branches",
+                                        Command::AuthRefsPage(self.auth_page - 1),
+                                    );
+                                }
+                                if self.auth_page + 1 < pages {
+                                    p.button(
+                                        "Next branches",
+                                        Command::AuthRefsPage(self.auth_page + 1),
+                                    );
+                                }
+                                p.secondary("Credential supplied for one request; public repository access may not prove account authorization. These historical refs are not public-origin snapshot evidence and do not authorize any write. Result is discarded when leaving this screen.");
+                            }
+                            p.button(
+                                "Back to Sync readiness (discard result)",
+                                Command::CancelAuthenticatedRefs,
+                            );
+                        }
+                        _ => unreachable!(),
+                    }
+                }
             }
             Screen::RemoteRefs => {
                 p.heading("Check a public GitHub repository");
@@ -5264,6 +5549,9 @@ impl Controller {
                 );
                 p.info("Context for simulated agents", "Task detail can prepare local reviewed context metadata; nothing is delivered to real agents.", "Simulation");
 
+                if cfg!(feature = "authenticated-git") {
+                    p.row("One-time credentialed Git refs read","Explicit target and masked read-scoped token; no saved account or write access","Opt-in",Command::OpenAuthenticatedRefs);
+                }
                 p.heading("Before actual vault synchronization");
                 p.step("1 · Verify the intended vault", "A reviewed local assertion can be recorded from a selected typed snapshot and provider-relative project copy. Actual vault identity, physical picker and Obsidian parity remain unverified.", false, true);
                 p.step("2 · Verify the intended repository", "Not authorized. Bind exact repository and branch to the vault, then verify authenticated access without storing credentials in notes.", false, false);
@@ -6203,6 +6491,8 @@ fn primary_action(cmd: &Command) -> bool {
             | Command::PrepareContext
             | Command::ApproveContext
             | Command::CheckRemote
+            | Command::ReviewAuthenticatedTarget
+            | Command::BeginAuthenticatedRefs
             | Command::BeginRemoteTree
             | Command::OpenVaultAssociation
             | Command::ConfirmAssociation
@@ -6277,6 +6567,21 @@ mod jni_bridge {
         .v()?;
         for widget in p.widgets {
             match widget {
+                #[cfg(feature = "authenticated-git")]
+                Widget::CredentialFields {
+                    request_id,
+                    owner,
+                    repo,
+                } => {
+                    let owner = env.new_string(owner)?;
+                    let repo = env.new_string(repo)?;
+                    let empty = env.new_string("")?;
+                    env.call_method(activity,jni_str!("addCredentialFields"),jni_sig!("(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V"),
+                        &[JValue::Long(request_id),JValue::Object(owner.as_ref()),JValue::Object(repo.as_ref()),JValue::Object(empty.as_ref()),JValue::Object(empty.as_ref()),JValue::Int(1)])?.v()?;
+                    env.delete_local_ref(owner);
+                    env.delete_local_ref(repo);
+                    env.delete_local_ref(empty);
+                }
                 Widget::Choice(label, cmd, selected) => {
                     let index = s
                         .first_action
@@ -6613,6 +6918,14 @@ mod jni_bridge {
                     {
                         registry.discard_session(old.id);
                     }
+                    #[cfg(feature = "authenticated-git")]
+                    if let Some(old) = current.as_ref()
+                        && let Some(id) = old.controller.auth_pending
+                        && let Some(token) = auth_token(old.id, id)
+                        && let Ok(mut registry) = AUTH_WORKER.lock()
+                    {
+                        registry.cancel(token);
+                    }
                     *current = Some(s);
                 });
                 Ok(id)
@@ -6655,7 +6968,22 @@ mod jni_bridge {
                         let tree_was_pending = s.controller.tree_request_id;
                         let note_launch = matches!(command, Command::BeginPublicNote) && s.controller.public_note_pending.is_none();
                         let note_was_pending = s.controller.public_note_pending;
+                        #[cfg(feature="authenticated-git")]
+                        let auth_launch=matches!(command,Command::BeginAuthenticatedRefs)&&s.controller.auth_pending.is_none();
+                        #[cfg(feature="authenticated-git")]
+                        let auth_was_pending=s.controller.auth_pending;
                         s.controller.execute(command, value);
+                        #[cfg(feature="authenticated-git")]
+                        {
+                            if let Some(id)=auth_was_pending && s.controller.auth_pending!=Some(id) && let Some(token)=auth_token(session,id) && let Ok(mut registry)=AUTH_WORKER.lock(){registry.cancel(token);}
+                            if auth_launch && let Some(id)=s.controller.auth_pending{
+                                let registered=auth_token(session,id).zip(s.controller.auth_scope()).is_some_and(|(token,scope)|AUTH_WORKER.lock().is_ok_and(|mut registry|registry.register(token,scope)));
+                                if !registered{s.controller.finish_authenticated_refs(id,2,None);}
+                            }
+                            if auth_was_pending.is_some() && s.controller.auth_pending.is_none(){
+                                env.call_method(&activity,jni_str!("discardAuthenticatedGit"),jni_sig!("()V"),&[])?.v()?;
+                            }
+                        }
                         // Invalidate worker storage before UI render or Java discard.
                         if let Some(id)=tree_was_pending && s.controller.tree_request_id!=Some(id) && let Ok(mut registry)=TREE_WORKER.lock(){registry.take(NoteWorkerToken{session,request:id});}
                         if tree && let Some(id)=s.controller.tree_request_id {
@@ -6879,6 +7207,154 @@ mod jni_bridge {
             })
             .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
     }
+    #[cfg(feature = "authenticated-git")]
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_agentrescue_mobile_RescueActivity_nativeFetchAuthenticatedGit<
+        'a,
+    >(
+        mut owner: EnvUnowned<'a>,
+        _activity: JObject<'a>,
+        session: jlong,
+        request_id: jlong,
+        repo_owner: JString<'a>,
+        repo: JString<'a>,
+        branch: JString<'a>,
+        reviewed_oid: JString<'a>,
+        purpose: jint,
+        username: JByteArray<'a>,
+        token_bytes: JByteArray<'a>,
+    ) -> jboolean {
+        use crate::credential_read::{ReadScope, credentials_from_bytes};
+        use zeroize::Zeroizing;
+        owner
+            .with_env(|env| -> jni::errors::Result<jboolean> {
+                // Only refs supported in this wave. Validate nonsecret scope
+                // and consume exact registered token *before* copying credentials.
+                if purpose != 1
+                    || !branch.try_to_string(env)?.is_empty()
+                    || !reviewed_oid.try_to_string(env)?.is_empty()
+                {
+                    return Ok(false);
+                }
+                let repo_owner = repo_owner.try_to_string(env)?;
+                let repo = repo.try_to_string(env)?;
+                let Some(scope) = ReadScope::refs(&repo_owner, &repo) else {
+                    return Ok(false);
+                };
+                let Some(token) = auth_token(session, request_id) else {
+                    return Ok(false);
+                };
+                let Some(ticket) = AUTH_WORKER
+                    .lock()
+                    .ok()
+                    .and_then(|mut registry| registry.start(token, &scope))
+                else {
+                    return Ok(false);
+                };
+                // Read both lengths before allocation or copy. Use mutable
+                // zeroizing JNI-region buffers so a failed second copy also
+                // clears the first. The Java task wipes its original arrays.
+                let credentials = (|| {
+                    let u = username.len(env).ok()?;
+                    let t = token_bytes.len(env).ok()?;
+                    if u == 0 || u > 39 || t == 0 || t > 512 {
+                        return None;
+                    }
+                    let mut user = Zeroizing::new(vec![0i8; u]);
+                    let mut secret = Zeroizing::new(vec![0i8; t]);
+                    username.get_region(env, 0, user.as_mut_slice()).ok()?;
+                    token_bytes.get_region(env, 0, secret.as_mut_slice()).ok()?;
+                    credentials_from_bytes(
+                        user.iter().map(|b| *b as u8).collect(),
+                        secret.iter().map(|b| *b as u8).collect(),
+                    )
+                    .ok()
+                })();
+                // Ticket and credential own all state outside JNI/controller
+                // and global registry locks. Completion carries no plaintext.
+                let completion = match credentials {
+                    Some(credentials) => ticket.execute(credentials),
+                    None => ticket.reject_credentials(),
+                };
+                Ok(AUTH_WORKER
+                    .lock()
+                    .is_ok_and(|mut registry| registry.finish(completion)))
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+    #[cfg(feature = "authenticated-git")]
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_agentrescue_mobile_RescueActivity_nativeAuthenticatedGitResult<
+        'a,
+    >(
+        mut owner: EnvUnowned<'a>,
+        activity: JObject<'a>,
+        session: jlong,
+        request_id: jlong,
+        status: jint,
+    ) {
+        owner
+            .with_env(|env| -> jni::errors::Result<()> {
+                let Some(token) = auth_token(session, request_id) else {
+                    return Ok(());
+                };
+                let outcome = AUTH_WORKER.lock().ok().and_then(|mut registry| {
+                    if status == 1 {
+                        let ready = registry.take(token);
+                        if ready.is_none() {
+                            registry.cancel(token);
+                        }
+                        ready
+                    } else {
+                        registry.cancel(token);
+                        None
+                    }
+                });
+                SESSION.with(|slot| {
+                    if let Some(s) = slot.borrow_mut().as_mut().filter(|s| {
+                        s.id == session
+                            && s.controller.auth_pending == Some(request_id)
+                            && s.controller.screen == Screen::AuthEntry
+                    }) {
+                        s.controller
+                            .finish_authenticated_refs(request_id, status, outcome);
+                        render(env, &activity, s)?;
+                    }
+                    Ok(())
+                })
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    }
+
+    /// Java calls after clearing credential entry on Activity pause/config.
+    /// Do not render while paused; the next resume renders the safe screen.
+    #[cfg(feature = "authenticated-git")]
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_agentrescue_mobile_RescueActivity_nativeDiscardAuthenticatedGitState<
+        'a,
+    >(
+        mut owner: EnvUnowned<'a>,
+        _activity: JObject<'a>,
+        session: jlong,
+    ) {
+        owner
+            .with_env(|_| -> jni::errors::Result<()> {
+                SESSION.with(|slot| {
+                    if let Some(s) = slot.borrow_mut().as_mut().filter(|s| s.id == session) {
+                        if let Some(id) = s.controller.auth_pending
+                            && let Some(token) = auth_token(session, id)
+                            && let Ok(mut registry) = AUTH_WORKER.lock()
+                        {
+                            registry.cancel(token);
+                        }
+                        s.controller.discard_auth_state();
+                    }
+                });
+                Ok(())
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    }
+
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_dev_agentrescue_mobile_RescueActivity_nativeFetchPublicTree<'a>(
         mut owner: EnvUnowned<'a>,
@@ -7150,6 +7626,16 @@ mod jni_bridge {
                     let mut current = slot.borrow_mut();
                     if let Some(s) = current.as_mut().filter(|s| s.id == session) {
                         s.controller.system_dark = dark;
+                        #[cfg(feature = "authenticated-git")]
+                        {
+                            if let Some(id) = s.controller.auth_pending
+                                && let Some(token) = auth_token(session, id)
+                                && let Ok(mut registry) = AUTH_WORKER.lock()
+                            {
+                                registry.cancel(token);
+                            }
+                            s.controller.discard_auth_state();
+                        }
                         // Do not rebuild a live input widget while rotating or
                         // changing font scale; Android handles its existing layout.
                         if !matches!(
@@ -7190,7 +7676,26 @@ mod jni_bridge {
                         let vault_was_pending = s.controller.vault_pending.is_some();
                         let tree_was_pending = s.controller.tree_request_id;
                         let note_was_pending = s.controller.public_note_pending;
+                        #[cfg(feature = "authenticated-git")]
+                        let auth_was_pending = s.controller.auth_pending;
                         if s.controller.back() {
+                            #[cfg(feature = "authenticated-git")]
+                            if let Some(id) = auth_was_pending
+                                && s.controller.auth_pending != Some(id)
+                            {
+                                if let Some(token) = auth_token(session, id)
+                                    && let Ok(mut registry) = AUTH_WORKER.lock()
+                                {
+                                    registry.cancel(token);
+                                }
+                                env.call_method(
+                                    &activity,
+                                    jni_str!("discardAuthenticatedGit"),
+                                    jni_sig!("()V"),
+                                    &[],
+                                )?
+                                .v()?;
+                            }
                             if let Some(id) = tree_was_pending
                                 && s.controller.tree_request_id != Some(id)
                                 && let Ok(mut registry) = TREE_WORKER.lock()
@@ -7309,6 +7814,13 @@ mod jni_bridge {
                 let had_note = SESSION.with(|slot| {
                     let mut current = slot.borrow_mut();
                     if let Some(s) = current.as_ref().filter(|s| s.id == session) {
+                        #[cfg(feature = "authenticated-git")]
+                        if let Some(id) = s.controller.auth_pending
+                            && let Some(token) = auth_token(session, id)
+                            && let Ok(mut registry) = AUTH_WORKER.lock()
+                        {
+                            registry.cancel(token);
+                        }
                         let pending = s.controller.public_note_pending.is_some();
                         *current = None;
                         pending
@@ -8958,6 +9470,125 @@ mod tests {
         assert_eq!(c.screen, Screen::SyncReadiness);
     }
 
+    #[cfg(not(feature = "authenticated-git"))]
+    #[test]
+    fn disabled_build_never_exposes_credential_read_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::SyncReadiness), "");
+        assert!(
+            !format!("{:?}", c.presentation().widgets)
+                .contains("One-time credentialed Git refs read")
+        );
+        c.execute(Command::OpenAuthenticatedRefs, String::new());
+        assert!(!c.error.is_empty());
+        assert_eq!(c.screen, Screen::SyncReadiness);
+        c.execute(Command::Screen(Screen::AuthEntry), String::new());
+        assert!(!c.error.is_empty());
+        assert!(c.auth_target.is_none() && c.auth_pending.is_none());
+    }
+
+    #[cfg(feature = "authenticated-git")]
+    #[test]
+    fn credentialed_ref_ui_requires_review_dedicated_entry_and_exact_mock_ticket() {
+        use crate::credential_read::{CredentialReadRegistry, ReadScope};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::SyncReadiness), "");
+        command(&mut c, Command::OpenAuthenticatedRefs, "");
+        assert_eq!(c.screen, Screen::AuthTarget);
+        c.execute(
+            Command::ReviewAuthenticatedTarget,
+            "GHp_fixture/notes".into(),
+        );
+        assert!(!c.error.is_empty());
+        assert!(c.auth_target.is_none());
+        assert!(!format!("{:?}", c.presentation().widgets).contains("GHp_fixture"));
+        c.execute(Command::BeginAuthenticatedRefs, String::new());
+        assert!(!c.error.is_empty());
+        command(&mut c, Command::ReviewAuthenticatedTarget, "example/notes");
+        assert_eq!(c.screen, Screen::AuthReview);
+        assert!(
+            !c.presentation()
+                .widgets
+                .iter()
+                .any(|w| matches!(w, Widget::CredentialFields { .. }))
+        );
+        command(&mut c, Command::BeginAuthenticatedRefs, "");
+        assert_eq!(c.screen, Screen::AuthEntry);
+        let id = c.auth_pending.unwrap();
+        assert!(c.presentation().widgets.iter().any(|w|matches!(w,Widget::CredentialFields{request_id,owner,repo} if *request_id==id&&owner=="example"&&repo=="notes")));
+        assert!(
+            !c.presentation()
+                .widgets
+                .iter()
+                .any(|w| matches!(w, Widget::Input { .. } | Widget::ContextInput(..)))
+        );
+        let mut registry = CredentialReadRegistry::default();
+        let token = auth_token(1, id).unwrap();
+        let scope = c.auth_scope().unwrap();
+        assert!(registry.register(token, scope.clone()));
+        assert!(
+            registry
+                .start(token, &ReadScope::refs("example", "other").unwrap())
+                .is_none()
+        );
+        let ticket = registry.start(token, &scope).unwrap();
+        assert!(registry.finish(ticket.reject_credentials()));
+        c.finish_authenticated_refs(id + 1, 1, None);
+        assert_eq!(c.auth_pending, Some(id));
+        let result = registry.take(token);
+        c.finish_authenticated_refs(id, 1, result);
+        assert_eq!(c.screen, Screen::AuthRefsResult);
+        assert!(c.auth_refs.is_none());
+        assert!(c.remote_report.is_none());
+        assert!(c.auth_pending.is_none());
+        assert!(c.auth_notice.contains("invalid"));
+        assert!(
+            !format!("{:?}", c.presentation().widgets)
+                .contains("Credentialed repository references observed")
+        );
+        assert!(c.back());
+        assert!(c.auth_target.is_none() && c.auth_refs.is_none());
+    }
+
+    #[cfg(feature = "authenticated-git")]
+    #[test]
+    fn credentialed_ref_ui_lifecycle_discard_requires_fresh_review_and_never_accepts_late_result() {
+        use crate::credential_read::CredentialReadRegistry;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::SyncReadiness), "");
+        command(&mut c, Command::OpenAuthenticatedRefs, "");
+        command(&mut c, Command::ReviewAuthenticatedTarget, "example/notes");
+        command(&mut c, Command::BeginAuthenticatedRefs, "");
+        let id = c.auth_pending.unwrap();
+        let token = auth_token(1, id).unwrap();
+        let mut registry = CredentialReadRegistry::default();
+        let scope = c.auth_scope().unwrap();
+        assert!(registry.register(token, scope.clone()));
+        let ticket = registry.start(token, &scope).unwrap();
+        assert!(registry.cancel(token));
+        assert!(c.discard_auth_state());
+        assert_eq!(c.screen, Screen::SyncReadiness);
+        assert!(c.auth_pending.is_none() && c.auth_target.is_none());
+        assert!(!registry.finish(ticket.reject_credentials()));
+        c.finish_authenticated_refs(id, 1, None);
+        assert_eq!(c.screen, Screen::SyncReadiness);
+        command(&mut c, Command::OpenAuthenticatedRefs, "");
+        command(&mut c, Command::ReviewAuthenticatedTarget, "example/notes");
+        command(&mut c, Command::BeginAuthenticatedRefs, "");
+        assert!(c.auth_pending.unwrap() > id);
+        c.finish_authenticated_refs(c.auth_pending.unwrap(), 1, None);
+        assert_eq!(c.screen, Screen::AuthRefsResult);
+        assert!(c.auth_refs.is_none());
+        assert!(c.auth_notice.contains("not confirmed"));
+        assert_eq!(
+            safe_auth_ref_label("refs/heads/ghp_fixture"),
+            "[Potential credential-like ref label omitted]"
+        );
+    }
+
     #[test]
     fn memory_exposes_sync_readiness_without_claiming_connection() {
         let tmp = tempfile::tempdir().unwrap();
@@ -9082,6 +9713,8 @@ mod tests {
                     Widget::Event(t,d,seq) => writeln!(out,"<div class=event><strong>{}</strong><small>{}</small><em>{}</em></div>",escape(&t),escape(&d),escape(&seq)),
                     Widget::Choice(t,_,selected) => writeln!(out,"<div class='row'><strong>{}</strong><small>{}</small></div>",escape(&t),if selected{"Selected"}else{"Not selected"}),
                     Widget::Check(t,cmd,selected)=>{assert!(matches!(cmd,Command::ToggleDependency(_) | Command::SelectContextNote(_) | Command::ToggleSyncPlanCopy(_)));writeln!(out,"<div class=row><strong>{}</strong><small>{}</small></div>",escape(&t),if selected{"Checked"}else{"Unchecked"})},
+                    #[cfg(feature="authenticated-git")]
+                    Widget::CredentialFields{..}=>writeln!(out,"<div class=row>Dedicated masked credential fields (not populated)</div>"),
                     Widget::ContextInput(label,value)=>writeln!(out,"<label>{}<textarea readonly>{}</textarea></label>",escape(&label),escape(&value)),
                     Widget::Progress(v)=>writeln!(out,"<div class=row><strong>Reported progress</strong><small>{}</small></div>",v.map(|n|format!("{n}%")).unwrap_or("Not reported".into())),
                     Widget::Toolbar(t,_) => { assert_eq!(t,"Settings"); Ok(()) },
@@ -9102,6 +9735,28 @@ mod tests {
         dump(c.presentation(), "Memory / empty", &mut out);
         command(&mut c, Command::Screen(Screen::SyncReadiness), "");
         dump(c.presentation(), "Memory / sync readiness", &mut out);
+        #[cfg(feature = "authenticated-git")]
+        {
+            command(&mut c, Command::OpenAuthenticatedRefs, "");
+            dump(
+                c.presentation(),
+                "Credentialed refs / target label",
+                &mut out,
+            );
+            command(&mut c, Command::ReviewAuthenticatedTarget, "example/notes");
+            dump(
+                c.presentation(),
+                "Credentialed refs / explicit scope review",
+                &mut out,
+            );
+            command(&mut c, Command::BeginAuthenticatedRefs, "");
+            dump(
+                c.presentation(),
+                "Credentialed refs / masked entry placeholder",
+                &mut out,
+            );
+            assert!(c.discard_auth_state());
+        }
         assert!(c.back());
         command(&mut c, Command::Screen(Screen::RemoteRefs), "");
         dump(c.presentation(), "Public Git / ready", &mut out);
@@ -10162,6 +10817,8 @@ mod tests {
                 | Widget::SecondaryButton(..) => {
                     panic!("unexpected form widget")
                 }
+                #[cfg(feature = "authenticated-git")]
+                Widget::CredentialFields { .. } => panic!("unexpected credential fields"),
                 Widget::Button(label, cmd) => {
                     assert!(!label.is_empty());
                     assert!(matches!(
