@@ -253,3 +253,25 @@ manifest identity passed. Debug preview only; no device/runtime claim.
   independent proof of a real remote ref.
 - Native one-shot auth registry and guarded credential fields are prepared
   but not yet connected to UI/network at this checkpoint. No live auth.
+
+## QA27 integrated wave 4
+- 442 locked workspace Rust entries with all features and 410 default
+  entries passed, zero failures/ignored. An integrated CLI stale-lease
+  diagnostic regression was reproduced and fixed; full suites rerun.
+  Strict host Clippy and formatting passed.
+- 511 default JVM policy cases, 76 enabled-variant credential cases
+  rerun, 15 shell build-policy cases, both Java API35 variants compiled.
+- Actual ARM64 opt-in authenticated-read preview built and JNI exports,
+  ELF/ZIP alignment, manifest identity and signatures verified; a default
+  interim preview also built with forbidden auth worker symbols absent.
+  No phone/runtime check or live credentials.
+- Feature-off credential UI cannot be reached; feature-on includes exact
+  repository review and one-time credentialed refs read. Credential
+  shapes and server-echoed credential metadata are refused; no public
+  evidence relabeling, credential storage, or secret-bearing logs.
+- Authenticated single-note write transport foundation has mock-tested
+  explicit scope, fresh old ref lease, a single CAS POST, no retry or
+  force, and separated post-send uncertainty/acceptance/ref observation.
+  No live request or actual user repository push, and no write UI.
+- Local journal binds attempts by exact branch, draft and digest; unresolved
+  states block future plans. Local rehearsal cannot forge remote verification.

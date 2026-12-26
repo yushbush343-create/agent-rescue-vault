@@ -542,3 +542,13 @@ receipts; separate offline write plan and pack encoding have no network
 authority. Scoped replacement draft, native credential registry and guarded
 Java inputs are prepared. Real authenticated reads/writes, physical device
 verification, live original vault status and cross-agent delivery remain open.
+
+### QA27 wave 4
+Integrated 442 Rust all-feature and 410 default tests, 511 default JVM
+checks (+76 opt-in reruns and 15 build-policy cases). Feature-on/off Android
+build guards verified, with signed ARM64 authenticated-read preview.
+The opt-in native refs read requires an exact review and one-time masked
+credential entry; no live credentialed request has occurred. Mock-tested
+authenticated one-note write transport and durable sync-attempt journal
+separately distinguish unknown, accepted report, and observed ref. No write
+UI is exposed; native checkout/physical GitSync and real agents remain open.
