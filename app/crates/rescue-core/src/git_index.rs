@@ -147,6 +147,15 @@ fn bounded_entries(data: &[u8], hash_len: usize) -> io::Result<usize> {
 }
 
 pub fn inspect_bytes(bytes: &[u8], format: ObjectFormat) -> io::Result<ConflictReport> {
+    inspect_checked_index(bytes, format).map(|(report, _)| report)
+}
+
+/// Internal read-only projection for explicitly selected checkout inspections.
+/// The same envelope/checksum/order/path/stage checks apply as conflict reports.
+pub(crate) fn inspect_checked_index(
+    bytes: &[u8],
+    format: ObjectFormat,
+) -> io::Result<(ConflictReport, gix_index::State)> {
     let kind = match format {
         ObjectFormat::Sha1 => gix_hash::Kind::Sha1,
         ObjectFormat::Sha256 => gix_hash::Kind::Sha256,
@@ -235,10 +244,13 @@ pub fn inspect_bytes(bytes: &[u8], format: ObjectFormat) -> io::Result<ConflictR
             })
         })
         .collect::<io::Result<Vec<_>>>()?;
-    Ok(ConflictReport {
-        entries: state.entries().len(),
-        conflicts,
-    })
+    Ok((
+        ConflictReport {
+            entries: state.entries().len(),
+            conflicts,
+        },
+        state,
+    ))
 }
 
 /// Inspect one explicit local index copy; no implicit repository discovery.
