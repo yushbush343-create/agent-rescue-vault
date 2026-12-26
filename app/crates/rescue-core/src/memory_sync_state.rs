@@ -7,6 +7,9 @@ use crate::{
     database::DatabaseStore,
     git_note_review::GitNoteOrigin,
     git_public_snapshot::VerifiedPublicGitSnapshot,
+    git_receive_rehearsal::{
+        LocalReceivePackRehearsal, LocalReceivePackStatus, verify_local_receive_pack_report,
+    },
     git_remote::public_github_endpoint,
     git_write_plan::{
         ApprovedGitWriteIntent, GitCommitReview, GitNoteWritePlan, GitWriteLease,
@@ -31,6 +34,7 @@ const MAX_STATE_BYTES: usize = 256 * 1024;
 pub const MAX_ASSOCIATIONS: usize = 128;
 pub const MAX_SYNC_RECEIPTS: usize = 128;
 pub const MAX_SYNC_PLAN_NOTES: usize = 8;
+pub const MAX_SYNC_ATTEMPTS: usize = 64;
 type Key = [u8; 32];
 
 fn invalid(message: &'static str) -> RescueError {
@@ -367,6 +371,204 @@ impl SyncPlanReceipt {
         Ok(())
     }
 }
+/// Durable attempt lifecycle. In this offline foundation only local evidence
+/// transitions exist. No local report or fixture can claim a remote ref is
+/// verified. ReportAccepted and Uncertain are blocking, not retry permission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncAttemptStatus {
+    Planned,
+    NotSent,
+    Rejected,
+    Uncertain,
+    ReportAccepted,
+    VerifiedRef,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncAttemptEvidence {
+    LocalPlan,
+    LocalSimulation,
+    LocalRehearsalReport,
+    LocalSnapshotReconciled,
+    /// Reserved for a future sealed authenticated adapter outcome.
+    AuthenticatedTransport,
+    /// Reserved for a future sealed independently verified ref observation.
+    AuthenticatedRefVerified,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttemptRecordData {
+    sequence: u64,
+    revision: u64,
+    project_id: String,
+    database_scope: String,
+    association_revision: u64,
+    owner: String,
+    repo: String,
+    branch: String,
+    old_oid: String,
+    new_oid: String,
+    draft_digest: String,
+    plan_digest: String,
+    status: SyncAttemptStatus,
+    evidence: SyncAttemptEvidence,
+    observed_tip: Option<String>,
+}
+/// A validated historical journal record. No public deserialization or
+/// constructor can forge a remote-verified status; only the MAC'd store
+/// returns records after validating its private state and scope.
+///
+/// ```compile_fail
+/// let _: rescue_core::memory_sync_state::SyncAttemptRecord =
+///     serde_json::from_str("{}").unwrap();
+/// ```
+#[derive(Clone, PartialEq, Eq)]
+pub struct SyncAttemptRecord(AttemptRecordData);
+impl SyncAttemptRecord {
+    pub fn sequence(&self) -> u64 {
+        self.0.sequence
+    }
+    pub fn revision(&self) -> u64 {
+        self.0.revision
+    }
+    pub fn project_id(&self) -> &str {
+        &self.0.project_id
+    }
+    pub fn association_revision(&self) -> u64 {
+        self.0.association_revision
+    }
+    pub fn owner(&self) -> &str {
+        &self.0.owner
+    }
+    pub fn repo(&self) -> &str {
+        &self.0.repo
+    }
+    pub fn branch(&self) -> &str {
+        &self.0.branch
+    }
+    pub fn old_oid(&self) -> &str {
+        &self.0.old_oid
+    }
+    pub fn new_oid(&self) -> &str {
+        &self.0.new_oid
+    }
+    pub fn draft_digest(&self) -> &str {
+        &self.0.draft_digest
+    }
+    pub fn plan_digest(&self) -> &str {
+        &self.0.plan_digest
+    }
+    pub fn status(&self) -> SyncAttemptStatus {
+        self.0.status
+    }
+    pub fn evidence(&self) -> SyncAttemptEvidence {
+        self.0.evidence
+    }
+    pub fn observed_tip(&self) -> Option<&str> {
+        self.0.observed_tip.as_deref()
+    }
+}
+
+impl AttemptRecordData {
+    fn blocking(&self) -> bool {
+        matches!(
+            self.status,
+            SyncAttemptStatus::Planned
+                | SyncAttemptStatus::Uncertain
+                | SyncAttemptStatus::ReportAccepted
+        )
+    }
+    fn matches_branch(&self, remote: &SyncRemoteIdentity) -> bool {
+        self.owner.eq_ignore_ascii_case(remote.owner())
+            && self.repo.eq_ignore_ascii_case(remote.repo())
+            && self.branch == remote.branch()
+    }
+    fn validate(&self) -> Result<()> {
+        use SyncAttemptEvidence as E;
+        use SyncAttemptStatus as S;
+        validate_id(&self.project_id)?;
+        public_github_endpoint(&self.owner, &self.repo)
+            .map_err(|_| invalid("invalid sync attempt scope"))?;
+        if self.sequence == 0
+            || self.revision == 0
+            || self.association_revision == 0
+            || !hex(&self.database_scope, 64)
+            || !hex(&self.draft_digest, 64)
+            || !hex(&self.plan_digest, 64)
+            || !oid(&self.old_oid)
+            || !oid(&self.new_oid)
+            || self.old_oid == self.new_oid
+            || self.branch.is_empty()
+            || self.branch.len() > 245
+            || !self.branch.is_ascii()
+            || self.branch.chars().any(char::is_control)
+            || gix_validate::reference::name(
+                format!("refs/heads/{}", self.branch).as_bytes().into(),
+            )
+            .is_err()
+            || [&self.owner, &self.repo, &self.branch]
+                .iter()
+                .any(|s| crate::git_remote::is_credential_shaped_git_label(s))
+            || self.observed_tip.as_ref().is_some_and(|s| !oid(s))
+        {
+            return Err(invalid("invalid sync attempt metadata"));
+        }
+        let valid = match (self.status, self.evidence) {
+            (S::Planned, E::LocalPlan) => self.revision == 1 && self.observed_tip.is_none(),
+            (S::NotSent, E::LocalPlan) => self.revision > 1 && self.observed_tip.is_none(),
+            (S::Uncertain, E::LocalSimulation | E::LocalRehearsalReport)
+            | (S::ReportAccepted | S::Rejected, E::LocalRehearsalReport) => {
+                self.revision > 1 && self.observed_tip.is_none()
+            }
+            (S::NotSent, E::LocalSnapshotReconciled) => {
+                self.revision > 2
+                    && self
+                        .observed_tip
+                        .as_deref()
+                        .is_some_and(|tip| tip == self.old_oid || tip == self.new_oid)
+            }
+            // No public transition currently creates these reserved outcomes.
+            (
+                S::NotSent | S::Rejected | S::Uncertain | S::ReportAccepted,
+                E::AuthenticatedTransport,
+            ) => self.revision > 1 && self.observed_tip.is_none(),
+            (S::VerifiedRef, E::AuthenticatedRefVerified) => {
+                self.revision > 1 && self.observed_tip.as_deref() == Some(self.new_oid.as_str())
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(invalid("invalid sync attempt status/evidence"));
+        }
+        Ok(())
+    }
+}
+
+/// Planned journal record and in-memory inert intent. No credentials, wire
+/// request, upload permission or automatic retry. Dropping this leaves a
+/// truthful Planned record until explicitly cancelled or reconciled.
+pub struct JournaledSyncIntent {
+    record: SyncAttemptRecord,
+    intent: ApprovedGitWriteIntent,
+}
+impl JournaledSyncIntent {
+    pub fn record(&self) -> &SyncAttemptRecord {
+        &self.record
+    }
+    pub fn into_parts(self) -> (SyncAttemptRecord, ApprovedGitWriteIntent) {
+        (self.record, self.intent)
+    }
+}
+
+fn first_attempt_sequence() -> u64 {
+    1
+}
+fn is_first_attempt_sequence(value: &u64) -> bool {
+    *value == 1
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
@@ -375,6 +577,13 @@ struct Snapshot {
     next_receipt: u64,
     associations: Vec<VaultSyncAssociation>,
     receipts: Vec<SyncPlanReceipt>,
+    #[serde(
+        default = "first_attempt_sequence",
+        skip_serializing_if = "is_first_attempt_sequence"
+    )]
+    next_attempt: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attempts: Vec<AttemptRecordData>,
 }
 impl Default for Snapshot {
     fn default() -> Self {
@@ -384,6 +593,8 @@ impl Default for Snapshot {
             next_receipt: 1,
             associations: vec![],
             receipts: vec![],
+            next_attempt: 1,
+            attempts: vec![],
         }
     }
 }
@@ -422,6 +633,37 @@ impl Snapshot {
             r.validate()?;
             if r.association_revision >= self.next_association || !digests.insert(&r.digest) {
                 return Err(invalid("invalid sync receipt identity"));
+            }
+        }
+        if self.next_attempt == 0
+            || self.attempts.len() > MAX_SYNC_ATTEMPTS
+            || self.attempts.is_empty() && self.next_attempt != 1
+            || self.attempts.first().is_some_and(|a| a.sequence != 1)
+            || self
+                .attempts
+                .last()
+                .is_some_and(|a| a.sequence.checked_add(1) != Some(self.next_attempt))
+            || self
+                .attempts
+                .windows(2)
+                .any(|a| a[0].sequence.checked_add(1) != Some(a[1].sequence))
+        {
+            return Err(invalid("invalid sync attempt history bounds"));
+        }
+        let mut plans = HashSet::new();
+        let mut blocked = HashSet::new();
+        for a in &self.attempts {
+            a.validate()?;
+            if a.association_revision >= self.next_association
+                || !plans.insert(&a.plan_digest)
+                || (a.blocking()
+                    && !blocked.insert((
+                        a.owner.to_ascii_lowercase(),
+                        a.repo.to_ascii_lowercase(),
+                        &a.branch,
+                    )))
+            {
+                return Err(invalid("duplicate sync attempt or pending branch"));
             }
         }
         Ok(())
@@ -715,6 +957,7 @@ impl SyncStateStore {
             remote,
             &[SyncPlanSelection::LocalCopy(note_id)],
         )?;
+        ensure_branch_available(&state, &scope.association.remote)?;
         let row = replacement_row(&scope)?;
         let copy = replacement_copy(&root, &key, db, &scope)?;
         let plan = remote.prepare_replacement(
@@ -768,53 +1011,224 @@ impl SyncStateStore {
         remote: &VerifiedPublicGitSnapshot,
         approved_digest: &str,
     ) -> Result<ApprovedGitWriteIntent> {
-        if approved_digest != draft.digest {
-            return Err(invalid("replacement draft approval digest mismatch"));
-        }
         let root = self.root()?;
         let _lock = Self::lock(&root)?;
         let (state, key) = Self::load(&root)?;
-        let scope = plan_review(
-            &root,
-            &state,
-            &key,
-            db,
-            &draft.scope.association.project_id,
-            draft.scope.association.revision,
-            remote,
-            &draft.scope.selections,
-        )?;
-        if scope.digest != draft.scope.digest
-            || scope.association != draft.scope.association
-            || scope.project_binding != draft.scope.project_binding
-            || scope.note_bindings != draft.scope.note_bindings
-            || scope.comparisons != draft.scope.comparisons
-            || draft_binding(&root, &key, &scope, &draft.plan, &draft.preview)? != draft.digest
-        {
-            return Err(invalid("replacement draft stale"));
+        confirm_draft(&root, &state, &key, db, draft, remote, approved_digest)
+    }
+
+    /// Persist Planned before returning an inert scoped intent. A repeated
+    /// exact plan cannot create a second attempt, even after terminal status.
+    /// Future transport must separately transition write-ahead before posting.
+    pub fn confirm_replacement_attempt(
+        &self,
+        db: &DatabaseStore,
+        draft: SyncReplacementDraft,
+        remote: &VerifiedPublicGitSnapshot,
+        approved_digest: &str,
+    ) -> Result<JournaledSyncIntent> {
+        let root = self.root()?;
+        let _lock = Self::lock(&root)?;
+        let (mut state, key) = Self::load(&root)?;
+        if state.attempts.len() >= MAX_SYNC_ATTEMPTS {
+            return Err(invalid("sync attempt history quota; no automatic eviction"));
         }
-        let row = replacement_row(&scope)?;
-        let copy = replacement_copy(&root, &key, db, &scope)?;
-        if copy.body != draft.plan.replacement_body()
-            || row.path() != draft.plan.path()
-            || row.remote_blob_id() != Some(draft.plan.old_blob_id())
-            || row.local_blob_id() != Some(draft.plan.new_blob_id())
-            || scope.association.remote.tree_id() != draft.plan.root_before()
+        let record = AttemptRecordData {
+            sequence: state.next_attempt,
+            revision: 1,
+            project_id: draft.scope.association.project_id.clone(),
+            database_scope: draft.scope.association.database_scope.clone(),
+            association_revision: draft.scope.association.revision,
+            owner: draft.plan.intent().owner().into(),
+            repo: draft.plan.intent().repo().into(),
+            branch: draft.plan.intent().branch().into(),
+            old_oid: draft.plan.intent().old_oid().into(),
+            new_oid: draft.plan.intent().new_oid().into(),
+            draft_digest: draft.digest.clone(),
+            plan_digest: draft.plan.digest().into(),
+            status: SyncAttemptStatus::Planned,
+            evidence: SyncAttemptEvidence::LocalPlan,
+            observed_tip: None,
+        };
+        if state
+            .attempts
+            .iter()
+            .any(|a| a.plan_digest == record.plan_digest || a.draft_digest == record.draft_digest)
         {
-            return Err(invalid("replacement draft copy changed"));
+            return Err(invalid(
+                "exact sync attempt already recorded; no replay or automatic retry",
+            ));
         }
-        // This lease denotes the same immutable historical snapshot only.
-        let source = remote.source();
-        let plan_digest = draft.plan.digest().to_owned();
-        Ok(draft.plan.confirm(
-            &plan_digest,
-            GitWriteLease {
-                owner: source.owner(),
-                repo: source.repo(),
-                branch: source.branch(),
-                observed_tip: source.commit_id(),
-            },
-        )?)
+        let intent = confirm_draft(&root, &state, &key, db, draft, remote, approved_digest)?;
+        record.validate()?;
+        state.next_attempt = state
+            .next_attempt
+            .checked_add(1)
+            .ok_or(invalid("sync attempt sequence exhausted"))?;
+        state.attempts.push(record.clone());
+        Self::save(&root, &key, state)?;
+        Ok(JournaledSyncIntent {
+            record: SyncAttemptRecord(record),
+            intent,
+        })
+    }
+
+    pub fn attempts(&self, db: &DatabaseStore, project_id: &str) -> Result<Vec<SyncAttemptRecord>> {
+        let root = self.root()?;
+        let _lock = Self::lock(&root)?;
+        let (state, key) = Self::load(&root)?;
+        let (scope, _, _) = project_state(db, &key, project_id)?;
+        if state
+            .attempts
+            .iter()
+            .any(|a| a.project_id == project_id && a.database_scope != scope)
+        {
+            return Err(invalid("sync attempt database scope mismatch"));
+        }
+        Ok(state
+            .attempts
+            .into_iter()
+            .rev()
+            .filter(|a| a.project_id == project_id && a.database_scope == scope)
+            .map(SyncAttemptRecord)
+            .collect())
+    }
+
+    /// Explicit cancellation of a purely local Planned record. Real transport
+    /// must never allow cancellation as NotSent after possible dispatch.
+    pub fn cancel_planned_attempt(
+        &self,
+        db: &DatabaseStore,
+        project_id: &str,
+        sequence: u64,
+        expected: u64,
+    ) -> Result<SyncAttemptRecord> {
+        self.transition_attempt(db, project_id, sequence, expected, |a| {
+            require_planned(a)?;
+            a.status = SyncAttemptStatus::NotSent;
+            Ok(())
+        })
+    }
+
+    /// Explicit synthetic uncertainty. No real provider request was made and
+    /// this evidence cannot be promoted to actual remote verification.
+    pub fn mark_simulated_uncertainty(
+        &self,
+        db: &DatabaseStore,
+        project_id: &str,
+        sequence: u64,
+        expected: u64,
+    ) -> Result<SyncAttemptRecord> {
+        self.transition_attempt(db, project_id, sequence, expected, |a| {
+            require_planned(a)?;
+            a.status = SyncAttemptStatus::Uncertain;
+            a.evidence = SyncAttemptEvidence::LocalSimulation;
+            Ok(())
+        })
+    }
+
+    /// Parse a bounded LOCAL fixture report against the exact prepared
+    /// rehearsal. Invalid/missing status remains uncertain; no raw report,
+    /// rejection message, pack or credential is retained. Not remote evidence.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_local_rehearsal_report(
+        &self,
+        db: &DatabaseStore,
+        project_id: &str,
+        sequence: u64,
+        expected: u64,
+        rehearsal: &LocalReceivePackRehearsal,
+        response: &[u8],
+    ) -> Result<SyncAttemptRecord> {
+        self.transition_attempt(db, project_id, sequence, expected, |a| {
+            require_planned(a)?;
+            if rehearsal.reference() != format!("refs/heads/{}", a.branch)
+                || rehearsal.old_oid() != a.old_oid
+                || rehearsal.new_oid() != a.new_oid
+                || rehearsal.approval_digest() != a.plan_digest
+            {
+                return Err(invalid("local rehearsal attempt scope mismatch"));
+            }
+            a.status = match verify_local_receive_pack_report(rehearsal, response) {
+                Ok(LocalReceivePackStatus::ReportedAccepted) => SyncAttemptStatus::ReportAccepted,
+                Ok(LocalReceivePackStatus::ReportedRejected) => SyncAttemptStatus::Rejected,
+                Err(_) => SyncAttemptStatus::Uncertain,
+            };
+            a.evidence = SyncAttemptEvidence::LocalRehearsalReport;
+            Ok(())
+        })
+    }
+
+    /// Explicit independent local snapshot re-observation resolves ONLY
+    /// local simulated/rehearsed uncertainty; does not claim VerifiedRef.
+    /// A third tip or actual public/authenticated observation cannot be
+    /// interpreted as NotSent. Future real uncertainty needs sealed evidence.
+    pub fn reconcile_local_attempt(
+        &self,
+        db: &DatabaseStore,
+        project_id: &str,
+        sequence: u64,
+        expected: u64,
+        snapshot: &VerifiedPublicGitSnapshot,
+    ) -> Result<SyncAttemptRecord> {
+        self.transition_attempt(db, project_id, sequence, expected, |a| {
+            if !matches!(
+                a.status,
+                SyncAttemptStatus::Uncertain | SyncAttemptStatus::ReportAccepted
+            ) || !matches!(
+                a.evidence,
+                SyncAttemptEvidence::LocalSimulation | SyncAttemptEvidence::LocalRehearsalReport
+            ) {
+                return Err(invalid("attempt is not a local unresolved rehearsal"));
+            }
+            let remote = SyncRemoteIdentity::from_snapshot(snapshot)?;
+            if remote.is_public_fetch()
+                || a.owner != remote.owner()
+                || a.repo != remote.repo()
+                || a.branch != remote.branch()
+                || (remote.commit_id() != a.old_oid && remote.commit_id() != a.new_oid)
+            {
+                return Err(invalid(
+                    "local reconciliation snapshot does not match exact attempted branch tips",
+                ));
+            }
+            a.observed_tip = Some(remote.commit_id().to_owned());
+            a.status = SyncAttemptStatus::NotSent; // no real network send was made
+            a.evidence = SyncAttemptEvidence::LocalSnapshotReconciled;
+            Ok(())
+        })
+    }
+    fn transition_attempt(
+        &self,
+        db: &DatabaseStore,
+        project_id: &str,
+        sequence: u64,
+        expected: u64,
+        update: impl FnOnce(&mut AttemptRecordData) -> Result<()>,
+    ) -> Result<SyncAttemptRecord> {
+        let root = self.root()?;
+        let _lock = Self::lock(&root)?;
+        let (mut state, key) = Self::load(&root)?;
+        let (scope, _, _) = project_state(db, &key, project_id)?;
+        let attempt = state
+            .attempts
+            .iter_mut()
+            .find(|a| {
+                a.sequence == sequence
+                    && a.project_id == project_id
+                    && a.database_scope == scope
+                    && a.revision == expected
+            })
+            .ok_or(invalid("sync attempt scope or revision changed"))?;
+        update(attempt)?;
+        attempt.revision = attempt
+            .revision
+            .checked_add(1)
+            .ok_or(invalid("sync attempt revision exhausted"))?;
+        attempt.validate()?;
+        let result = attempt.clone();
+        Self::save(&root, &key, state)?;
+        Ok(SyncAttemptRecord(result))
     }
 
     /// Records only the reviewed plan scope after all validated observations
@@ -1143,6 +1557,83 @@ fn plan_review(
         digest,
     })
 }
+fn require_planned(attempt: &AttemptRecordData) -> Result<()> {
+    if attempt.status != SyncAttemptStatus::Planned
+        || attempt.evidence != SyncAttemptEvidence::LocalPlan
+    {
+        return Err(invalid("sync attempt is not a local unstarted plan"));
+    }
+    Ok(())
+}
+fn ensure_branch_available(state: &Snapshot, remote: &SyncRemoteIdentity) -> Result<()> {
+    if state.attempts.iter().any(|a| {
+        a.matches_branch(remote)
+            && (a.blocking()
+                || a.status == SyncAttemptStatus::VerifiedRef && a.old_oid == remote.commit_id())
+    }) {
+        return Err(invalid(
+            "remote branch has unresolved sync attempt; reconcile before another mutation intent",
+        ));
+    }
+    Ok(())
+}
+
+fn confirm_draft(
+    root: &Path,
+    state: &Snapshot,
+    key: &Key,
+    db: &DatabaseStore,
+    draft: SyncReplacementDraft,
+    remote: &VerifiedPublicGitSnapshot,
+    approved_digest: &str,
+) -> Result<ApprovedGitWriteIntent> {
+    if approved_digest != draft.digest {
+        return Err(invalid("replacement draft approval digest mismatch"));
+    }
+    let scope = plan_review(
+        root,
+        state,
+        key,
+        db,
+        &draft.scope.association.project_id,
+        draft.scope.association.revision,
+        remote,
+        &draft.scope.selections,
+    )?;
+    if scope.digest != draft.scope.digest
+        || scope.association != draft.scope.association
+        || scope.project_binding != draft.scope.project_binding
+        || scope.note_bindings != draft.scope.note_bindings
+        || scope.comparisons != draft.scope.comparisons
+        || draft_binding(root, key, &scope, &draft.plan, &draft.preview)? != draft.digest
+    {
+        return Err(invalid("replacement draft stale"));
+    }
+    ensure_branch_available(state, &scope.association.remote)?;
+    let row = replacement_row(&scope)?;
+    let copy = replacement_copy(root, key, db, &scope)?;
+    if copy.body != draft.plan.replacement_body()
+        || row.path() != draft.plan.path()
+        || row.remote_blob_id() != Some(draft.plan.old_blob_id())
+        || row.local_blob_id() != Some(draft.plan.new_blob_id())
+        || scope.association.remote.tree_id() != draft.plan.root_before()
+    {
+        return Err(invalid("replacement draft copy changed"));
+    }
+    // This lease denotes the same immutable historical snapshot only.
+    let source = remote.source();
+    let plan_digest = draft.plan.digest().to_owned();
+    Ok(draft.plan.confirm(
+        &plan_digest,
+        GitWriteLease {
+            owner: source.owner(),
+            repo: source.repo(),
+            branch: source.branch(),
+            observed_tip: source.commit_id(),
+        },
+    )?)
+}
+
 fn replacement_row(scope: &SyncPlanReview) -> Result<&SyncNoteComparison> {
     match scope.comparisons.as_slice() {
         [row]

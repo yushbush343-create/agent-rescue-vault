@@ -944,3 +944,525 @@ fn replacement_draft_rejects_new_case_folded_ambiguity_and_reassociation() {
             .is_err()
     );
 }
+
+#[test]
+fn uncertain_attempt_blocks_branch_across_reopen_until_explicit_local_reconciliation() {
+    use rescue_core::memory_sync_state::{SyncAttemptEvidence, SyncAttemptStatus};
+    let (dir, anchor, _, _) = fixture();
+    let db = DatabaseStore::new(dir.path());
+    let store = SyncStateStore::new(dir.path());
+    let selected = replacement_copy(dir.path(), b"secret fixture private candidate");
+    let remote = remote("owner");
+    let review = store
+        .prepare_association(&db, "project", anchor, &remote, None)
+        .unwrap();
+    let digest = review.digest().to_owned();
+    let assoc = store
+        .confirm_association(&db, review, &remote, &digest)
+        .unwrap();
+    let draft = store
+        .prepare_replacement_draft(
+            &db,
+            "project",
+            assoc.revision(),
+            &remote,
+            selected,
+            &commit_review(),
+        )
+        .unwrap();
+    let digest = draft.digest().to_owned();
+    let attempt = store
+        .confirm_replacement_attempt(&db, draft, &remote, &digest)
+        .unwrap();
+    let record = attempt.record().clone();
+    assert_eq!(record.status(), SyncAttemptStatus::Planned);
+    let id = record.sequence();
+    let rev = record.revision();
+    drop(attempt); // No actual transport; simulated uncertainty is explicit.
+    let uncertain = store
+        .mark_simulated_uncertainty(&db, "project", id, rev)
+        .unwrap();
+    assert_eq!(uncertain.status(), SyncAttemptStatus::Uncertain);
+    assert_eq!(uncertain.evidence(), SyncAttemptEvidence::LocalSimulation);
+    assert!(
+        store
+            .mark_simulated_uncertainty(&db, "project", id, rev)
+            .is_err()
+    );
+    let reopened = SyncStateStore::new(dir.path());
+    assert_eq!(
+        reopened.attempts(&db, "project").unwrap()[0].status(),
+        SyncAttemptStatus::Uncertain
+    );
+    assert!(
+        reopened
+            .prepare_replacement_draft(
+                &db,
+                "project",
+                assoc.revision(),
+                &remote,
+                selected,
+                &commit_review()
+            )
+            .is_err()
+    );
+    assert!(
+        reopened
+            .reconcile_local_attempt(&db, "project", id, uncertain.revision(), &super_remote())
+            .is_err()
+    );
+    let resolved = reopened
+        .reconcile_local_attempt(&db, "project", id, uncertain.revision(), &remote)
+        .unwrap();
+    assert_eq!(resolved.status(), SyncAttemptStatus::NotSent);
+    assert_eq!(
+        resolved.evidence(),
+        SyncAttemptEvidence::LocalSnapshotReconciled
+    );
+    assert_eq!(resolved.observed_tip(), Some(remote.source().commit_id()));
+    let draft = reopened
+        .prepare_replacement_draft(
+            &db,
+            "project",
+            assoc.revision(),
+            &remote,
+            selected,
+            &commit_review(),
+        )
+        .unwrap();
+    let digest = draft.digest().to_owned();
+    assert!(
+        reopened
+            .confirm_replacement_attempt(&db, draft, &remote, &digest)
+            .is_err()
+    );
+    assert_eq!(reopened.attempts(&db, "project").unwrap().len(), 1);
+    let raw = std::fs::read_to_string(dir.path().join(".memory-sync-state.json")).unwrap();
+    for forbidden in [
+        "secret fixture private candidate",
+        "Note.md",
+        "Fixture",
+        "fixture@example.invalid",
+        "opaque-root",
+    ] {
+        assert!(!raw.contains(forbidden), "{forbidden}");
+    }
+}
+
+#[test]
+fn local_rehearsal_report_acceptance_is_not_verified_ref_and_blocks_until_reconciled() {
+    use rescue_core::{
+        git_receive_rehearsal::prepare_local_receive_pack_rehearsal,
+        git_write_plan::GitWriteLease,
+        memory_sync_state::{SyncAttemptEvidence, SyncAttemptStatus},
+    };
+    fn pkt(line: &str) -> String {
+        format!("{:04x}{line}", line.len() + 4)
+    }
+    let (dir, anchor, _, _) = fixture();
+    let db = DatabaseStore::new(dir.path());
+    let store = SyncStateStore::new(dir.path());
+    let selected = replacement_copy(dir.path(), b"private replacement");
+    let remote = remote("owner");
+    let review = store
+        .prepare_association(&db, "project", anchor, &remote, None)
+        .unwrap();
+    let digest = review.digest().to_owned();
+    let assoc = store
+        .confirm_association(&db, review, &remote, &digest)
+        .unwrap();
+    let draft = store
+        .prepare_replacement_draft(
+            &db,
+            "project",
+            assoc.revision(),
+            &remote,
+            selected,
+            &commit_review(),
+        )
+        .unwrap();
+    let digest = draft.digest().to_owned();
+    let start = store
+        .confirm_replacement_attempt(&db, draft, &remote, &digest)
+        .unwrap();
+    let (record, intent) = start.into_parts();
+    let ad = format!(
+        "{}0000",
+        pkt(&format!(
+            "{} refs/heads/main\0report-status object-format=sha1\n",
+            record.old_oid()
+        ))
+    );
+    let rehearsal = prepare_local_receive_pack_rehearsal(
+        intent,
+        GitWriteLease {
+            owner: "owner",
+            repo: "repo",
+            branch: "main",
+            observed_tip: record.old_oid(),
+        },
+        ad.as_bytes(),
+    )
+    .unwrap();
+    let report = format!("{}{}0000", pkt("unpack ok\n"), pkt("ok refs/heads/main\n"));
+    let accepted = store
+        .record_local_rehearsal_report(
+            &db,
+            "project",
+            record.sequence(),
+            record.revision(),
+            &rehearsal,
+            report.as_bytes(),
+        )
+        .unwrap();
+    assert_eq!(accepted.status(), SyncAttemptStatus::ReportAccepted);
+    assert_eq!(
+        accepted.evidence(),
+        SyncAttemptEvidence::LocalRehearsalReport
+    );
+    assert!(accepted.observed_tip().is_none());
+    assert!(
+        store
+            .prepare_replacement_draft(
+                &db,
+                "project",
+                assoc.revision(),
+                &remote,
+                selected,
+                &commit_review()
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .record_local_rehearsal_report(
+                &db,
+                "project",
+                record.sequence(),
+                record.revision(),
+                &rehearsal,
+                report.as_bytes()
+            )
+            .is_err()
+    );
+    let resolved = store
+        .reconcile_local_attempt(
+            &db,
+            "project",
+            accepted.sequence(),
+            accepted.revision(),
+            &remote,
+        )
+        .unwrap();
+    assert_eq!(resolved.status(), SyncAttemptStatus::NotSent);
+}
+
+#[test]
+fn planned_cancel_and_cross_database_attempt_mutation_fail_closed() {
+    use rescue_core::memory_sync_state::{SyncAttemptEvidence, SyncAttemptStatus};
+    let (dir, anchor, _, _) = fixture();
+    let db = DatabaseStore::new(dir.path());
+    let store = SyncStateStore::new(dir.path());
+    let selected = replacement_copy(dir.path(), b"target private");
+    let remote = remote("owner");
+    let review = store
+        .prepare_association(&db, "project", anchor, &remote, None)
+        .unwrap();
+    let digest = review.digest().to_owned();
+    let assoc = store
+        .confirm_association(&db, review, &remote, &digest)
+        .unwrap();
+    let draft = store
+        .prepare_replacement_draft(
+            &db,
+            "project",
+            assoc.revision(),
+            &remote,
+            selected,
+            &commit_review(),
+        )
+        .unwrap();
+    let digest = draft.digest().to_owned();
+    let start = store
+        .confirm_replacement_attempt(&db, draft, &remote, &digest)
+        .unwrap();
+    let record = start.record().clone();
+    drop(start);
+    let other = tempfile::tempdir().unwrap();
+    let other_db = DatabaseStore::new(other.path());
+    other_db
+        .save(&Project::new("project", "Private Project").unwrap(), None)
+        .unwrap();
+    assert!(
+        store
+            .cancel_planned_attempt(&other_db, "project", record.sequence(), record.revision())
+            .is_err()
+    );
+    let cancelled = store
+        .cancel_planned_attempt(&db, "project", record.sequence(), record.revision())
+        .unwrap();
+    assert_eq!(cancelled.status(), SyncAttemptStatus::NotSent);
+    assert_eq!(cancelled.evidence(), SyncAttemptEvidence::LocalPlan);
+    assert!(
+        store
+            .mark_simulated_uncertainty(&db, "project", record.sequence(), cancelled.revision())
+            .is_err()
+    );
+}
+
+#[test]
+fn unresolved_attempt_blocks_case_insensitive_repo_across_other_project_associations() {
+    let (dir, anchor, _, _) = fixture();
+    let db = DatabaseStore::new(dir.path());
+    let lib = MemoryLibrary::new(dir.path());
+    let store = SyncStateStore::new(dir.path());
+    let selected = replacement_copy(dir.path(), b"new note");
+    let remote = remote("owner");
+    let review = store
+        .prepare_association(&db, "project", anchor, &remote, None)
+        .unwrap();
+    let digest = review.digest().to_owned();
+    let assoc = store
+        .confirm_association(&db, review, &remote, &digest)
+        .unwrap();
+    let draft = store
+        .prepare_replacement_draft(
+            &db,
+            "project",
+            assoc.revision(),
+            &remote,
+            selected,
+            &commit_review(),
+        )
+        .unwrap();
+    let digest = draft.digest().to_owned();
+    let start = store
+        .confirm_replacement_attempt(&db, draft, &remote, &digest)
+        .unwrap();
+    let record = start.record().clone();
+    drop(start);
+    let uncertain = store
+        .mark_simulated_uncertainty(&db, "project", record.sequence(), record.revision())
+        .unwrap();
+    db.save(
+        &Project::new("other-project", "Another Project").unwrap(),
+        None,
+    )
+    .unwrap();
+    lib.set_project_link(anchor, "other-project", false, true)
+        .unwrap();
+    lib.set_project_link(selected, "other-project", false, true)
+        .unwrap();
+    let upper = remote_case_fixture("OWNER");
+    let review = store
+        .prepare_association(&db, "other-project", anchor, &upper, None)
+        .unwrap();
+    let digest = review.digest().to_owned();
+    let other = store
+        .confirm_association(&db, review, &upper, &digest)
+        .unwrap();
+    assert!(
+        store
+            .prepare_replacement_draft(
+                &db,
+                "other-project",
+                other.revision(),
+                &upper,
+                selected,
+                &commit_review()
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .reconcile_local_attempt(
+                &db,
+                "project",
+                record.sequence(),
+                uncertain.revision(),
+                &upper
+            )
+            .is_err()
+    );
+    store
+        .reconcile_local_attempt(
+            &db,
+            "project",
+            record.sequence(),
+            uncertain.revision(),
+            &remote,
+        )
+        .unwrap();
+    assert!(
+        store
+            .prepare_replacement_draft(
+                &db,
+                "other-project",
+                other.revision(),
+                &upper,
+                selected,
+                &commit_review()
+            )
+            .is_ok()
+    );
+}
+fn remote_case_fixture(owner: &str) -> VerifiedPublicGitSnapshot {
+    remote(owner)
+}
+
+#[test]
+fn tampered_verified_ref_status_is_never_returned_as_evidence() {
+    let (dir, anchor, _, _) = fixture();
+    let db = DatabaseStore::new(dir.path());
+    let store = SyncStateStore::new(dir.path());
+    let selected = replacement_copy(dir.path(), b"new note");
+    let remote = remote("owner");
+    let review = store
+        .prepare_association(&db, "project", anchor, &remote, None)
+        .unwrap();
+    let digest = review.digest().to_owned();
+    let assoc = store
+        .confirm_association(&db, review, &remote, &digest)
+        .unwrap();
+    let draft = store
+        .prepare_replacement_draft(
+            &db,
+            "project",
+            assoc.revision(),
+            &remote,
+            selected,
+            &commit_review(),
+        )
+        .unwrap();
+    let digest = draft.digest().to_owned();
+    let start = store
+        .confirm_replacement_attempt(&db, draft, &remote, &digest)
+        .unwrap();
+    let new_oid = start.record().new_oid().to_owned();
+    drop(start);
+    let path = dir.path().join(".memory-sync-state.json");
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let attempt = &mut json["snapshot"]["attempts"][0];
+    attempt["status"] = "verified_ref".into();
+    attempt["evidence"] = "authenticated_ref_verified".into();
+    attempt["revision"] = 2.into();
+    attempt["observed_tip"] = new_oid.into();
+    let tampered = serde_json::to_vec(&json).unwrap();
+    std::fs::write(&path, &tampered).unwrap();
+    assert!(store.attempts(&db, "project").is_err());
+    assert!(
+        store
+            .prepare_replacement_draft(
+                &db,
+                "project",
+                assoc.revision(),
+                &remote,
+                selected,
+                &commit_review()
+            )
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), tampered);
+}
+
+#[test]
+fn local_rejection_is_terminal_while_malformed_report_remains_uncertain() {
+    use rescue_core::{
+        git_receive_rehearsal::prepare_local_receive_pack_rehearsal,
+        git_write_plan::GitWriteLease,
+        memory_sync_state::{SyncAttemptEvidence, SyncAttemptStatus},
+    };
+    fn pkt(line: &str) -> String {
+        format!("{:04x}{line}", line.len() + 4)
+    }
+    for (report, expected) in [
+        (
+            format!(
+                "{}{}0000",
+                pkt("unpack ok\n"),
+                pkt("ng refs/heads/main local fixture rejection\n")
+            ),
+            SyncAttemptStatus::Rejected,
+        ),
+        ("bad report".to_owned(), SyncAttemptStatus::Uncertain),
+    ] {
+        let (dir, anchor, _, _) = fixture();
+        let db = DatabaseStore::new(dir.path());
+        let store = SyncStateStore::new(dir.path());
+        let selected = replacement_copy(dir.path(), b"private copy");
+        let remote = remote("owner");
+        let review = store
+            .prepare_association(&db, "project", anchor, &remote, None)
+            .unwrap();
+        let digest = review.digest().to_owned();
+        let assoc = store
+            .confirm_association(&db, review, &remote, &digest)
+            .unwrap();
+        let draft = store
+            .prepare_replacement_draft(
+                &db,
+                "project",
+                assoc.revision(),
+                &remote,
+                selected,
+                &commit_review(),
+            )
+            .unwrap();
+        let digest = draft.digest().to_owned();
+        let (record, intent) = store
+            .confirm_replacement_attempt(&db, draft, &remote, &digest)
+            .unwrap()
+            .into_parts();
+        let ad = format!(
+            "{}0000",
+            pkt(&format!(
+                "{} refs/heads/main\0report-status object-format=sha1\n",
+                record.old_oid()
+            ))
+        );
+        let rehearsal = prepare_local_receive_pack_rehearsal(
+            intent,
+            GitWriteLease {
+                owner: "owner",
+                repo: "repo",
+                branch: "main",
+                observed_tip: record.old_oid(),
+            },
+            ad.as_bytes(),
+        )
+        .unwrap();
+        let updated = store
+            .record_local_rehearsal_report(
+                &db,
+                "project",
+                record.sequence(),
+                record.revision(),
+                &rehearsal,
+                report.as_bytes(),
+            )
+            .unwrap();
+        assert_eq!(updated.status(), expected);
+        assert_eq!(
+            updated.evidence(),
+            SyncAttemptEvidence::LocalRehearsalReport
+        );
+        assert_eq!(
+            store
+                .prepare_replacement_draft(
+                    &db,
+                    "project",
+                    assoc.revision(),
+                    &remote,
+                    selected,
+                    &commit_review()
+                )
+                .is_err(),
+            expected == SyncAttemptStatus::Uncertain
+        );
+        let persisted =
+            std::fs::read_to_string(dir.path().join(".memory-sync-state.json")).unwrap();
+        assert!(!persisted.contains("local fixture rejection"));
+        assert!(!persisted.contains("bad report"));
+    }
+}
