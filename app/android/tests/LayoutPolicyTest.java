@@ -36,6 +36,7 @@ public class LayoutPolicyTest {
                 "Public Git note retrieval","Review downloaded Git note","Git note review approved","Git note import result",
                 "Import with path label","Imported notes","Read note","Note relationships","Compare copies",
                 "Choose comparison","Remove copy","Review Markdown","Review private note export",
+                "Choose vault association anchor","Review vault association","Vault association saved",
                 "Reconciliation label","Choose reconciliation copies","Local reconciliation result"};
         for(String title:privateScreens){
             if(!LayoutPolicy.secureWindow(title))throw new AssertionError("private screen unprotected: "+title);

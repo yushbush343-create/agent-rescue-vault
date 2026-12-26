@@ -32,6 +32,7 @@ final class LayoutPolicy {
             case "Import with path label": case "Imported notes": case "Read note":
             case "Note relationships": case "Compare copies": case "Choose comparison":
             case "Remove copy": case "Review Markdown": case "Review private note export":
+            case "Choose vault association anchor": case "Review vault association": case "Vault association saved":
             case "Reconciliation label": case "Choose reconciliation copies": case "Local reconciliation result":
                 return true;
             default:return false;

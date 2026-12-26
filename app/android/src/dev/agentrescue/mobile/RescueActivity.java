@@ -409,8 +409,8 @@ public final class RescueActivity extends Activity {
     // Java only schedules work and delivers a matching live-session result.
     private native byte[] nativeFetchPublicRemote(String repoOwner,String repo);
     private native void nativePublicRemoteResult(long owner,byte[] data);
-    private native String nativeFetchPublicTree(String owner,String repo,String branch,String reviewedOid);
-    private native void nativePublicTreeResult(long session,String json,int status);
+    private native String nativeFetchPublicTree(long session,long requestId,String owner,String repo,String branch,String reviewedOid);
+    private native void nativePublicTreeResult(long session,long requestId,String json,int status);
     private native boolean nativeFetchPublicNote(long session,long requestId,String owner,String repo,
             String branch,String reviewedOid,String path,String blobId);
     private native void nativePublicNoteResult(long session,long requestId,int status);
@@ -498,37 +498,37 @@ public final class RescueActivity extends Activity {
     }
 
     private void beginPublicTreeFetch(final String repoOwner,final String repo,
-            final String branch,final String reviewedOid){
+            final String branch,final String reviewedOid,final long requestId){
         final long owner=session;
         if(owner==0||isDestroyed())return;
         final Object attempt=publicTree.newAttempt();
-        if(storageWorkPending()||networkWorkPending()||!PublicTreeGate.reserveNetwork(attempt)){
-            postPublicTreeFailure(owner,attempt);
+        if(requestId<=0||storageWorkPending()||networkWorkPending()||!PublicTreeGate.reserveNetwork(attempt)){
+            postPublicTreeFailure(owner,requestId,attempt);
             return;
         }
         if(!publicTree.claim(attempt)){
             PublicTreeGate.releaseNetwork(attempt);
-            postPublicTreeFailure(owner,attempt);
+            postPublicTreeFailure(owner,requestId,attempt);
             return;
         }
         try {
-            launchPublicTreeWorker(new WeakReference<>(this),owner,attempt,repoOwner,repo,branch,reviewedOid);
+            launchPublicTreeWorker(new WeakReference<>(this),owner,requestId,attempt,repoOwner,repo,branch,reviewedOid);
         } catch(RuntimeException unavailable) {
             PublicTreeGate.releaseNetwork(attempt);
             new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
-                finishPublicTree(owner,attempt,"",2);
+                finishPublicTree(owner,requestId,attempt,"",2);
             }});
         }
     }
 
     private static void launchPublicTreeWorker(WeakReference<RescueActivity> activity,long owner,
-            Object attempt,String repoOwner,String repo,String branch,String reviewedOid){
+            long requestId,Object attempt,String repoOwner,String repo,String branch,String reviewedOid){
         new Thread(new Runnable(){public void run(){
             String json="";
             try {
                 RescueActivity live=activity.get();
                 if(live!=null&&live.publicTree.isLatest(attempt)){
-                    String response=live.nativeFetchPublicTree(repoOwner,repo,branch,reviewedOid);
+                    String response=live.nativeFetchPublicTree(owner,requestId,repoOwner,repo,branch,reviewedOid);
                     // Bound the bridge response again before posting it. Rust has
                     // already enforced byte and JSON limits before creating it.
                     json=PublicTreeGate.checkedJson(response);
@@ -541,24 +541,24 @@ public final class RescueActivity extends Activity {
             final String checked=json;
             new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
                 RescueActivity live=activity.get();
-                if(live!=null)live.finishPublicTree(owner,attempt,checked,checked.isEmpty()?2:1);
+                if(live!=null)live.finishPublicTree(owner,requestId,attempt,checked,checked.isEmpty()?2:1);
             }});
         }},"agent-rescue-public-tree").start();
     }
 
-    private void postPublicTreeFailure(long owner,Object attempt){
+    private void postPublicTreeFailure(long owner,long requestId,Object attempt){
         new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
-            if(publicTree.isLatest(attempt))reportPublicTree(owner,"",2);
+            if(publicTree.isLatest(attempt))reportPublicTree(owner,requestId,"",2);
         }});
     }
 
-    private void finishPublicTree(long owner,Object attempt,String json,int status){
-        if(publicTree.complete(attempt))reportPublicTree(owner,json,status);
+    private void finishPublicTree(long owner,long requestId,Object attempt,String json,int status){
+        if(publicTree.complete(attempt))reportPublicTree(owner,requestId,json,status);
     }
 
-    private void reportPublicTree(long owner,String json,int status){
+    private void reportPublicTree(long owner,long requestId,String json,int status){
         if(owner!=0&&session==owner&&!isDestroyed())
-            nativePublicTreeResult(owner,status==1?json:"",status==1?1:2);
+            nativePublicTreeResult(owner,requestId,status==1?json:"",status==1?1:2);
     }
 
     // Rust has invalidated its pending selection; do not deliver any late
