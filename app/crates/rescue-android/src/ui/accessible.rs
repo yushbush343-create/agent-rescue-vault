@@ -16,8 +16,13 @@ enum Screen {
     AuthReview,
     AuthEntry,
     AuthRefsResult,
+    // Shared presentation/back-navigation matches still name these states;
+    // only the opt-in authenticated transport may construct them.
+    #[cfg_attr(not(feature = "authenticated-git"), allow(dead_code))]
     AuthTreeResult,
+    #[cfg_attr(not(feature = "authenticated-git"), allow(dead_code))]
     AuthNoteReview,
+    #[cfg_attr(not(feature = "authenticated-git"), allow(dead_code))]
     AuthNoteReviewed,
     Notes,
     GitSnapshot,
