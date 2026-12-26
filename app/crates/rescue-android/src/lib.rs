@@ -3,6 +3,9 @@
 #[cfg(any(test, target_os = "android"))]
 mod ui;
 
+#[cfg(feature = "authenticated-git")]
+pub mod credential_read;
+
 pub fn state_schema_version() -> u32 {
     rescue_core::SCHEMA_VERSION
 }

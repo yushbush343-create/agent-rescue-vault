@@ -11,6 +11,10 @@ crate-type = ["cdylib", "rlib"]
 rescue-core = { path = "../rescue-core", features = ["remote-https"] }
 serde.workspace = true
 serde_json.workspace = true
+zeroize = { version = "=1.9.2", optional = true }
+
+[features]
+authenticated-git = ["rescue-core/authenticated-git", "dep:zeroize"]
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6", features = ["native-activity"] }
