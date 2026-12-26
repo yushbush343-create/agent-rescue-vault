@@ -27,8 +27,10 @@ deltas, individual object IDs, the wanted tip, or paths.
 `delta-response.bin` is a second whole-history Git 2.56.1 upload-pack response:
 two commits, two trees, an empty blob, a normal blob and one ref-delta blob.
 `git index-pack --strict` and `git verify-pack -v` accepted the extracted pack
-with one delta chain of length one. The current decoder explicitly rejects that
-pack, since delta application and expanded result budgets are not supported yet.
+with one delta chain of length one. Wave 3 also checks an OFS-delta response
+from the same repository, `ofs-delta-response.bin`, with Git-requested
+`ofs-delta` capability instead of the default ref-delta. Both decoded outputs
+must match the known Git object IDs and the two actual note versions.
 
 Regenerate in a different empty scratch repository:
 ```sh
@@ -47,6 +49,7 @@ GIT_AUTHOR_DATE=2020-01-01T00:01:00Z GIT_COMMITTER_DATE=2020-01-01T00:01:00Z \
 oid=$(git rev-parse HEAD)
 printf '%s\n' "$oid" >delta-oid.txt
 printf '0032want %s\n00000009done\n' "$oid" | git upload-pack --stateless-rpc . >delta-response.bin
+printf '003cwant %s ofs-delta\n00000009done\n' "$oid" | git upload-pack --stateless-rpc . >ofs-delta-response.bin
 ```
 
 ## Decoder provenance and constraints
@@ -56,5 +59,9 @@ an Android platform zlib. Existing Gitoxide gix-hash computes SHA1 object IDs.
 This uses library APIs, not transplanted Git code. The decoder validates exact
 non-delta compression boundaries, declared sizes and object count with bounded
 allocations, and requires the computed wanted object ID to identify a commit.
+Wave 3 adds in-pack REF/OFS-delta resolution with explicit 16-link depth and
+32 MiB work limits, checked variable-length integers, source and result bounds,
+and independently capped 8 MiB reconstructed output. Missing/cyclic/thin bases,
+duplicate IDs, malformed commands and mismatched lengths fail closed.
 It does not parse commit/tree/tag payload semantics, validate reachable graph
 closure, authorize content, or perform filesystem extraction/checkout.

@@ -156,7 +156,7 @@ fn checksum_valid_malformed_objects_fail_closed() {
 }
 
 #[test]
-fn real_git_delta_pack_is_explicitly_unsupported() {
+fn real_git_ref_and_ofs_delta_packs_match_git_objects() {
     let mut refs = parse_advertisement(AD).unwrap();
     refs.branches.insert(
         "main".into(),
@@ -165,18 +165,33 @@ fn real_git_delta_pack_is_explicitly_unsupported() {
             .into(),
     );
     let request = prepare_branch_fetch(&refs, "main").unwrap();
-    let envelope = verify_fetch_envelope(
-        &request,
-        include_bytes!("fixtures/upload-pack/delta-response.bin"),
-    )
-    .unwrap();
-    assert_eq!(envelope.declared_object_count(), 7);
-    assert_eq!(
-        decode_fetch_pack(&request, &envelope)
-            .unwrap_err()
-            .to_string(),
-        "Git delta object unsupported"
-    );
+    for response in [
+        include_bytes!("fixtures/upload-pack/delta-response.bin").as_slice(),
+        include_bytes!("fixtures/upload-pack/ofs-delta-response.bin").as_slice(),
+    ] {
+        let envelope = verify_fetch_envelope(&request, response).unwrap();
+        assert_eq!(envelope.declared_object_count(), 7);
+        let decoded = decode_fetch_pack(&request, &envelope).unwrap();
+        assert_eq!(decoded.object_count(), 7);
+        let old: String = (0..700)
+            .map(|i| format!("Test line {i:04} shared material and content for fixture object\n"))
+            .collect();
+        let changed = old.replace("Test line 0345", "Changed line 0345");
+        assert_eq!(
+            decoded
+                .get("939849c6824a6d90f31d028dee44a7ed83b92860")
+                .unwrap()
+                .as_bytes(),
+            old.as_bytes()
+        );
+        assert_eq!(
+            decoded
+                .get("2abffc01a5616d5ec92942fa337162c797d2a189")
+                .unwrap()
+                .as_bytes(),
+            changed.as_bytes()
+        );
+    }
 }
 
 fn packed_blob(content: &[u8], declared_len: usize) -> Vec<u8> {
@@ -273,5 +288,205 @@ fn compressed_bomb_and_inflated_sum_limits() {
             .unwrap_err()
             .to_string(),
         "Git pack inflated bytes exceed limit"
+    );
+}
+
+fn blob_oid(content: &[u8]) -> String {
+    let mut hasher = gix_hash::hasher(gix_hash::Kind::Sha1);
+    hasher.update(format!("blob {}\0", content.len()).as_bytes());
+    hasher.update(content);
+    hasher.try_finalize().unwrap().to_string()
+}
+
+fn ref_delta(base: &str, program: &[u8]) -> Vec<u8> {
+    let mut entry = packed_blob(program, program.len());
+    entry[0] = (entry[0] & 0x8f) | 0x70;
+    let header_len = entry.iter().position(|b| b & 0x80 == 0).unwrap() + 1;
+    let oid = gix_hash::ObjectId::from_hex(base.as_bytes()).unwrap();
+    entry.splice(header_len..header_len, oid.as_slice().iter().copied());
+    entry
+}
+
+fn delta_varint(mut n: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let byte = (n & 0x7f) as u8;
+        n >>= 7;
+        out.push(byte | if n != 0 { 0x80 } else { 0 });
+        if n == 0 {
+            break;
+        }
+    }
+    out
+}
+
+fn delta_insert(source_len: usize, output: &[u8]) -> Vec<u8> {
+    assert!(!output.is_empty() && output.len() < 128);
+    let mut p = delta_varint(source_len);
+    p.extend(delta_varint(output.len()));
+    p.push(output.len() as u8);
+    p.extend(output);
+    p
+}
+
+#[test]
+fn resolves_forward_ref_delta_chains_and_mixed_copy_insert() {
+    let request = prepare_branch_fetch(&parse_advertisement(AD).unwrap(), "main").unwrap();
+    let base = blob_oid(b"fixture note\n");
+    let first = b"fixture NEW\n";
+    // Copy first 8 bytes at offset 0 and insert four; source length 13.
+    let p = [13, 12, 0x90, 8, 4, b'N', b'E', b'W', b'\n'];
+    let d1 = ref_delta(&base, &p);
+    let d2 = ref_delta(&blob_oid(first), &delta_insert(first.len(), b"second"));
+    // Dependency is later in the pack; no external object lookup.
+    let response = response_with_blobs(&[d2, d1]);
+    let envelope = verify_fetch_envelope(&request, &response).unwrap();
+    let decoded = decode_fetch_pack(&request, &envelope).unwrap();
+    assert_eq!(decoded.get(&blob_oid(first)).unwrap().as_bytes(), first);
+    assert_eq!(
+        decoded.get(&blob_oid(b"second")).unwrap().as_bytes(),
+        b"second"
+    );
+}
+
+#[test]
+fn malformed_delta_program_missing_and_nonentry_bases_are_rejected() {
+    let request = prepare_branch_fetch(&parse_advertisement(AD).unwrap(), "main").unwrap();
+    let base = blob_oid(b"fixture note\n");
+    let programs: &[&[u8]] = &[
+        &[12, 1, 1, b'a'],                   // source mismatch
+        &[13, 2, 1, b'a'],                   // result mismatch
+        &[13, 1, 0],                         // reserved opcode
+        &[13, 1, 1],                         // truncated insert
+        &[13, 1, 0x91],                      // truncated copy parameters
+        &[13, 1, 0x91, 13, 1],               // copy outside base
+        &[13, 1, 0x90, 2],                   // copy beyond result
+        &[13, 1, 1, b'a', 1, b'b'],          // trailing extra result
+        &[0x8d, 0, 1, 1, b'a'],              // overlong source size
+        &[13, 0xff, 0xff, 0xff, 0xff, 0x7f], // oversize result
+    ];
+    let mut entries: Vec<_> = programs.iter().map(|p| ref_delta(&base, p)).collect();
+    entries.push(ref_delta(&"11".repeat(20), &delta_insert(13, b"a"))); // absent base
+    // A second valid size (5) and an OFS distance of one byte points inside
+    // the previous compressed entry, not to a true pack entry.
+    let mut ofs = packed_blob(&[13, 2, 2, b'a', b'b'], 5);
+    ofs[0] = (ofs[0] & 0x8f) | 0x60;
+    ofs.insert(1, 1);
+    entries.push(ofs);
+    for entry in entries {
+        let response = response_with_blobs(&[entry]);
+        let envelope = verify_fetch_envelope(&request, &response).unwrap();
+        assert!(decode_fetch_pack(&request, &envelope).is_err());
+    }
+}
+
+#[test]
+fn delta_chain_depth_and_repeated_base_work_are_bounded() {
+    use rescue_core::git_fetch::MAX_OBJECT_BYTES;
+    let request = prepare_branch_fetch(&parse_advertisement(AD).unwrap(), "main").unwrap();
+    let mut base = b"fixture note\n".to_vec();
+    let mut entries = Vec::new();
+    for i in 0..40u8 {
+        let output = [i];
+        entries.push(ref_delta(
+            &blob_oid(&base),
+            &delta_insert(base.len(), &output),
+        ));
+        base = output.to_vec();
+    }
+    entries.reverse();
+    let response = response_with_blobs(&entries);
+    let envelope = verify_fetch_envelope(&request, &response).unwrap();
+    assert!(
+        decode_fetch_pack(&request, &envelope)
+            .unwrap_err()
+            .to_string()
+            .contains("delta depth")
+    );
+
+    let huge_base = vec![b'X'; MAX_OBJECT_BYTES];
+    let oid = blob_oid(&huge_base);
+    let mut entries = vec![packed_blob(&huge_base, huge_base.len())];
+    for i in 0..40u8 {
+        entries.push(ref_delta(&oid, &delta_insert(huge_base.len(), &[i])));
+    }
+    let response = response_with_blobs(&entries);
+    let envelope = verify_fetch_envelope(&request, &response).unwrap();
+    assert!(
+        decode_fetch_pack(&request, &envelope)
+            .unwrap_err()
+            .to_string()
+            .contains("delta work")
+    );
+}
+
+#[test]
+fn implicit_copy_size_and_delta_reconstruction_budget() {
+    use rescue_core::git_fetch::MAX_OBJECT_BYTES;
+    let request = prepare_branch_fetch(&parse_advertisement(AD).unwrap(), "main").unwrap();
+    let source = vec![b'B'; MAX_OBJECT_BYTES];
+    let oid = blob_oid(&source);
+    let base = packed_blob(&source, source.len());
+
+    // A copy opcode with no explicit length means 65536 bytes. Offset 65536
+    // is encoded using only the third little-endian offset byte.
+    let mut program = delta_varint(source.len());
+    program.extend(delta_varint(65536));
+    program.extend([0x84, 1]);
+    let response = response_with_blobs(&[base.clone(), ref_delta(&oid, &program)]);
+    let envelope = verify_fetch_envelope(&request, &response).unwrap();
+    let decoded = decode_fetch_pack(&request, &envelope).unwrap();
+    let expected = &source[65536..131072];
+    assert_eq!(
+        decoded.get(&blob_oid(expected)).unwrap().as_bytes(),
+        expected
+    );
+
+    // The programs are tiny, but each reconstructs a distinct 2 MiB blob.
+    // The independent output budget must reject this before allocating the
+    // final oversized result even though the inflated input budget is legal.
+    let mut entries = vec![base];
+    for i in 0..4 {
+        let mut program = delta_varint(source.len());
+        program.extend(delta_varint(MAX_OBJECT_BYTES));
+        program.extend([0xf0, 0xff, 0xff, 0x1f, 1, i]); // copy 2 MiB - 1, insert 1
+        entries.push(ref_delta(&oid, &program));
+    }
+    let response = response_with_blobs(&entries);
+    let envelope = verify_fetch_envelope(&request, &response).unwrap();
+    assert_eq!(
+        decode_fetch_pack(&request, &envelope)
+            .unwrap_err()
+            .to_string(),
+        "Git pack reconstructed bytes exceed limit"
+    );
+}
+
+#[test]
+fn invalid_ofs_distance_and_missing_ref_chains_fail_closed() {
+    let request = prepare_branch_fetch(&parse_advertisement(AD).unwrap(), "main").unwrap();
+    let data = &[13, 1, 1, b'a'];
+    let mut entries = Vec::new();
+    for bad_offset in [vec![0], vec![0xff; 12], vec![0x81, 0x7f]] {
+        let mut ofs = packed_blob(data, data.len());
+        ofs[0] = (ofs[0] & 0x8f) | 0x60;
+        ofs.splice(1..1, bad_offset);
+        entries.push(ofs);
+    }
+    for entry in entries {
+        let response = response_with_blobs(&[entry]);
+        let envelope = verify_fetch_envelope(&request, &response).unwrap();
+        assert!(decode_fetch_pack(&request, &envelope).is_err());
+    }
+    let response = response_with_blobs(&[
+        ref_delta(&"a1".repeat(20), &delta_insert(1, b"b")),
+        ref_delta(&"b2".repeat(20), &delta_insert(1, b"a")),
+    ]);
+    let envelope = verify_fetch_envelope(&request, &response).unwrap();
+    assert_eq!(
+        decode_fetch_pack(&request, &envelope)
+            .unwrap_err()
+            .to_string(),
+        "Git delta base missing or cyclic"
     );
 }

@@ -257,3 +257,30 @@ fn structurally_valid_modified_receipt_detects_checksum_mismatch() {
     );
     assert_eq!(std::fs::read(&path).unwrap(), tampered);
 }
+
+#[test]
+fn android_separate_state_root_uses_authoritative_database() {
+    let (dir, project, note) = fixture();
+    let state_root = dir.path().join("state");
+    let db = DatabaseStore::new(&state_root);
+    let mut state = Project::new("proj", project.title()).unwrap();
+    state.add_task("task", "Private Task Title").unwrap();
+    state
+        .register_agent(
+            "agent",
+            "Private Name",
+            AgentRole::Developer,
+            AgentKind::Simulated,
+        )
+        .unwrap();
+    state.assign("task", "agent").unwrap();
+    let state = db.save(&state, None).unwrap();
+    let library = MemoryLibrary::new(dir.path());
+    let preview = ContextPreview::prepare(&state, &library, "task", "agent", &[note]).unwrap();
+    let receipts = ContextReceiptStore::new(dir.path());
+    let (_, receipt) = receipts
+        .confirm_and_record_with_database(&preview, preview.digest(), &db)
+        .unwrap();
+    assert_eq!(receipt.project_revision(), state.revision());
+    assert_eq!(receipts.list_for_task("proj", "task").unwrap().len(), 1);
+}

@@ -380,3 +380,26 @@ Six specialists integrated after QA24 remote main 913835a.
 - Integrated 238 Rust tests passed, 134 JVM policy tests from unchanged policy
   helpers, Java API35 compilation, host Clippy and formatting passed.
   Wave1 ARM64 Clippy passed; new architecture/device acceptance remains open.
+
+## QA25 development — swarm wave 3/7
+- Bounded REF/OFS delta decoding validates canonical Git IDs and wanted tip,
+  rejects missing external bases, bombs, malformed copy ranges, cycles/depth
+  and work quota violations. Real Git fixtures accepted by Git itself.
+- Actual read-only Rust CLI upload-pack fetch of the public main tip
+  913835a5a568e56be0077b1a9579ba66b9fcdbc9 succeeded through configured HTTPS
+  proxy and decoded 729 Git objects. Earlier non-delta-only decoder correctly
+  refused the same advertised pack. No remote/local repository modification.
+- Dedicated wanted commit/tree snapshot validator with safe relative Markdown
+  path metadata, mode/order/duplicate/closure and expansion safeguards.
+  It does not verify parent history or extract files.
+- Android read-only SAF folder picker and one-shot worker integrated with
+  reviewed provider-relative exact copy, cancellation, session checks,
+  secure preview and explicit consuming approval. No broad or persistent
+  URI permission or raw provider ID storage. Provider/device behavior untested.
+- Local context approval now records metadata-only durable receipts, including
+  task history; split Android state/library roots supported. Security audit
+  reproduced cross-library preview replay with identical note/project data;
+  private canonical root identity is now bound to preview and confirmation.
+- Integrated 263 Rust tests passed, 173 JVM policy cases, API35 Java compile,
+  host Clippy and fmt all passed. No physical device runtime or authenticated
+  push/sync claim. Wave2 ARM64 Clippy also passed.

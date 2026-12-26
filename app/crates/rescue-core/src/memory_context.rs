@@ -2,7 +2,9 @@
 //! Imported Markdown is untrusted data, not instructions. No transport, storage,
 //! logging, secret detection, link traversal, or automatic sharing is performed.
 use crate::{
-    Project, RescueError, Result, TaskState, agents::AgentKind, memory_library::MemoryLibrary,
+    Project, RescueError, Result, TaskState,
+    agents::AgentKind,
+    memory_library::{ContextLibraryIdentity, MemoryLibrary},
 };
 use serde::Serialize;
 
@@ -39,6 +41,7 @@ pub struct ContextPreview {
     recipient_id: String,
     note_ids: Vec<u64>,
     project_snapshot: blake3::Hash,
+    library_identity: ContextLibraryIdentity,
     document: String,
     digest: String,
 }
@@ -96,8 +99,8 @@ impl ContextPreview {
         // Bind all project state privately, including unsaved changes. Snapshot
         // hash is not included in the document and is never logged.
         let project_snapshot = blake3::hash(&crate::encode_project(project)?);
-        let notes = library
-            .context_notes(project.id(), &ids)?
+        let (library_identity, notes) = library.context_notes(project.id(), &ids)?;
+        let notes = notes
             .into_iter()
             .map(|note| ContextNote {
                 id: note.id,
@@ -127,6 +130,7 @@ impl ContextPreview {
             recipient_id: recipient_id.to_owned(),
             note_ids: ids,
             project_snapshot,
+            library_identity,
             document,
             digest,
         })
@@ -172,7 +176,10 @@ impl ContextPreview {
             &self.recipient_id,
             &self.note_ids,
         )?;
-        if self.project_snapshot != fresh.project_snapshot || self.document != fresh.document {
+        if self.project_snapshot != fresh.project_snapshot
+            || self.library_identity != fresh.library_identity
+            || self.document != fresh.document
+        {
             return Err(RescueError::Invalid("context changed; review again"));
         }
         Ok(LocalContextPackage(fresh.document))

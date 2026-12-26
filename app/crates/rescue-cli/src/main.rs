@@ -2,7 +2,7 @@ use rescue_core::memory_export::{render_task_history, write_new_markdown};
 use rescue_core::{Project, TaskState, database::DatabaseStore as Store};
 use std::path::{Path, PathBuf};
 fn usage() -> &'static str {
-    "usage: rescue-cli <store-dir> <projects | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | check-public-remote OWNER REPO | reconcile-note VAULT_ID NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE> (each reconciliation SOURCE: absent or file:PATH; Unix only)"
+    "usage: rescue-cli <store-dir> <projects | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | check-public-remote OWNER REPO | inspect-public-pack OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-response RESPONSE_FILE REVIEWED_SHA1 | reconcile-note VAULT_ID NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE> (each reconciliation SOURCE: absent or file:PATH; Unix only)"
 }
 /// Read only a caller-selected regular snapshot. Missing or inaccessible
 /// files are errors, never evidence of a deleted note. The input is not
@@ -10,11 +10,6 @@ fn usage() -> &'static str {
 #[cfg(unix)]
 fn note_source(source: &str) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
     use rescue_core::note_reconciliation::MAX_RECONCILIATION_NOTE_BYTES as MAX;
-    use std::{
-        fs,
-        io::Read,
-        os::unix::fs::{MetadataExt, OpenOptionsExt},
-    };
     if source == "absent" {
         return Ok(None);
     }
@@ -22,11 +17,21 @@ fn note_source(source: &str) -> Result<Option<Vec<u8>>, Box<dyn std::error::Erro
         .strip_prefix("file:")
         .filter(|p| !p.is_empty())
         .ok_or("note source must be absent or file:PATH")?;
+    Ok(Some(read_regular_snapshot(path, MAX)?))
+}
+
+#[cfg(unix)]
+fn read_regular_snapshot(path: &str, max: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    use std::{
+        fs,
+        io::Read,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
     // Check before opening to avoid touching a known device, socket or pipe.
     // The descriptor checks below are still required after a path race.
     let selected = fs::symlink_metadata(path)?;
     if !selected.is_file() {
-        return Err("note snapshot must be a regular file, not a symlink".into());
+        return Err("snapshot must be a regular file, not a symlink".into());
     }
     let file = fs::OpenOptions::new()
         .read(true)
@@ -34,16 +39,16 @@ fn note_source(source: &str) -> Result<Option<Vec<u8>>, Box<dyn std::error::Erro
         .open(path)?;
     let before = file.metadata()?;
     if !before.is_file()
-        || before.len() > MAX as u64
+        || before.len() > max as u64
         || selected.dev() != before.dev()
         || selected.ino() != before.ino()
     {
-        return Err("note snapshot must be a bounded regular file".into());
+        return Err("snapshot must be a bounded regular file".into());
     }
     let mut bytes = Vec::new();
-    (&file).take(MAX as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > MAX {
-        return Err("note snapshot exceeds byte quota".into());
+    (&file).take(max as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        return Err("snapshot exceeds byte quota".into());
     }
     let after = file.metadata()?;
     // Detect ordinary concurrent writes/truncation; this is not a file-system
@@ -55,14 +60,33 @@ fn note_source(source: &str) -> Result<Option<Vec<u8>>, Box<dyn std::error::Erro
         || after.ctime() != before.ctime()
         || after.ctime_nsec() != before.ctime_nsec()
     {
-        return Err("note snapshot changed while reading; select stable copies".into());
+        return Err("snapshot changed while reading; select stable copies".into());
     }
-    Ok(Some(bytes))
+    Ok(bytes)
 }
 
 #[cfg(not(unix))]
 fn note_source(_source: &str) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
     Err("safe note snapshot reads are supported on Unix only".into())
+}
+
+#[cfg(not(unix))]
+fn read_regular_snapshot(_path: &str, _max: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    Err("safe snapshot reads are supported on Unix only".into())
+}
+
+/// Print metadata only after both outer-envelope and object validation succeed.
+/// The selected commit object's computed ID is verified; reachable graph
+/// completeness and checkout safety are deliberately not asserted.
+fn print_pack_summary(
+    request: &rescue_core::git_fetch::BranchFetchRequest,
+    envelope: &rescue_core::git_fetch::PackEnvelope<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let pack = rescue_core::git_fetch::decode_fetch_pack(request, envelope)?;
+    println!("Read-only Git pack inspection (not verified graph closure or checkout safety)");
+    println!("Decoded objects: {}", pack.object_count());
+    println!("Selected commit object: {}", pack.wanted_commit());
+    Ok(())
 }
 
 fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -113,6 +137,34 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 "Read-only selected note snapshots (not live Git status or verified ancestry)"
             );
             println!("{:?}", result.kind());
+            return Ok(());
+        }
+        ("inspect-public-pack", [owner, repo, branch, reviewed_oid]) => {
+            let response = rescue_core::git_fetch_transport::fetch_public_pack(
+                owner,
+                repo,
+                branch,
+                reviewed_oid,
+            )?;
+            print_pack_summary(response.request(), &response.envelope()?)?;
+            return Ok(());
+        }
+        ("inspect-pack-response", [response_file, reviewed_oid]) => {
+            use rescue_core::{
+                git_fetch::{MAX_PACK_BYTES, prepare_branch_fetch, verify_fetch_envelope},
+                git_remote::RemoteRefs,
+            };
+            // This is an offline selected-tip expectation, not an advertisement,
+            // remote fetch or independently verified authorization.
+            let refs = RemoteRefs {
+                head: None,
+                default_branch: None,
+                branches: [("selected".to_string(), reviewed_oid.clone())].into(),
+            };
+            let request = prepare_branch_fetch(&refs, "selected")?;
+            let bytes = read_regular_snapshot(response_file, MAX_PACK_BYTES + 8)?;
+            let envelope = verify_fetch_envelope(&request, &bytes)?;
+            print_pack_summary(&request, &envelope)?;
             return Ok(());
         }
         ("check-public-remote", [owner, repo]) => {

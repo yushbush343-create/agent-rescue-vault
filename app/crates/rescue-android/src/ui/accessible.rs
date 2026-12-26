@@ -15,6 +15,9 @@ enum Screen {
     GitSnapshot,
     RemoteRefs,
     ImportPath,
+    VaultSourcePath,
+    VaultSourceWaiting,
+    VaultSourceReview,
     Note,
     Relationships,
     ComparePicker,
@@ -24,6 +27,7 @@ enum Screen {
     ContextSelect,
     ContextReview,
     ContextApproved,
+    ContextHistory,
     Recovery,
     Dependencies,
     Assignment,
@@ -62,6 +66,10 @@ enum Command {
     ReturnFromLinkedNote,
     BeginImport,
     BeginImportPath,
+    BeginVaultSource,
+    CancelVaultSource,
+    VaultReviewPage(usize),
+    ApproveVaultSource,
     BeginGitIndex(rescue_core::git_index::ObjectFormat),
     GitPage(usize),
     CheckRemote,
@@ -79,6 +87,8 @@ enum Command {
     PrepareContext,
     ContextReviewPage(usize),
     ApproveContext,
+    OpenContextHistory,
+    ContextHistoryPage(usize),
     BeginExport,
     OpenRecoveryTask(String),
     RecoveryPage(usize),
@@ -213,6 +223,12 @@ impl Presentation {
 }
 
 // Session-only selection and exact JSON review. No package survives approval.
+struct LocalVaultReview {
+    review: rescue_core::memory_library::ProviderImportReview,
+    ranges: Vec<std::ops::Range<usize>>,
+    viewed: Vec<bool>,
+    page: usize,
+}
 struct LocalContextReview {
     project_id: String,
     project_name: String,
@@ -322,6 +338,8 @@ struct Controller {
     notes_error: bool,
     import_pending: bool,
     import_source_path: Option<String>,
+    vault_pending: Option<String>,
+    vault_review: Option<LocalVaultReview>,
     git_pending: Option<rescue_core::git_index::ObjectFormat>,
     // A discarded result still occupies its worker slot until completion.
     // This prevents retries from racing a late callback or multiplying reads.
@@ -339,6 +357,9 @@ struct Controller {
     history_page: usize,
     export_preview: Option<rescue_core::memory_export::HistoryExportPreview>,
     context_review: Option<LocalContextReview>,
+    context_approval_sequence: Option<u64>,
+    context_receipts: Vec<rescue_core::memory_context_receipt::ContextPreparationReceipt>,
+    context_history_page: usize,
     // 0 idle, 1 awaiting picker, 2 exact bytes issued to platform.
     export_stage: u8,
     export_notice: String,
@@ -396,6 +417,8 @@ impl Controller {
             notes_error: false,
             import_pending: false,
             import_source_path: None,
+            vault_pending: None,
+            vault_review: None,
             git_pending: None,
             git_abandoned: false,
             git_report: None,
@@ -411,6 +434,9 @@ impl Controller {
             history_page: 0,
             export_preview: None,
             context_review: None,
+            context_approval_sequence: None,
+            context_receipts: vec![],
+            context_history_page: 0,
             export_stage: 0,
             export_notice: String::new(),
         };
@@ -436,7 +462,8 @@ impl Controller {
         let cmd = match self.screen {
             Screen::Projects => return false,
             Screen::Memory => Command::Action(Action::Navigate(Route::Dashboard)),
-            Screen::ImportPath => Command::Screen(Screen::Notes),
+            Screen::ImportPath | Screen::VaultSourcePath => Command::Screen(Screen::Notes),
+            Screen::VaultSourceWaiting | Screen::VaultSourceReview => Command::CancelVaultSource,
             Screen::RemoteRefs => {
                 if self.remote_pending.is_some() {
                     Command::DiscardRead
@@ -474,9 +501,10 @@ impl Controller {
                 }
                 Command::Screen(Screen::Memory)
             }
-            Screen::ContextSelect | Screen::ContextReview | Screen::ContextApproved => {
-                Command::Screen(Screen::Main)
-            }
+            Screen::ContextSelect
+            | Screen::ContextReview
+            | Screen::ContextApproved
+            | Screen::ContextHistory => Command::Screen(Screen::Main),
             Screen::Recovery => Command::Action(Action::Navigate(Route::Dashboard)),
             Screen::NewProject => Command::Screen(Screen::Projects),
             Screen::Dependencies | Screen::Assignment | Screen::Handoff => {
@@ -536,6 +564,19 @@ impl Controller {
         }
         if screen == Screen::CheckpointSummary {
             self.checkpoint_summary.clear();
+        }
+        if screen != Screen::VaultSourceReview {
+            self.vault_review = None;
+        }
+        if screen != Screen::VaultSourceWaiting {
+            self.vault_pending = None;
+        }
+        if screen != Screen::ContextApproved {
+            self.context_approval_sequence = None;
+        }
+        if screen != Screen::ContextHistory {
+            self.context_receipts.clear();
+            self.context_history_page = 0;
         }
         if !matches!(screen, Screen::ContextSelect | Screen::ContextReview) {
             self.context_review = None;
@@ -613,6 +654,7 @@ impl Controller {
     fn execute(&mut self, cmd: Command, input: String) {
         if self.export_stage != 0
             || self.import_pending
+            || (self.vault_pending.is_some() && !matches!(cmd, Command::CancelVaultSource))
             || (!matches!(cmd, Command::DiscardRead)
                 && ((self.git_pending.is_some() && !self.git_abandoned)
                     || (self.remote_pending.is_some() && !self.remote_abandoned)))
@@ -624,7 +666,10 @@ impl Controller {
         if self.git_pending.is_some()
             && matches!(
                 cmd,
-                Command::BeginImport | Command::BeginImportPath | Command::BeginExport
+                Command::BeginImport
+                    | Command::BeginImportPath
+                    | Command::BeginVaultSource
+                    | Command::BeginExport
             )
         {
             self.error = "Previous document read still finishing; retry when it finishes.".into();
@@ -650,6 +695,7 @@ impl Controller {
             self.screen,
             Screen::RemoteRefs
                 | Screen::ImportPath
+                | Screen::VaultSourcePath
                 | Screen::NewProject
                 | Screen::NewTask
                 | Screen::NewAgent
@@ -822,6 +868,53 @@ impl Controller {
         }
         self.refresh_notes();
     }
+    // Only the trusted active SAF callback supplies provider identity. The
+    // human-entered path is a requested lookup, never provider evidence.
+    fn finish_vault_source(
+        &mut self,
+        authority: &str,
+        root_id: &str,
+        document_id: &str,
+        path: &str,
+        markdown: &str,
+        status: i32,
+    ) {
+        if self.screen != Screen::VaultSourceWaiting {
+            return;
+        }
+        let Some(requested_path) = self.vault_pending.take() else {
+            return;
+        };
+        if status == 1
+            && path == requested_path
+            && let Ok(review) = self.memory_library().prepare_provider_import(
+                authority,
+                root_id,
+                document_id,
+                path,
+                markdown.as_bytes(),
+            )
+        {
+            let ranges = context_page_ranges(review.markdown());
+            let mut viewed = vec![false; ranges.len()];
+            viewed[0] = true;
+            self.vault_review = Some(LocalVaultReview {
+                review,
+                ranges,
+                viewed,
+                page: 0,
+            });
+            self.choose_screen(Screen::VaultSourceReview);
+            return;
+        }
+        self.choose_screen(Screen::Notes);
+        self.notes_notice = if status == 0 {
+            "Vault selection cancelled; no note imported.".into()
+        } else {
+            "Could not verify and read the selected vault-relative note; no note imported.".into()
+        };
+    }
+
     // Page by Unicode scalar values; never split encoded text or interpret Markdown.
     fn note_page_text(body: &str, page: usize) -> (String, usize) {
         let count = body.chars().count();
@@ -1031,19 +1124,55 @@ impl Controller {
                             .ok_or(rescue_core::RescueError::Invalid(
                                 "context review unavailable",
                             ))?;
-                    // Exact local artifact is deliberately dropped, never stored or delivered.
-                    preview
-                        .confirm(&project, &self.memory_library(), preview.digest())
-                        .map(drop)
+                    if project.id() != review.project_id {
+                        return Err(rescue_core::RescueError::Invalid("project changed"));
+                    }
+                    // Persist metadata only, drop the body immediately. The receipt
+                    // store loads the authoritative separate Android DB itself.
+                    let (package, receipt) =
+                        rescue_core::memory_context_receipt::ContextReceiptStore::new(&self.root)
+                            .confirm_and_record_with_database(
+                            preview,
+                            preview.digest(),
+                            self.store()?,
+                        )?;
+                    drop(package);
+                    Ok(receipt.sequence())
                 })();
-                if result.is_err() {
-                    self.ui.refresh();
-                    self.choose_screen(Screen::Main);
-                    return Err(rescue_core::RescueError::Invalid(
-                        "context changed or unavailable; open a new review",
-                    ));
-                }
+                let sequence = match result {
+                    Ok(sequence) => sequence,
+                    Err(_) => {
+                        self.ui.refresh();
+                        self.choose_screen(Screen::Main);
+                        return Err(rescue_core::RescueError::Invalid(
+                            "context preparation not confirmed; check history and open a new review",
+                        ));
+                    }
+                };
+                self.context_approval_sequence = Some(sequence);
                 self.choose_screen(Screen::ContextApproved);
+            }
+            Command::OpenContextHistory => {
+                if self.screen != Screen::Main
+                    || !matches!(self.ui.route, Route::Detail | Route::EditTitle)
+                {
+                    return Err(rescue_core::RescueError::Invalid("open task details first"));
+                }
+                let task = self
+                    .ui
+                    .current_task()
+                    .ok_or(rescue_core::RescueError::Invalid("task unavailable"))?;
+                self.context_receipts =
+                    rescue_core::memory_context_receipt::ContextReceiptStore::new(&self.root)
+                        .list_for_task(self.project()?.id(), task.id())?;
+                self.context_history_page = 0;
+                self.choose_screen(Screen::ContextHistory);
+            }
+            Command::ContextHistoryPage(page) => {
+                if self.screen == Screen::ContextHistory {
+                    self.context_history_page =
+                        page.min(self.context_receipts.len().div_ceil(6).max(1) - 1);
+                }
             }
             Command::SearchNotes => {
                 if self.screen != Screen::Notes {
@@ -1324,6 +1453,73 @@ impl Controller {
                             .map_or(0, |r| r.conflicts.len().div_ceil(6).saturating_sub(1)),
                     );
                 }
+            }
+            Command::BeginVaultSource => {
+                if self.screen != Screen::VaultSourcePath || self.vault_pending.is_some() {
+                    return Err(rescue_core::RescueError::Invalid("vault selection closed"));
+                }
+                rescue_core::memory_library::validate_source_path(&self.draft)?;
+                if self.draft.split('/').count() > 16 {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "vault path has too many segments",
+                    ));
+                }
+                self.vault_pending = Some(std::mem::take(&mut self.draft));
+                self.choose_screen(Screen::VaultSourceWaiting);
+                self.notes_notice.clear();
+            }
+            Command::CancelVaultSource => {
+                if !matches!(
+                    self.screen,
+                    Screen::VaultSourceWaiting | Screen::VaultSourceReview
+                ) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "no vault review to cancel",
+                    ));
+                }
+                self.choose_screen(Screen::Notes);
+                self.notes_notice = "Vault review discarded; no note imported.".into();
+            }
+            Command::VaultReviewPage(page) => {
+                if self.screen == Screen::VaultSourceReview
+                    && let Some(r) = self.vault_review.as_mut()
+                    && page < r.ranges.len()
+                    && page.abs_diff(r.page) == 1
+                {
+                    r.page = page;
+                    r.viewed[page] = true;
+                }
+            }
+            Command::ApproveVaultSource => {
+                if self.screen != Screen::VaultSourceReview {
+                    return Err(rescue_core::RescueError::Invalid("vault review closed"));
+                }
+                let read = self
+                    .vault_review
+                    .as_ref()
+                    .ok_or(rescue_core::RescueError::Invalid(
+                        "vault review unavailable",
+                    ))?;
+                if read.viewed.is_empty() || !read.viewed.iter().all(|v| *v) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "view every page before importing",
+                    ));
+                }
+                let review = self.vault_review.take().unwrap().review;
+                let result = self.memory_library().commit_provider_import(review);
+                self.notes_query.clear();
+                self.notes_page = 0;
+                self.choose_screen(Screen::Notes);
+                self.notes_notice = match result {
+                    Ok((_, true)) => {
+                        "Reviewed provider-relative copy saved privately. No live vault sync."
+                            .into()
+                    }
+                    Ok((_, false)) => {
+                        "This reviewed provider-relative copy is already stored.".into()
+                    }
+                    Err(_) => "Import not confirmed; check copied notes before retrying.".into(),
+                };
             }
             Command::BeginImportPath => {
                 if self.screen != Screen::ImportPath {
@@ -1716,7 +1912,12 @@ impl Controller {
             Command::Screen(screen) => {
                 if matches!(
                     screen,
-                    Screen::ContextSelect | Screen::ContextReview | Screen::ContextApproved
+                    Screen::ContextSelect
+                        | Screen::ContextReview
+                        | Screen::ContextApproved
+                        | Screen::ContextHistory
+                        | Screen::VaultSourceWaiting
+                        | Screen::VaultSourceReview
                 ) {
                     return Err(rescue_core::RescueError::Invalid(
                         "use the explicit context workflow",
@@ -1904,6 +2105,8 @@ impl Controller {
             Screen::RemoteRefs => self.remote_page,
             Screen::ContextSelect => self.context_review.as_ref().map_or(0, |r| r.selection_page),
             Screen::ContextReview => self.context_review.as_ref().map_or(0, |r| r.review_page),
+            Screen::VaultSourceReview => self.vault_review.as_ref().map_or(0, |r| r.page),
+            Screen::ContextHistory => self.context_history_page,
             Screen::Note => self.note_page,
             Screen::Relationships => self.relationship_page,
             _ => 0,
@@ -1933,6 +2136,9 @@ impl Controller {
             Screen::GitSnapshot => "Git conflict snapshot",
             Screen::RemoteRefs => "Public Git remote",
             Screen::ImportPath => "Import with path label",
+            Screen::VaultSourcePath => "Vault source path",
+            Screen::VaultSourceWaiting => "Vault source selection",
+            Screen::VaultSourceReview => "Review vault source",
             Screen::Note => "Read note",
             Screen::Relationships => "Note relationships",
             Screen::ComparePicker => "Choose comparison",
@@ -1942,6 +2148,7 @@ impl Controller {
             Screen::ContextSelect => "Select context notes",
             Screen::ContextReview => "Review exact context",
             Screen::ContextApproved => "Local review approved",
+            Screen::ContextHistory => "Context preparation history",
             Screen::Recovery => "Recovery queue",
             Screen::Dependencies => "Prerequisites",
             Screen::Assignment => "Choose agent",
@@ -2065,7 +2272,54 @@ impl Controller {
             }
             Screen::ContextApproved => {
                 p.heading("Review confirmed locally");
-                p.text("The exact package was revalidated, then discarded. No context sent to an agent or provider, no saved approval, and no files changed.");
+                if let Some(sequence) = self.context_approval_sequence {
+                    p.text(format!("Private preparation receipt #{sequence} recorded."));
+                }
+                p.text("The exact package was revalidated, then discarded. Only local preparation metadata is retained. No context sent to an agent or provider; receipt grants no future access.");
+                p.button("Return to task", Command::Screen(Screen::Main));
+            }
+            Screen::ContextHistory => {
+                p.heading("Historical local preparations");
+                p.secondary("Private metadata only. These receipts are not delivery, shared memory, permission, or proof the notes remain available.");
+                let pages = self.context_receipts.len().div_ceil(6).max(1);
+                p.secondary(format!(
+                    "Page {} of {}",
+                    self.context_history_page + 1,
+                    pages
+                ));
+                if self.context_receipts.is_empty() {
+                    p.text("No local context preparation receipts for this task.");
+                }
+                for r in self
+                    .context_receipts
+                    .iter()
+                    .skip(self.context_history_page * 6)
+                    .take(6)
+                {
+                    p.heading(format!("Preparation #{}", r.sequence()));
+                    p.text(format!(
+                        "Recipient: {} · project revision {}",
+                        r.recipient_id(),
+                        r.project_revision()
+                    ));
+                    p.secondary(format!(
+                        "{} selected copies · {} encoded bytes",
+                        r.note_ids().len(),
+                        r.byte_count()
+                    ));
+                }
+                if self.context_history_page > 0 {
+                    p.button(
+                        "Previous receipts",
+                        Command::ContextHistoryPage(self.context_history_page - 1),
+                    );
+                }
+                if self.context_history_page + 1 < pages {
+                    p.button(
+                        "Next receipts",
+                        Command::ContextHistoryPage(self.context_history_page + 1),
+                    );
+                }
                 p.button("Return to task", Command::Screen(Screen::Main));
             }
             Screen::RemoteRefs => {
@@ -2120,6 +2374,55 @@ impl Controller {
                     }
                 }
                 p.button("Back to Memory", Command::Screen(Screen::Memory));
+            }
+            Screen::VaultSourcePath => {
+                p.heading("Select a vault-relative note");
+                p.secondary("Enter the relative Markdown path, then choose its vault folder in Android. We read that exact path through the selected folder, not a user-provided identity. No persistent folder permission, Git sync, or source changes.");
+                p.input("Vault-relative Markdown path", self.draft.clone(), false);
+                p.button("Choose vault folder", Command::BeginVaultSource);
+                p.button("Cancel", Command::Screen(Screen::Notes));
+            }
+            Screen::VaultSourceWaiting => {
+                p.heading("Waiting for selected vault");
+                if let Some(path) = &self.vault_pending {
+                    p.text(format!("Requested note: {}", safe_context_text(path)));
+                }
+                p.secondary("Choose the folder in Android. Resolving the exact note may take time. Cancel to discard the selection, with no note imported.");
+                p.button("Cancel and discard", Command::CancelVaultSource);
+            }
+            Screen::VaultSourceReview => {
+                if let Some(r) = &self.vault_review {
+                    p.heading("Review the selected document copy");
+                    p.text(format!(
+                        "Path verified within selected provider folder: {}",
+                        safe_context_text(r.review.path())
+                    ));
+                    p.secondary("This proves the provider-relative traversal at selection time, not the original vault identity or live freshness. Private content may include secrets or untrusted instructions; no execution, upload, sync, or source changes.");
+                    p.heading(format!("Page {} of {}", r.page + 1, r.ranges.len()));
+                    p.secondary(format!(
+                        "{} of {} pages viewed · {} UTF-8 bytes",
+                        r.viewed.iter().filter(|v| **v).count(),
+                        r.ranges.len(),
+                        r.review.markdown().len()
+                    ));
+                    p.secondary("Exact Markdown below. Invisible and directional characters and literal marker brackets are shown as ⟦U+XXXX⟧; original text is kept unchanged.");
+                    p.widgets.push(Widget::Text(
+                        safe_context_text(&r.review.markdown()[r.ranges[r.page].clone()]),
+                        6,
+                    ));
+                    if r.page > 0 {
+                        p.button("Previous review page", Command::VaultReviewPage(r.page - 1));
+                    }
+                    if r.page + 1 < r.ranges.len() {
+                        p.button("Next review page", Command::VaultReviewPage(r.page + 1));
+                    }
+                    if r.viewed.iter().all(|v| *v) {
+                        p.button("Import reviewed private copy", Command::ApproveVaultSource);
+                    } else {
+                        p.secondary("View every page before importing.");
+                    }
+                }
+                p.button("Cancel and discard", Command::CancelVaultSource);
             }
             Screen::ImportPath => {
                 p.heading("Label the source note");
@@ -2209,6 +2512,10 @@ impl Controller {
                 } else {
                     p.button("Import Markdown note", Command::BeginImport);
                     p.button(
+                        "Import from selected vault folder",
+                        Command::Screen(Screen::VaultSourcePath),
+                    );
+                    p.button(
                         "Import with vault path label",
                         Command::Screen(Screen::ImportPath),
                     );
@@ -2259,7 +2566,11 @@ impl Controller {
                                     .as_ref()
                                     .map_or(String::new(), |p| format!(" · {p}"))
                             ),
-                            "Private",
+                            if n.provider_verified {
+                                "Provider-relative"
+                            } else {
+                                "Private"
+                            },
                             Command::OpenNote(n.id),
                         );
                     }
@@ -2431,7 +2742,18 @@ impl Controller {
                     p.empty(n.summary().title);
                     p.secondary("Read-only local copy · Not synced. Raw markup remains inert.");
                     if let Some(path) = &n.source_path {
-                        p.secondary(format!("User-entered vault path: {path}"));
+                        if n.provider_verified() {
+                            p.secondary(format!(
+                                "Verified provider-relative path at import: {}",
+                                safe_context_text(path)
+                            ));
+                            p.secondary("Historical selected-folder copy; no live source identity or Git status.");
+                        } else {
+                            p.secondary(format!(
+                                "User-entered vault path: {}",
+                                safe_context_text(path)
+                            ));
+                        }
                     }
                     if let Some(project) = &self.ui.project {
                         let linked = n.project_ids.iter().any(|id| id == project.id());
@@ -3113,6 +3435,7 @@ impl Controller {
                             if simulated_context_recipient(project, task).is_some() {
                                 p.button("Prepare local context from project notes", Command::OpenContext);
                             }
+                            p.button("Context preparation history", Command::OpenContextHistory);
                             if task.state()==TaskState::Running && project.agents().assignee(task.id()).and_then(|id|project.agents().agent(id)).is_some_and(|a|matches!(a.kind(),AgentKind::Simulated)&&a.status()==AgentStatus::Working){
                                 p.button("Mark stopped local simulation for recovery",Command::RecoverStoppedLocal);
                             }
@@ -3265,6 +3588,8 @@ fn primary_action(cmd: &Command) -> bool {
             | Command::CheckRemote
             | Command::BeginGitIndex(_)
             | Command::BeginImportPath
+            | Command::BeginVaultSource
+            | Command::ApproveVaultSource
             | Command::BeginImport
             | Command::ReviewExport
             | Command::BeginExport
@@ -3685,8 +4010,30 @@ mod jni_bridge {
                             && s.controller.git_pending.is_none();
                         let remote = matches!(command, Command::CheckRemote)
                             && s.controller.remote_pending.is_none();
+                        let vault = matches!(command, Command::BeginVaultSource)
+                            && s.controller.vault_pending.is_none();
+                        let vault_was_pending = s.controller.vault_pending.is_some();
                         s.controller.execute(command, value);
                         render(env, &activity, s)?;
+                        if vault_was_pending && s.controller.vault_pending.is_none() {
+                            env.call_method(
+                                &activity,
+                                jni_str!("cancelVaultSourceImport"),
+                                jni_sig!("()V"),
+                                &[],
+                            )?
+                            .v()?;
+                        }
+                        if vault && let Some(path) = &s.controller.vault_pending {
+                            let path = env.new_string(path)?;
+                            env.call_method(
+                                &activity,
+                                jni_str!("beginVaultSourceImport"),
+                                jni_sig!("(Ljava/lang/String;)V"),
+                                &[JValue::Object(path.as_ref())],
+                            )?
+                            .v()?;
+                        }
                         if remote && let Some((owner, repo)) = &s.controller.remote_pending {
                             let owner = env.new_string(owner)?;
                             let repo = env.new_string(repo)?;
@@ -3816,6 +4163,52 @@ mod jni_bridge {
             .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
     }
     #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_agentrescue_mobile_RescueActivity_nativeImportedVaultSource<
+        'a,
+    >(
+        mut owner: EnvUnowned<'a>,
+        activity: JObject<'a>,
+        session: jlong,
+        authority: JString<'a>,
+        root_id: JString<'a>,
+        document_id: JString<'a>,
+        path: JString<'a>,
+        markdown: JString<'a>,
+        status: jint,
+    ) {
+        owner
+            .with_env(|env| -> jni::errors::Result<()> {
+                SESSION.with(|slot| {
+                    if let Some(s) = slot.borrow_mut().as_mut().filter(|s| {
+                        s.id == session
+                            && s.controller.screen == Screen::VaultSourceWaiting
+                            && s.controller.vault_pending.is_some()
+                    }) {
+                        if status == 1 {
+                            let authority = authority.try_to_string(env)?;
+                            let root_id = root_id.try_to_string(env)?;
+                            let document_id = document_id.try_to_string(env)?;
+                            let path = path.try_to_string(env)?;
+                            let markdown = markdown.try_to_string(env)?;
+                            s.controller.finish_vault_source(
+                                &authority,
+                                &root_id,
+                                &document_id,
+                                &path,
+                                &markdown,
+                                status,
+                            );
+                        } else {
+                            s.controller.finish_vault_source("", "", "", "", "", status);
+                        }
+                        render(env, &activity, s)?;
+                    }
+                    Ok(())
+                })
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    }
+    #[unsafe(no_mangle)]
     pub extern "system" fn Java_dev_agentrescue_mobile_RescueActivity_nativeImportedMarkdown<'a>(
         mut owner: EnvUnowned<'a>,
         activity: JObject<'a>,
@@ -3897,6 +4290,7 @@ mod jni_bridge {
                             s.controller.screen,
                             Screen::RemoteRefs
                                 | Screen::ImportPath
+                                | Screen::VaultSourcePath
                                 | Screen::NewProject
                                 | Screen::NewTask
                                 | Screen::NewAgent
@@ -3925,11 +4319,21 @@ mod jni_bridge {
             .with_env(|env| -> jni::errors::Result<jboolean> {
                 SESSION.with(|slot| {
                     let mut current = slot.borrow_mut();
-                    if let Some(s) = current.as_mut().filter(|s| s.id == session)
-                        && s.controller.back()
-                    {
-                        render(env, &activity, s)?;
-                        return Ok(true);
+                    if let Some(s) = current.as_mut().filter(|s| s.id == session) {
+                        let vault_was_pending = s.controller.vault_pending.is_some();
+                        if s.controller.back() {
+                            render(env, &activity, s)?;
+                            if vault_was_pending && s.controller.vault_pending.is_none() {
+                                env.call_method(
+                                    &activity,
+                                    jni_str!("cancelVaultSourceImport"),
+                                    jni_sig!("()V"),
+                                    &[],
+                                )?
+                                .v()?;
+                            }
+                            return Ok(true);
+                        }
                     }
                     Ok(false)
                 })
@@ -4000,6 +4404,146 @@ mod jni_bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn begin_vault_fixture(c: &mut Controller, path: &str) {
+        command(c, Command::Screen(Screen::Notes), "");
+        command(c, Command::Screen(Screen::VaultSourcePath), "");
+        command(c, Command::BeginVaultSource, path);
+    }
+
+    #[test]
+    fn selected_vault_copy_requires_matching_active_path_and_full_review() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        let path = "Plans/Note.md";
+        let body = format!(
+            "# Provider fixture\n{}\r\nMARKER \u{202e} ⟦",
+            "漢字🙂".repeat(180)
+        );
+        begin_vault_fixture(&mut c, path);
+        c.finish_vault_source(
+            "com.example.documents",
+            "private:root",
+            "opaque:doc",
+            "Plans/Other.md",
+            &body,
+            1,
+        );
+        assert_eq!(c.screen, Screen::Notes);
+        assert!(c.vault_review.is_none());
+        assert!(c.memory_library().list().unwrap().is_empty());
+        begin_vault_fixture(&mut c, path);
+        c.finish_vault_source(
+            "com.example.documents",
+            "private:root",
+            "opaque:doc",
+            path,
+            &body,
+            1,
+        );
+        assert_eq!(c.screen, Screen::VaultSourceReview);
+        let review = c.vault_review.as_ref().unwrap();
+        assert!(review.ranges.len() > 2);
+        assert_eq!(review.review.markdown(), body);
+        assert_eq!(
+            review
+                .ranges
+                .iter()
+                .map(|r| &body[r.clone()])
+                .collect::<String>(),
+            body
+        );
+        assert!(c.memory_library().list().unwrap().is_empty());
+        c.execute(Command::ApproveVaultSource, String::new());
+        assert!(!c.error.is_empty());
+        assert_eq!(c.screen, Screen::VaultSourceReview);
+        let count = c.vault_review.as_ref().unwrap().ranges.len();
+        command(&mut c, Command::VaultReviewPage(count - 1), "");
+        assert_eq!(c.vault_review.as_ref().unwrap().page, 0);
+        let mut rendered = String::new();
+        for i in 0..count {
+            if i > 0 {
+                command(&mut c, Command::VaultReviewPage(i), "");
+            }
+            for w in c.presentation().widgets {
+                if let Widget::Text(text, 6) = w {
+                    rendered.push_str(&text);
+                }
+            }
+        }
+        assert_eq!(rendered, safe_context_text(&body));
+        assert!(!rendered.contains('\u{202e}'));
+        assert!(rendered.contains("⟦U+202E⟧"));
+        assert!(rendered.contains("⟦U+000D⟧"));
+        command(&mut c, Command::ApproveVaultSource, "");
+        assert_eq!(c.screen, Screen::Notes);
+        assert!(c.vault_review.is_none());
+        let notes = c.memory_library().list().unwrap();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].provider_verified);
+        assert_eq!(c.memory_library().get(notes[0].id).unwrap().body, body);
+        assert!(format!("{:?}", c.presentation().widgets).contains("Provider-relative"));
+        command(&mut c, Command::OpenNote(notes[0].id), "");
+        assert!(
+            format!("{:?}", c.presentation().widgets)
+                .contains("Verified provider-relative path at import")
+        );
+    }
+
+    #[test]
+    fn abandoned_and_invalid_vault_reads_never_import() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        let path = "Plans/Note.md";
+        begin_vault_fixture(&mut c, path);
+        assert!(c.back());
+        assert_eq!(c.screen, Screen::Notes);
+        assert!(c.vault_pending.is_none());
+        c.finish_vault_source(
+            "com.example.documents",
+            "private:root",
+            "opaque:doc",
+            path,
+            "OLD",
+            1,
+        );
+        assert!(c.vault_review.is_none());
+        assert!(c.memory_library().list().unwrap().is_empty());
+        begin_vault_fixture(&mut c, path);
+        c.finish_vault_source(
+            "com.example.documents",
+            "private:root",
+            "opaque:doc",
+            path,
+            &"x".repeat(65537),
+            1,
+        );
+        assert_eq!(c.screen, Screen::Notes);
+        assert!(c.vault_review.is_none());
+        begin_vault_fixture(&mut c, path);
+        c.finish_vault_source(
+            "com.example.documents",
+            "private:root",
+            "opaque:doc",
+            path,
+            "# Note",
+            1,
+        );
+        assert_eq!(c.screen, Screen::VaultSourceReview);
+        assert!(c.back());
+        assert!(c.vault_review.is_none());
+        c.execute(Command::ApproveVaultSource, String::new());
+        assert!(!c.error.is_empty());
+        assert!(c.memory_library().list().unwrap().is_empty());
+        begin_vault_fixture(&mut c, path);
+        c.finish_vault_source("", "", "", "", "", 0);
+        assert_eq!(c.screen, Screen::Notes);
+        assert!(c.notes_notice.contains("cancelled"));
+        command(&mut c, Command::Screen(Screen::VaultSourcePath), "");
+        c.execute(Command::BeginVaultSource, "../Secret.md".into());
+        assert!(c.vault_pending.is_none());
+        assert!(!c.error.is_empty());
+    }
+
     fn context_task(root: &Path) -> Controller {
         let mut c = Controller::new(root, true);
         command(&mut c, Command::Screen(Screen::NewProject), "");
@@ -4087,6 +4631,21 @@ mod tests {
         );
         let reopened = Controller::new(tmp.path(), true);
         assert!(reopened.context_review.is_none());
+        let receipts = rescue_core::memory_context_receipt::ContextReceiptStore::new(tmp.path())
+            .list_for_task(&project, "task-1")
+            .unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].recipient_id(), "sim-1");
+        assert_eq!(receipts[0].note_ids(), &[note]);
+        assert_eq!(receipts[0].byte_count(), exact.len());
+        assert!(c.back());
+        command(&mut c, Command::OpenContextHistory, "");
+        assert_eq!(c.screen, Screen::ContextHistory);
+        let history = format!("{:?}", c.presentation().widgets);
+        assert!(history.contains("Preparation #1"));
+        assert!(!history.contains("CANARY"));
+        assert!(c.back());
+        assert!(c.context_receipts.is_empty());
     }
 
     #[test]
@@ -4526,6 +5085,21 @@ mod tests {
         dump(c.presentation(), "Git snapshot / invalid", &mut out);
         command(&mut c, Command::Screen(Screen::Notes), "");
         dump(c.presentation(), "Notes / empty", &mut out);
+        command(&mut c, Command::Screen(Screen::VaultSourcePath), "");
+        dump(c.presentation(), "Vault source / path", &mut out);
+        command(&mut c, Command::BeginVaultSource, "Plans/Note.md");
+        dump(c.presentation(), "Vault source / waiting", &mut out);
+        c.finish_vault_source(
+            "com.example.documents",
+            "private:root",
+            "private:note",
+            "Plans/Note.md",
+            "# Selected note\nReview only",
+            1,
+        );
+        dump(c.presentation(), "Vault source / review", &mut out);
+        command(&mut c, Command::CancelVaultSource, "");
+        dump(c.presentation(), "Vault source / discarded", &mut out);
         command(&mut c, Command::BeginImport, "");
         c.finish_import(
             "# Character pipeline\n\nReview topology before rigging.\n[[Animation notes]] [[Material checklist]] [[Rig draft]]",
@@ -4621,6 +5195,9 @@ mod tests {
         dump(c.presentation(), "Context / ready for approval", &mut out);
         command(&mut c, Command::ApproveContext, "");
         dump(c.presentation(), "Context / local approval", &mut out);
+        assert!(c.back());
+        command(&mut c, Command::OpenContextHistory, "");
+        dump(c.presentation(), "Context / preparation history", &mut out);
         assert!(c.back());
 
         command(&mut c, Command::Action(Action::Start), "");

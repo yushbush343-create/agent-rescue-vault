@@ -2,10 +2,14 @@ package dev.agentrescue.mobile;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.Context;
 import android.net.Uri;
 import android.os.Handler;
+import android.os.CancellationSignal;
 import android.os.Looper;
 import java.io.OutputStream;
+import java.lang.ref.WeakReference;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.io.InputStream;
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
@@ -89,8 +93,9 @@ public final class RescueActivity extends Activity {
     }
     @Override protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data);
-        if(request==IMPORT_MARKDOWN_REQUEST){if(!importGit)readMarkdownResult(result,data);return;}
-        if(request==IMPORT_GIT_INDEX_REQUEST){if(importGit)readGitIndexResult(result,data);return;}
+        if(VaultImportGate.isVaultRequest(request)){readVaultSourceResult(request,result,data);return;}
+        if(request==IMPORT_MARKDOWN_REQUEST){if(!importGit&&!vaultImport.busy())readMarkdownResult(result,data);return;}
+        if(request==IMPORT_GIT_INDEX_REQUEST){if(importGit&&!vaultImport.busy())readGitIndexResult(result,data);return;}
         if(request!=MARKDOWN_REQUEST||!exportPicking)return;
         exportPicking=false;
         final long owner=session;
@@ -235,6 +240,128 @@ public final class RescueActivity extends Activity {
         }},"agent-rescue-import").start();}
         catch(RuntimeException unavailable){importReading=false;reportImport(owner,"",2);}
     }
+    // Only a user-selected, read-only SAF tree is traversed. The original
+    // URI and provider identifiers never enter saved Activity state.
+    private native void nativeImportedVaultSource(long session,String authority,String rootId,
+            String documentId,String path,String markdown,int status);
+    private final VaultImportGate vaultImport = new VaultImportGate();
+    private CancellationSignal vaultCancellation;
+    // A stalled provider can ignore cancellation. Do not accumulate workers
+    // over repeated selections or Activity recreation in the same process.
+    private static final AtomicBoolean vaultWorkerBusy = new AtomicBoolean(false);
+    private static final AtomicBoolean vaultCancelBusy = new AtomicBoolean(false);
+
+    private void reportVaultSource(long owner,VaultTreePolicy.Result result,int status) {
+        if(owner==0||session!=owner||isDestroyed())return;
+        if(status==1&&result!=null) {
+            nativeImportedVaultSource(owner,result.authority,result.rootId,result.documentId,
+                    result.path,result.markdown,1);
+        } else {
+            nativeImportedVaultSource(owner,"","","","","",status==0?0:2);
+        }
+    }
+
+    private void beginVaultSourceImport(String relativePath) {
+        final long owner=session;
+        if(owner==0||isDestroyed())return;
+        final Object attempt=vaultImport.newAttempt();
+        if(importPicking||importReading||exportPicking||exportWriting||vaultImport.busy()
+                ||vaultWorkerBusy.get()) {
+            postVaultLaunchFailure(owner,attempt);
+            return;
+        }
+        try { VaultTreePolicy.validateRelativePath(relativePath); }
+        catch(java.io.IOException invalid) {
+            postVaultLaunchFailure(owner,attempt);
+            return;
+        }
+        VaultImportGate.Ticket ticket=vaultImport.begin(owner,relativePath,attempt);
+        if(ticket==null) {
+            postVaultLaunchFailure(owner,attempt);
+            return;
+        }
+        Intent open=new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        open.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        importPicking=true;
+        try {startActivityForResult(open,ticket.request);}
+        catch(RuntimeException unavailable) {
+            // Do not re-enter Rust synchronously from a native-launched picker.
+            new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){finishVaultSource(ticket,null,2);}});
+        }
+    }
+
+    private void postVaultLaunchFailure(long owner,Object attempt) {
+        new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
+            if(vaultImport.isLatestAttempt(attempt))reportVaultSource(owner,null,2);
+        }});
+    }
+
+    private void readVaultSourceResult(int request,int status,Intent data) {
+        VaultImportGate.Ticket ticket=vaultImport.claimPicker(session,request);
+        if(ticket==null)return;
+        importPicking=false;
+        if(ticket.discarded()||isDestroyed()||session==0) {
+            finishVaultSource(ticket,null,0);return;
+        }
+        if(status!=RESULT_OK) {
+            finishVaultSource(ticket,null,status==RESULT_CANCELED?0:2);return;
+        }
+        if(data==null||!vaultWorkerBusy.compareAndSet(false,true)) {
+            finishVaultSource(ticket,null,2);return;
+        }
+        importReading=true;
+        vaultCancellation=new CancellationSignal();
+        try {
+            launchVaultWorker(new WeakReference<>(this),getApplicationContext(),ticket,data,vaultCancellation);
+        } catch(RuntimeException unavailable) {
+            vaultWorkerBusy.set(false);
+            finishVaultSource(ticket,null,2);
+        }
+    }
+
+    private static void launchVaultWorker(WeakReference<RescueActivity> activity,Context context,
+            VaultImportGate.Ticket ticket,Intent selected,CancellationSignal signal) {
+        new Thread(new Runnable(){public void run(){
+            VaultTreePolicy.Result result=null;
+            try {result=SafVaultReader.read(context,selected,ticket.path,signal);}
+            catch(java.io.IOException|RuntimeException unavailable) {
+                // Never log provider names, URI, paths or note contents.
+            } finally {
+                vaultWorkerBusy.set(false);
+            }
+            final VaultTreePolicy.Result checked=result;
+            new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
+                RescueActivity live=activity.get();
+                if(live!=null)live.finishVaultSource(ticket,checked,checked==null?2:1);
+            }});
+        }},"agent-rescue-vault-read").start();
+    }
+
+    private void finishVaultSource(VaultImportGate.Ticket ticket,VaultTreePolicy.Result result,int status) {
+        if(!vaultImport.isCurrent(ticket))return;
+        boolean deliver=vaultImport.complete(ticket,session);
+        importPicking=false;
+        importReading=false;
+        vaultCancellation=null;
+        if(deliver)reportVaultSource(ticket.owner,result,status);
+    }
+
+    // Called by Rust after its pending selection was discarded. Suppress all
+    // delivery immediately, but retain the lock until real I/O/picker completion.
+    private void cancelVaultSourceImport() {
+        if(!vaultImport.discard())return;
+        CancellationSignal signal=vaultCancellation;
+        if(signal!=null&&vaultCancelBusy.compareAndSet(false,true)) {
+            // A binder cancellation may itself block; never do it on the UI thread
+            // and never accumulate stalled cancellation threads.
+            try {new Thread(new Runnable(){public void run(){
+                try {signal.cancel();}catch(RuntimeException ignored){}
+                finally {vaultCancelBusy.set(false);}
+            }},"agent-rescue-vault-cancel").start();}
+            catch(RuntimeException unavailable) {vaultCancelBusy.set(false);}
+        }
+    }
+
     // Rust handles the fixed HTTPS request and validates the capped response.
     // Java only schedules off-main-thread work and forwards a live-session result.
     private native byte[] nativeFetchPublicRemote(String repoOwner,String repo);
@@ -275,7 +402,9 @@ public final class RescueActivity extends Activity {
         super.onCreate(state);
         if(Build.VERSION.SDK_INT>=30)getWindow().setDecorFitsSystemWindows(false);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        if(state!=null)vaultImport.restoreNextRequest(state.getInt("vault_next_request",vaultImport.nextRequest()));
         session = nativeCreate(getFilesDir().getAbsolutePath(), systemDark());
+        if(state!=null&&state.getBoolean("vault_source_pending"))Toast.makeText(this,"Previous vault source selection interrupted. No result retained.",Toast.LENGTH_LONG).show();
         if(state!=null&&state.getBoolean("git_read_pending"))Toast.makeText(this,"Previous Git snapshot inspection interrupted. No result retained.",Toast.LENGTH_LONG).show();
         if(state!=null&&state.getBoolean("remote_check_pending"))Toast.makeText(this,"Previous remote check interrupted. No result retained.",Toast.LENGTH_LONG).show();
         if(state!=null&&state.getBoolean("markdown_import_pending"))Toast.makeText(this,"Previous import interrupted; check copied notes before retrying.",Toast.LENGTH_LONG).show();
@@ -299,11 +428,16 @@ public final class RescueActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putBoolean("markdown_export_pending",exportPicking||exportWriting);
-        state.putBoolean("markdown_import_pending",(importPicking&&!importGit)||(importReading&&!gitReading));
+        state.putBoolean("markdown_import_pending",!vaultImport.busy()&&((importPicking&&!importGit)||(importReading&&!gitReading)));
         state.putBoolean("git_read_pending",(importPicking&&importGit)||gitReading);
         state.putBoolean("remote_check_pending",remoteChecking);
+        state.putBoolean("vault_source_pending",vaultImport.busy());
+        state.putInt("vault_next_request",vaultImport.nextRequest());
     }
     @Override public void onDestroy() {
+        cancelVaultSourceImport();
+        vaultImport.destroy();
+        vaultCancellation=null;
         exportPicking=false;
         importPicking=false;
         resetMotion(content);resetMotion(feedbackTarget);
@@ -363,7 +497,9 @@ public final class RescueActivity extends Activity {
     // Rust decides what is presented; Android handles keyboard, widgets and drawing.
     private void beginScreen(boolean isDark, String title, String destinationKey, long revision, boolean confirmed) {
         dark=isDark;
-        if("Select context notes".equals(title)||"Review exact context".equals(title)){
+        if("Select context notes".equals(title)||"Review exact context".equals(title)
+                ||"Vault source path".equals(title)||"Vault source selection".equals(title)
+                ||"Review vault source".equals(title)||"Context preparation history".equals(title)){
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         }else{
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
@@ -552,8 +688,13 @@ public final class RescueActivity extends Activity {
                 }return null;
             }
         }});
-        input.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
-        input.setInputType(numeric?InputType.TYPE_CLASS_NUMBER:InputType.TYPE_CLASS_TEXT|("GitHub owner/repository".equals(title)?InputType.TYPE_TEXT_VARIATION_URI:InputType.TYPE_TEXT_FLAG_CAP_SENTENCES));
+        boolean vaultPath="Vault source path".equals(pendingTitle);
+        if(vaultPath){input.setSaveEnabled(false);input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);}
+        input.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+                |(vaultPath?android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING:0));
+        input.setInputType(numeric?InputType.TYPE_CLASS_NUMBER:InputType.TYPE_CLASS_TEXT
+                |(vaultPath?InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                :"GitHub owner/repository".equals(title)?InputType.TYPE_TEXT_VARIATION_URI:InputType.TYPE_TEXT_FLAG_CAP_SENTENCES));
         input.setTextColor(foreground);input.setHintTextColor(secondary);input.setBackground(interactive(panel,border,6));
         input.setTextSize(17);input.setText(value);input.setHint(numeric?"0–100":title);
         input.setMinHeight(dp(56));input.setPadding(dp(14),dp(12),dp(14),dp(12));

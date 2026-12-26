@@ -6,6 +6,7 @@ pub mod git_fetch;
 pub mod git_fetch_transport;
 pub mod git_index;
 pub mod git_remote;
+pub mod git_tree;
 pub mod memory;
 pub mod memory_context;
 pub mod memory_context_receipt;

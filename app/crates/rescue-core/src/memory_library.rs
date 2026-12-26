@@ -208,6 +208,32 @@ impl ProviderImportReview {
     }
 }
 
+/// Private in-memory identity; not serialized, exported or logged.
+#[derive(PartialEq, Eq)]
+pub(crate) struct ContextLibraryIdentity {
+    canonical_root: PathBuf,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+impl ContextLibraryIdentity {
+    fn capture(root: &Path) -> Result<Self> {
+        let metadata = fs::metadata(root)?;
+        if !metadata.is_dir() {
+            return Err(RescueError::Invalid("private memory root unavailable"));
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            canonical_root: root.to_owned(),
+            #[cfg(unix)]
+            device: metadata.dev(),
+            #[cfg(unix)]
+            inode: metadata.ino(),
+        })
+    }
+}
 pub struct MemoryLibrary {
     root: PathBuf,
 }
@@ -470,11 +496,17 @@ impl MemoryLibrary {
     }
     /// Resolve explicit context selections against one locked, validated snapshot.
     /// Caller validates the bounded, sorted, unique selection first.
-    pub(crate) fn context_notes(&self, project_id: &str, ids: &[u64]) -> Result<Vec<LibraryNote>> {
+    pub(crate) fn context_notes(
+        &self,
+        project_id: &str,
+        ids: &[u64],
+    ) -> Result<(ContextLibraryIdentity, Vec<LibraryNote>)> {
         let root = self.checked_root()?;
         let _lock = self.lock(&root)?;
+        let identity = ContextLibraryIdentity::capture(&root)?;
         let snapshot = self.load(&root)?;
-        ids.iter()
+        let notes = ids
+            .iter()
             .map(|id| {
                 let note =
                     snapshot
@@ -491,7 +523,11 @@ impl MemoryLibrary {
                 }
                 Ok(note.clone())
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        if ContextLibraryIdentity::capture(&root)? != identity {
+            return Err(RescueError::Invalid("private memory root changed"));
+        }
+        Ok((identity, notes))
     }
     pub fn remove(&self, id: u64) -> Result<()> {
         let root = self.checked_root()?;

@@ -1,5 +1,5 @@
 //! Offline, bounded Git protocol v0 upload-pack request and transport-envelope
-//! inspection and non-delta object decoding. No network or filesystem operations.
+//! inspection and bounded object decoding. No network or filesystem operations.
 //!
 //! Even a decoded pack is not a trusted object database: object content is
 //! untrusted, graph completeness and paths remain unverified. Never extract
@@ -178,6 +178,7 @@ impl PackObjectKind {
 pub struct PackObject {
     kind: PackObjectKind,
     bytes: Vec<u8>,
+    delta_depth: usize,
 }
 
 impl fmt::Debug for PackObject {
@@ -198,7 +199,7 @@ impl PackObject {
     }
 }
 
-/// A bounded collection of SHA-1-addressed non-delta Git objects, including
+/// A bounded collection of SHA-1-addressed Git objects, including
 /// the selected commit. Completeness, semantics, authorization and safety for
 /// extraction are not established.
 pub struct DecodedPack {
@@ -235,14 +236,22 @@ fn next_byte(input: &mut &[u8]) -> io::Result<u8> {
     Ok(byte)
 }
 
-fn read_object_header(input: &mut &[u8]) -> io::Result<(PackObjectKind, usize)> {
+#[derive(Clone, Copy)]
+enum EntryType {
+    Base(PackObjectKind),
+    OfsDelta,
+    RefDelta,
+}
+
+fn read_object_header(input: &mut &[u8]) -> io::Result<(EntryType, usize)> {
     let mut byte = next_byte(input)?;
     let kind = match (byte >> 4) & 7 {
-        1 => PackObjectKind::Commit,
-        2 => PackObjectKind::Tree,
-        3 => PackObjectKind::Blob,
-        4 => PackObjectKind::Tag,
-        6 | 7 => return Err(invalid("Git delta object unsupported")),
+        1 => EntryType::Base(PackObjectKind::Commit),
+        2 => EntryType::Base(PackObjectKind::Tree),
+        3 => EntryType::Base(PackObjectKind::Blob),
+        4 => EntryType::Base(PackObjectKind::Tag),
+        6 => EntryType::OfsDelta,
+        7 => EntryType::RefDelta,
         _ => return Err(invalid("unsupported Git packed object type")),
     };
     let mut size = (byte & 15) as usize;
@@ -288,38 +297,292 @@ fn inflate_object(input: &mut &[u8], size: usize) -> io::Result<Vec<u8>> {
     Ok(output)
 }
 
+/// Maximum links in any resolved Git delta chain.
+const MAX_DELTA_DEPTH: usize = 16;
+/// Bound work from repeatedly referencing large source objects. Charge source,
+/// instruction and output bytes for each successful reconstruction, even when
+/// tiny instructions/outputs need a large base. Independent of the compressed
+/// and inflated input/output allocation quotas.
+const MAX_DELTA_WORK: usize = 32 * 1024 * 1024;
+
+enum DeltaBase {
+    Offset(usize),
+    Ref(String),
+}
+
+struct PendingDelta {
+    offset: usize,
+    base: DeltaBase,
+    program: Vec<u8>,
+}
+
+/// Git OFS_DELTA distances use a big-endian variable-byte representation
+/// where continuation groups add one before shifting. Only earlier exact
+/// entry boundaries in this pack may be used as bases.
+fn read_ofs_base(input: &mut &[u8], offset: usize) -> io::Result<usize> {
+    let mut byte = next_byte(input)?;
+    let mut distance = (byte & 0x7f) as usize;
+    while byte & 0x80 != 0 {
+        byte = next_byte(input)?;
+        distance = distance
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(128))
+            .and_then(|n| n.checked_add((byte & 0x7f) as usize))
+            .filter(|n| *n < offset)
+            .ok_or_else(|| invalid("invalid Git delta base offset"))?;
+    }
+    if distance == 0 {
+        return Err(invalid("invalid Git delta base offset"));
+    }
+    offset
+        .checked_sub(distance)
+        .filter(|base| *base >= 12)
+        .ok_or_else(|| invalid("invalid Git delta base offset"))
+}
+
+fn read_ref_base(input: &mut &[u8]) -> io::Result<String> {
+    let raw = input
+        .get(..20)
+        .ok_or_else(|| invalid("truncated Git delta base ID"))?;
+    let oid =
+        gix_hash::ObjectId::try_from(raw).map_err(|_| invalid("invalid Git delta base ID"))?;
+    *input = &input[20..];
+    Ok(oid.to_string())
+}
+
+/// Delta program source/result sizes are little-endian 7-bit groups, unlike
+/// the pack entry header. Clamp before allocation or application.
+fn read_delta_size(input: &mut &[u8]) -> io::Result<usize> {
+    let mut size = 0usize;
+    for shift in [0, 7, 14, 21] {
+        let byte = next_byte(input)?;
+        size |= ((byte & 0x7f) as usize) << shift;
+        if size > MAX_OBJECT_BYTES || (shift != 0 && byte == 0) {
+            return Err(invalid("invalid or excessive Git delta object size"));
+        }
+        if byte & 0x80 == 0 {
+            return Ok(size);
+        }
+    }
+    Err(invalid("excessive Git delta object size"))
+}
+
+fn charge_bytes(
+    total: &mut usize,
+    size: usize,
+    limit: usize,
+    error: &'static str,
+) -> io::Result<()> {
+    *total = total
+        .checked_add(size)
+        .filter(|n| *n <= limit)
+        .ok_or_else(|| invalid(error))?;
+    Ok(())
+}
+
+/// Apply a delta entirely within explicitly limited byte slices. The result
+/// kind is inherited from its already-verified base. Reserved opcodes,
+/// incomplete parameters, source/result mismatches and overflows fail closed.
+fn apply_delta(
+    base: &PackObject,
+    mut program: &[u8],
+    reconstructed_total: &mut usize,
+    work: &mut usize,
+) -> io::Result<PackObject> {
+    let program_len = program.len();
+    let source_size = read_delta_size(&mut program)?;
+    let result_size = read_delta_size(&mut program)?;
+    if source_size != base.bytes.len() {
+        return Err(invalid("Git delta source size mismatch"));
+    }
+    let depth = base.delta_depth + 1;
+    if depth > MAX_DELTA_DEPTH {
+        return Err(invalid("Git delta depth exceeds limit"));
+    }
+    charge_bytes(
+        reconstructed_total,
+        result_size,
+        MAX_INFLATED_PACK_BYTES,
+        "Git pack reconstructed bytes exceed limit",
+    )?;
+    // All three lengths were independently bounded before this addition.
+    charge_bytes(
+        work,
+        source_size + program_len + result_size,
+        MAX_DELTA_WORK,
+        "Git delta work exceeds limit",
+    )?;
+    let mut result = Vec::with_capacity(result_size);
+    while !program.is_empty() {
+        let opcode = next_byte(&mut program)?;
+        let data = if opcode & 0x80 != 0 {
+            let mut offset = 0u32;
+            let mut len = 0u32;
+            for i in 0..4 {
+                if opcode & (1 << i) != 0 {
+                    offset |= u32::from(next_byte(&mut program)?) << (i * 8);
+                }
+            }
+            for i in 0..3 {
+                if opcode & (1 << (i + 4)) != 0 {
+                    len |= u32::from(next_byte(&mut program)?) << (i * 8);
+                }
+            }
+            let start = offset as usize;
+            // Git's implicit copy size is 64 KiB when all size bytes are zero.
+            let len = if len == 0 { 0x10000 } else { len as usize };
+            let end = start
+                .checked_add(len)
+                .ok_or_else(|| invalid("Git delta copy range overflow"))?;
+            base.bytes
+                .get(start..end)
+                .ok_or_else(|| invalid("Git delta copy outside base"))?
+        } else {
+            let len = opcode as usize;
+            if len == 0 {
+                return Err(invalid("reserved Git delta opcode"));
+            }
+            let data = program
+                .get(..len)
+                .ok_or_else(|| invalid("truncated Git delta insertion"))?;
+            program = &program[len..];
+            data
+        };
+        if data.len() > result_size - result.len() {
+            return Err(invalid("Git delta exceeds declared result size"));
+        }
+        result.extend_from_slice(data);
+    }
+    if result.len() != result_size {
+        return Err(invalid("Git delta result size mismatch"));
+    }
+    Ok(PackObject {
+        kind: base.kind,
+        bytes: result,
+        delta_depth: depth,
+    })
+}
+
+fn insert_object(
+    objects: &mut BTreeMap<String, PackObject>,
+    object: PackObject,
+) -> io::Result<String> {
+    let mut hasher = gix_hash::hasher(gix_hash::Kind::Sha1);
+    hasher.update(format!("{} {}\0", object.kind.name(), object.bytes.len()).as_bytes());
+    hasher.update(&object.bytes);
+    let oid = hasher
+        .try_finalize()
+        .map_err(|_| invalid("Git object checksum error"))?
+        .to_string();
+    if objects.insert(oid.clone(), object).is_some() {
+        return Err(invalid("duplicate Git packed object"));
+    }
+    Ok(oid)
+}
+
 /// Decode a previously checked pack envelope and verify its selected tip.
-/// Every object's SHA-1 is computed with Git's canonical type/size prefix,
-/// and duplicate IDs, missing wanted commit, deltas, trailing bytes or
-/// object-count mismatches are rejected. This is NOT yet a graph validator.
+/// Resolve only in-pack REF/OFS deltas; reject thin/external bases, unresolved
+/// cycles, overlong chains, excessive work, and exact-size/boundary failures.
+/// Compute every canonical Git object ID, including reconstructed objects.
+/// This is NOT yet a graph validator.
 pub fn decode_fetch_pack(
     request: &BranchFetchRequest,
     envelope: &PackEnvelope<'_>,
 ) -> io::Result<DecodedPack> {
-    // The immutable envelope guarantees the header/trailer bounds.
-    let mut input = &envelope.bytes[12..envelope.bytes.len() - 20];
+    // The immutable envelope guarantees header/trailer bounds. Pending delta
+    // programs and realized object bytes have separate 8 MiB aggregate quotas;
+    // no base is cloned, and all offsets are actual checked entry boundaries.
+    let body_end = envelope.bytes.len() - 20;
+    let mut input = &envelope.bytes[12..body_end];
     let mut objects = BTreeMap::new();
-    let mut total = 0usize;
+    let mut offsets = BTreeMap::<usize, Option<String>>::new();
+    let mut pending = Vec::new();
+    let mut inflated_total = 0usize;
+    let mut reconstructed_total = 0usize;
     for _ in 0..envelope.declared_object_count {
+        let offset = body_end - input.len();
         let (kind, size) = read_object_header(&mut input)?;
-        total = total
-            .checked_add(size)
-            .filter(|n| *n <= MAX_INFLATED_PACK_BYTES)
-            .ok_or_else(|| invalid("Git pack inflated bytes exceed limit"))?;
-        let bytes = inflate_object(&mut input, size)?;
-        let mut hasher = gix_hash::hasher(gix_hash::Kind::Sha1);
-        hasher.update(format!("{} {}\0", kind.name(), bytes.len()).as_bytes());
-        hasher.update(&bytes);
-        let oid = hasher
-            .try_finalize()
-            .map_err(|_| invalid("Git object checksum error"))?
-            .to_string();
-        if objects.insert(oid, PackObject { kind, bytes }).is_some() {
-            return Err(invalid("duplicate Git packed object"));
+        charge_bytes(
+            &mut inflated_total,
+            size,
+            MAX_INFLATED_PACK_BYTES,
+            "Git pack inflated bytes exceed limit",
+        )?;
+        match kind {
+            EntryType::Base(kind) => {
+                let bytes = inflate_object(&mut input, size)?;
+                charge_bytes(
+                    &mut reconstructed_total,
+                    size,
+                    MAX_INFLATED_PACK_BYTES,
+                    "Git pack reconstructed bytes exceed limit",
+                )?;
+                let oid = insert_object(
+                    &mut objects,
+                    PackObject {
+                        kind,
+                        bytes,
+                        delta_depth: 0,
+                    },
+                )?;
+                offsets.insert(offset, Some(oid));
+            }
+            EntryType::RefDelta | EntryType::OfsDelta => {
+                let base = match kind {
+                    EntryType::RefDelta => DeltaBase::Ref(read_ref_base(&mut input)?),
+                    EntryType::OfsDelta => {
+                        let base_offset = read_ofs_base(&mut input, offset)?;
+                        if !offsets.contains_key(&base_offset) {
+                            return Err(invalid("Git delta base is not a pack entry"));
+                        }
+                        DeltaBase::Offset(base_offset)
+                    }
+                    _ => unreachable!(),
+                };
+                let program = inflate_object(&mut input, size)?;
+                offsets.insert(offset, None);
+                pending.push(PendingDelta {
+                    offset,
+                    base,
+                    program,
+                });
+            }
         }
     }
     if !input.is_empty() {
         return Err(invalid("Git packed object count or trailing data mismatch"));
+    }
+    // REF_DELTA may point forward. Bounded passes permit that order without
+    // recursion or arbitrary lookups. A pass with no resolution means an
+    // absent external base or unresolved cycle; never complete a partial pack.
+    let mut work = 0usize;
+    for _ in 0..=MAX_DELTA_DEPTH {
+        if pending.is_empty() {
+            break;
+        }
+        let previous_count = pending.len();
+        let mut unresolved = Vec::new();
+        for delta in pending {
+            let oid = match &delta.base {
+                DeltaBase::Offset(offset) => offsets.get(offset).and_then(|oid| oid.as_ref()),
+                DeltaBase::Ref(oid) => Some(oid),
+            };
+            if let Some(base) = oid.and_then(|oid| objects.get(oid)) {
+                let result =
+                    apply_delta(base, &delta.program, &mut reconstructed_total, &mut work)?;
+                let oid = insert_object(&mut objects, result)?;
+                offsets.insert(delta.offset, Some(oid));
+            } else {
+                unresolved.push(delta);
+            }
+        }
+        pending = unresolved;
+        if pending.len() == previous_count {
+            return Err(invalid("Git delta base missing or cyclic"));
+        }
+    }
+    if !pending.is_empty() {
+        return Err(invalid("Git delta depth exceeds limit"));
     }
     if !objects
         .get(request.object_id())

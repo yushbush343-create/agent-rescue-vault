@@ -245,6 +245,20 @@ impl ContextReceiptStore {
         preview: &ContextPreview,
         approved_digest: &str,
     ) -> Result<(LocalContextPackage, ContextPreparationReceipt)> {
+        let root = self.checked_root()?;
+        let database = DatabaseStore::new(&root);
+        self.confirm_and_record_with_database(preview, approved_digest, &database)
+    }
+
+    /// Android keeps its authoritative project database under a separate
+    /// app-private state directory. The caller must supply the very same
+    /// DatabaseStore used to prepare the preview, not an arbitrary user path.
+    pub fn confirm_and_record_with_database(
+        &self,
+        preview: &ContextPreview,
+        approved_digest: &str,
+        database: &DatabaseStore,
+    ) -> Result<(LocalContextPackage, ContextPreparationReceipt)> {
         if preview.digest() != approved_digest {
             return Err(RescueError::Invalid(
                 "context review does not match selection",
@@ -254,7 +268,6 @@ impl ContextReceiptStore {
         let _lock = Self::lock(&root)?;
         let mut snapshot = Self::load(&root)?;
         let (project_id, task_id, recipient_id, note_ids) = preview.receipt_scope();
-        let database = DatabaseStore::new(&root);
         let project = database.load(project_id)?;
         let package = preview.confirm(&project, &MemoryLibrary::new(&root), approved_digest)?;
         if database.load(project_id)? != project {
