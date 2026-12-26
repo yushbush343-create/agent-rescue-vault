@@ -5,6 +5,7 @@ pub mod database;
 pub mod git_authenticated_transport;
 #[cfg(feature = "authenticated-git")]
 pub mod git_authenticated_write_transport;
+pub mod git_checkout_rehearsal;
 pub mod git_checkout_status;
 pub mod git_fetch;
 #[cfg(feature = "remote-https")]

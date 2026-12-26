@@ -179,6 +179,30 @@ impl VerifiedPublicGitSnapshot {
         }
     }
 
+    /// Internal exact selected note bytes for isolated checkout rehearsal.
+    /// No arbitrary blob access: both exact eligible path and ID must match.
+    pub(crate) fn selected_note_bytes(&self, path: &str, blob: &str) -> io::Result<&[u8]> {
+        validate_note_identity(path, blob)?;
+        let note = self
+            .snapshot
+            .markdown()
+            .binary_search_by(|entry| entry.path().cmp(path))
+            .ok()
+            .map(|index| &self.snapshot.markdown()[index])
+            .filter(|entry| entry.object_id() == blob)
+            .ok_or_else(|| invalid("selected checkout path/blob is not eligible"))?;
+        let body = self
+            .pack
+            .get(blob)
+            .filter(|object| object.kind() == crate::git_fetch::PackObjectKind::Blob)
+            .ok_or_else(|| invalid("selected checkout blob missing"))?
+            .as_bytes();
+        if body.len() != note.byte_count() {
+            return Err(invalid("selected checkout blob length changed"));
+        }
+        Ok(body)
+    }
+
     /// Build an inert replacement plan from this exact historical snapshot,
     /// never exposing the underlying pack or accepting alternate repo labels.
     /// This is not authenticated destination evidence or a live branch lease.

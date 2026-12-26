@@ -1,0 +1,302 @@
+#![cfg(any(target_os = "linux", target_os = "android"))]
+use rescue_core::{
+    git_checkout_rehearsal::{CheckoutSelection, prepare_private_checkout},
+    git_fetch::{decode_fetch_pack, prepare_shallow_branch_fetch, verify_fetch_envelope},
+    git_public_snapshot::VerifiedPublicGitSnapshot,
+};
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+use tempfile::tempdir;
+
+fn git(repo: &Path, args: &[&str], input: &[u8]) -> Vec<u8> {
+    let mut child = Command::new("git")
+        .current_dir(repo)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .env_remove("GIT_PROTOCOL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+fn value(repo: &Path, args: &[&str]) -> String {
+    String::from_utf8(git(repo, args, b""))
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+fn snapshot(repo: &Path) -> VerifiedPublicGitSnapshot {
+    let oid = value(repo, &["rev-parse", "HEAD"]);
+    let mut ad = b"001e# service=git-upload-pack\n0000".to_vec();
+    ad.extend(git(
+        repo,
+        &["upload-pack", "--stateless-rpc", "--advertise-refs", "."],
+        b"",
+    ));
+    let request = prepare_shallow_branch_fetch(&ad, "main").unwrap();
+    let response = git(
+        repo,
+        &["upload-pack", "--stateless-rpc", "."],
+        request.as_bytes(),
+    );
+    let pack = decode_fetch_pack(
+        &request,
+        &verify_fetch_envelope(&request, &response).unwrap(),
+    )
+    .unwrap();
+    VerifiedPublicGitSnapshot::from_local_snapshot(
+        pack,
+        "fixture-owner",
+        "fixture-repo",
+        "main",
+        &oid,
+    )
+    .unwrap()
+}
+fn fixture(root: &Path) -> (PathBuf, VerifiedPublicGitSnapshot) {
+    let repo = root.join("source-repo");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-qb", "main", "--object-format=sha1"], b"");
+    fs::create_dir(repo.join("Docs")).unwrap();
+    fs::create_dir(repo.join(".hidden")).unwrap();
+    fs::write(repo.join("Docs/Note.md"), b"exact nested note\r\n").unwrap();
+    fs::write(repo.join("Docs/Umñ.md"), "UTF-8 private note\n").unwrap();
+    fs::write(repo.join("Other.md"), b"not selected\n").unwrap();
+    fs::write(repo.join(".hidden/Hidden.md"), b"hidden private body\n").unwrap();
+    fs::write(repo.join("config.txt"), b"do not copy\n").unwrap();
+    git(&repo, &["add", "."], b"");
+    git(
+        &repo,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "initial"],
+        b"",
+    );
+    let snap = snapshot(&repo);
+    (repo, snap)
+}
+fn private_parent(root: &Path) -> PathBuf {
+    let parent = root.join("private");
+    fs::create_dir(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    parent
+}
+fn selected<'a>(snap: &'a VerifiedPublicGitSnapshot, path: &'a str) -> CheckoutSelection<'a> {
+    let note = snap
+        .snapshot()
+        .markdown()
+        .iter()
+        .find(|n| n.path() == path)
+        .unwrap();
+    CheckoutSelection {
+        path,
+        blob_id: note.object_id(),
+    }
+}
+
+#[test]
+fn exact_selected_nested_utf8_notes_materialize_as_new_private_subset_only() {
+    let root = tempdir().unwrap();
+    let parent = private_parent(root.path());
+    let (repo, snap) = fixture(root.path());
+    let original_index = fs::read(repo.join(".git/index")).unwrap();
+    let selections = [
+        selected(&snap, "Docs/Umñ.md"),
+        selected(&snap, "Docs/Note.md"),
+    ];
+    let plan =
+        prepare_private_checkout(&snap, snap.source().commit_id(), "copy-1", &selections).unwrap();
+    assert_eq!(plan.manifest().entries().len(), 2);
+    assert_eq!(plan.manifest().entries()[0].path(), "Docs/Note.md");
+    assert_eq!(plan.manifest().entries()[1].path(), "Docs/Umñ.md");
+    let digest = plan.digest().to_owned();
+    let reverse = prepare_private_checkout(
+        &snap,
+        snap.source().commit_id(),
+        "copy-1",
+        &[selections[1], selections[0]],
+    )
+    .unwrap();
+    assert_eq!(reverse.digest(), digest);
+    assert!(!parent.join("copy-1").exists());
+    let approved = plan.confirm(&digest).unwrap();
+    let result = approved.materialize(&parent).unwrap();
+    assert!(result.durability_confirmed());
+    let output = parent.join("copy-1");
+    assert_eq!(
+        fs::read(output.join("Docs/Note.md")).unwrap(),
+        b"exact nested note\r\n"
+    );
+    assert_eq!(
+        fs::read(output.join("Docs/Umñ.md")).unwrap(),
+        b"UTF-8 private note\n"
+    );
+    for path in [".git", ".hidden", "Other.md", "config.txt"] {
+        assert!(!output.join(path).exists());
+    }
+    let manifest = fs::read_to_string(output.join(".agent-rescue-checkout.json")).unwrap();
+    assert!(manifest.contains(snap.source().commit_id()));
+    assert!(manifest.contains("Docs/Note.md"));
+    assert!(!manifest.contains("exact nested note"));
+    assert!(!manifest.contains("UTF-8 private note"));
+    assert_eq!(
+        fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(output.join("Docs/Note.md"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+    assert_eq!(fs::read(repo.join(".git/index")).unwrap(), original_index);
+    assert_eq!(
+        value(&repo, &["rev-parse", "HEAD"]),
+        snap.source().commit_id()
+    );
+}
+
+#[test]
+fn rejects_stale_wrong_blob_hidden_traversal_duplicate_and_bad_digest() {
+    let root = tempdir().unwrap();
+    let parent = private_parent(root.path());
+    let (_, snap) = fixture(root.path());
+    let entry = selected(&snap, "Docs/Note.md");
+    let tip = snap.source().commit_id();
+    let wrong = "1111111111111111111111111111111111111111";
+    assert!(prepare_private_checkout(&snap, wrong, "copy", &[entry]).is_err());
+    assert!(prepare_private_checkout(&snap, tip, "../copy", &[entry]).is_err());
+    assert!(prepare_private_checkout(&snap, tip, "copy", &[entry, entry]).is_err());
+    for path in [
+        "../Note.md",
+        ".hidden/Hidden.md",
+        "Docs/note.md",
+        ".agent-rescue-checkout.json",
+    ] {
+        assert!(
+            prepare_private_checkout(
+                &snap,
+                tip,
+                "copy",
+                &[CheckoutSelection {
+                    path,
+                    blob_id: entry.blob_id
+                }]
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        prepare_private_checkout(
+            &snap,
+            tip,
+            "copy",
+            &[CheckoutSelection {
+                path: entry.path,
+                blob_id: wrong
+            }]
+        )
+        .is_err()
+    );
+    let plan = prepare_private_checkout(&snap, tip, "copy", &[entry]).unwrap();
+    assert!(plan.confirm("wrong").is_err());
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+}
+
+#[test]
+fn existing_destination_or_symlink_is_never_overwritten_or_left_with_stage_files() {
+    let root = tempdir().unwrap();
+    let parent = private_parent(root.path());
+    let (_, snap) = fixture(root.path());
+    let selected = [selected(&snap, "Docs/Note.md")];
+    fs::create_dir(parent.join("exists")).unwrap();
+    fs::write(parent.join("exists/keep"), b"sentinel").unwrap();
+    std::os::unix::fs::symlink(parent.join("exists"), parent.join("link")).unwrap();
+    for id in ["exists", "link"] {
+        let plan =
+            prepare_private_checkout(&snap, snap.source().commit_id(), id, &selected).unwrap();
+        let digest = plan.digest().to_owned();
+        assert!(plan.confirm(&digest).unwrap().materialize(&parent).is_err());
+    }
+    assert_eq!(fs::read(parent.join("exists/keep")).unwrap(), b"sentinel");
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), 2);
+    let shared = root.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+    let plan =
+        prepare_private_checkout(&snap, snap.source().commit_id(), "copy", &selected).unwrap();
+    let digest = plan.digest().to_owned();
+    assert!(plan.confirm(&digest).unwrap().materialize(&shared).is_err());
+    assert_eq!(fs::read_dir(&shared).unwrap().count(), 0);
+}
+
+#[test]
+fn concurrent_same_destination_is_atomic_noclobber_and_parent_alias_is_refused() {
+    use std::sync::{Arc, Barrier};
+    let root = tempdir().unwrap();
+    let parent = private_parent(root.path());
+    let (_, snap) = fixture(root.path());
+    let selections = [selected(&snap, "Docs/Note.md")];
+    let alias = root.path().join("alias");
+    std::os::unix::fs::symlink(&parent, &alias).unwrap();
+    let plan =
+        prepare_private_checkout(&snap, snap.source().commit_id(), "alias-copy", &selections)
+            .unwrap();
+    let digest = plan.digest().to_owned();
+    let trailing_alias = PathBuf::from(format!("{}/", alias.display()));
+    assert!(
+        plan.confirm(&digest)
+            .unwrap()
+            .materialize(&trailing_alias)
+            .is_err()
+    );
+    assert!(!parent.join("alias-copy").exists());
+
+    let plan1 =
+        prepare_private_checkout(&snap, snap.source().commit_id(), "race", &selections).unwrap();
+    let plan2 =
+        prepare_private_checkout(&snap, snap.source().commit_id(), "race", &selections).unwrap();
+    let digest1 = plan1.digest().to_owned();
+    let digest2 = plan2.digest().to_owned();
+    let approved1 = plan1.confirm(&digest1).unwrap();
+    let approved2 = plan2.confirm(&digest2).unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+    let first_barrier = barrier.clone();
+    let first_parent = parent.clone();
+    let first = std::thread::spawn(move || {
+        first_barrier.wait();
+        approved1.materialize(&first_parent)
+    });
+    let second_parent = parent.clone();
+    let second = std::thread::spawn(move || {
+        barrier.wait();
+        approved2.materialize(&second_parent)
+    });
+    let outcomes = [first.join().unwrap(), second.join().unwrap()];
+    assert_eq!(outcomes.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(
+        fs::read(parent.join("race/Docs/Note.md")).unwrap(),
+        b"exact nested note\r\n"
+    );
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+}
