@@ -30,6 +30,11 @@ enum Screen {
     PlanReview,
     PlanSaved,
     PlanHistory,
+    ReplacementDetails,
+    ReplacementReview,
+    ReplacementPlanned,
+    AttemptJournal,
+    AttemptCancelReview,
     GitNoteRequest,
     GitNoteWaiting,
     GitNoteReview,
@@ -127,6 +132,16 @@ enum Command {
     CancelSyncPlan,
     OpenSyncPlanHistory,
     SyncPlanHistoryPage(usize),
+    OpenReplacement(u64),
+    ReplacementField,
+    ReplacementPage(usize),
+    ConfirmReplacement,
+    CancelReplacement,
+    OpenAttemptJournal,
+    AttemptPage(usize),
+    ReviewCancelAttempt(u64, u64),
+    ConfirmCancelAttempt,
+    BackAttemptJournal,
     ReviewPublicNote(String),
     BeginPublicNote,
     CancelPublicNote,
@@ -661,6 +676,45 @@ struct LocalSyncPlan {
     review_page: usize,
     receipt: Option<rescue_core::memory_sync_state::SyncPlanReceipt>,
 }
+struct LocalReplacement {
+    project: String,
+    association_revision: u64,
+    note_id: u64,
+    fields: Vec<String>,
+    review: Option<rescue_core::memory_sync_state::SyncReplacementDraft>,
+    digest: String,
+    document: String,
+    ranges: Vec<std::ops::Range<usize>>,
+    viewed: Vec<bool>,
+    page: usize,
+    planned_sequence: Option<u64>,
+}
+const REPLACEMENT_FIELDS: [&str; 5] = [
+    "Author name",
+    "Author email",
+    "Commit Unix seconds",
+    "Commit timezone (+HHMM or -HHMM)",
+    "Commit message",
+];
+fn attempt_status_label(r: &rescue_core::memory_sync_state::SyncAttemptRecord) -> String {
+    use rescue_core::memory_sync_state::{SyncAttemptEvidence as E, SyncAttemptStatus as S};
+    let status = match (r.status(), r.evidence()) {
+        (S::Planned, _) => "Planned locally; no dispatch",
+        (S::NotSent, _) => "Not sent",
+        (S::Rejected, E::AuthenticatedTransport) => "Authenticated transport reported rejection",
+        (S::Uncertain, E::AuthenticatedTransport | E::AuthenticatedRefRead) => {
+            "Remote outcome uncertain"
+        }
+        (S::ReportAccepted, E::AuthenticatedTransport) => {
+            "Transport report accepted; ref unverified"
+        }
+        (S::VerifiedRef, E::AuthenticatedRefVerified) => {
+            "Independent credentialed ref observation matched"
+        }
+        _ => "Local simulation/rehearsal evidence only",
+    };
+    format!("{status} · evidence {:?}", r.evidence())
+}
 fn sync_comparison_label(kind: rescue_core::memory_sync_state::SyncNoteChangeKind) -> &'static str {
     use rescue_core::memory_sync_state::SyncNoteChangeKind::*;
     match kind {
@@ -889,6 +943,10 @@ struct Controller {
     sync_plan: Option<LocalSyncPlan>,
     sync_plan_history: Vec<rescue_core::memory_sync_state::SyncPlanReceipt>,
     sync_plan_history_page: usize,
+    replacement: Option<LocalReplacement>,
+    attempt_journal: Vec<rescue_core::memory_sync_state::SyncAttemptRecord>,
+    attempt_page: usize,
+    attempt_cancel: Option<(String, u64, u64)>,
     notes_query: String,
     project_notes_filter: Option<String>,
     notes_page: usize,
@@ -1000,6 +1058,10 @@ impl Controller {
             sync_plan: None,
             sync_plan_history: vec![],
             sync_plan_history_page: 0,
+            replacement: None,
+            attempt_journal: vec![],
+            attempt_page: 0,
+            attempt_cancel: None,
             notes_query: String::new(),
             project_notes_filter: None,
             notes_page: 0,
@@ -1097,6 +1159,11 @@ impl Controller {
             }
             Screen::PlanSelect | Screen::PlanReview | Screen::PlanSaved => Command::CancelSyncPlan,
             Screen::PlanHistory => Command::Screen(Screen::SyncReadiness),
+            Screen::ReplacementDetails | Screen::ReplacementReview | Screen::ReplacementPlanned => {
+                Command::CancelReplacement
+            }
+            Screen::AttemptCancelReview => Command::BackAttemptJournal,
+            Screen::AttemptJournal => Command::Screen(Screen::SyncReadiness),
             Screen::GitNoteRequest
             | Screen::GitNoteWaiting
             | Screen::GitNoteReview
@@ -1291,6 +1358,19 @@ impl Controller {
         ) {
             self.sync_plan = None;
         }
+        if !matches!(
+            screen,
+            Screen::ReplacementDetails | Screen::ReplacementReview | Screen::ReplacementPlanned
+        ) {
+            self.replacement = None;
+        }
+        if !matches!(screen, Screen::AttemptJournal | Screen::AttemptCancelReview) {
+            self.attempt_journal.clear();
+            self.attempt_page = 0;
+        }
+        if screen != Screen::AttemptCancelReview {
+            self.attempt_cancel = None;
+        }
         if screen != Screen::PlanHistory {
             self.sync_plan_history.clear();
             self.sync_plan_history_page = 0;
@@ -1310,6 +1390,9 @@ impl Controller {
                 | Screen::PlanSelect
                 | Screen::PlanReview
                 | Screen::PlanSaved
+                | Screen::ReplacementDetails
+                | Screen::ReplacementReview
+                | Screen::ReplacementPlanned
         ) {
             self.tree_snapshot = None;
         }
@@ -1324,6 +1407,9 @@ impl Controller {
                 | Screen::PlanSelect
                 | Screen::PlanReview
                 | Screen::PlanSaved
+                | Screen::ReplacementDetails
+                | Screen::ReplacementReview
+                | Screen::ReplacementPlanned
                 | Screen::GitNoteRequest
                 | Screen::GitNoteWaiting
                 | Screen::GitNoteReview
@@ -1350,6 +1436,9 @@ impl Controller {
                 | Screen::PlanSelect
                 | Screen::PlanReview
                 | Screen::PlanSaved
+                | Screen::ReplacementDetails
+                | Screen::ReplacementReview
+                | Screen::ReplacementPlanned
                 | Screen::GitNoteRequest
                 | Screen::GitNoteWaiting
                 | Screen::GitNoteReview
@@ -1503,6 +1592,7 @@ impl Controller {
                 | Screen::Progress
                 | Screen::CheckpointSummary
                 | Screen::CheckpointNext
+                | Screen::ReplacementDetails
         ) {
             // Bound raw untrusted keyboard input before retaining it.
             if input.len() > 4096 {
@@ -3060,6 +3150,275 @@ impl Controller {
                         page.min(self.sync_plan_history.len().div_ceil(6).max(1) - 1);
                 }
             }
+            Command::OpenReplacement(note_id) => {
+                if self.screen != Screen::PlanReview {
+                    return Err(rescue_core::RescueError::Invalid("review comparison first"));
+                }
+                let r = self
+                    .sync_plan
+                    .as_ref()
+                    .ok_or(rescue_core::RescueError::Invalid("comparison unavailable"))?;
+                if r.association.project_id() != self.project()?.id()
+                    || r.viewed.is_empty()
+                    || !r.viewed.iter().all(|v| *v)
+                    || !r.review.as_ref().is_some_and(|review| {
+                        review.comparisons().iter().any(|row| {
+                            row.kind()
+                                == rescue_core::memory_sync_state::SyncNoteChangeKind::Different
+                                && row.local_note_id() == Some(note_id)
+                                && row.local_blob_id().is_some()
+                                && row.remote_blob_id().is_some()
+                        })
+                    })
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "review all pages and select an exact different eligible copy",
+                    ));
+                }
+                self.replacement = Some(LocalReplacement {
+                    project: r.association.project_id().to_owned(),
+                    association_revision: r.association.revision(),
+                    note_id,
+                    fields: vec![],
+                    review: None,
+                    digest: String::new(),
+                    document: String::new(),
+                    ranges: vec![],
+                    viewed: vec![],
+                    page: 0,
+                    planned_sequence: None,
+                });
+                self.choose_screen(Screen::ReplacementDetails);
+            }
+            Command::ReplacementField => {
+                if self.screen != Screen::ReplacementDetails {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "commit detail entry closed",
+                    ));
+                }
+                let input = std::mem::take(&mut self.draft);
+                let r = self
+                    .replacement
+                    .as_mut()
+                    .ok_or(rescue_core::RescueError::Invalid("replacement unavailable"))?;
+                let i = r.fields.len();
+                let cap = [128, 254, 12, 5, 512].get(i).copied().unwrap_or(0);
+                if input.is_empty()
+                    || input.len() > cap
+                    || input.chars().any(char::is_control)
+                    || safe_context_text(&input) != input
+                    || ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"]
+                        .iter()
+                        .any(|prefix| input.to_ascii_lowercase().contains(prefix))
+                    || input
+                        .to_ascii_lowercase()
+                        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_')
+                        .any(|word| {
+                            ["sk-", "xoxb-", "xoxp-"]
+                                .iter()
+                                .any(|prefix| word.starts_with(prefix))
+                        })
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "invalid commit detail; never enter credentials",
+                    ));
+                }
+                if i == 2
+                    && !input
+                        .parse::<i64>()
+                        .is_ok_and(|v| (0..=253402300799).contains(&v))
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "enter explicit valid Unix seconds",
+                    ));
+                }
+                r.fields.push(input);
+                if r.fields.len() == 5 {
+                    let r = self.replacement.as_ref().unwrap();
+                    let f = &r.fields;
+                    let metadata = rescue_core::git_write_plan::GitCommitReview {
+                        author_name: &f[0],
+                        author_email: &f[1],
+                        unix_seconds: f[2].parse().unwrap(),
+                        timezone: &f[3],
+                        message: &f[4],
+                    };
+                    let result = self.sync_store().prepare_replacement_draft(
+                        self.store()?,
+                        &r.project,
+                        r.association_revision,
+                        self.tree_snapshot
+                            .as_ref()
+                            .ok_or(rescue_core::RescueError::Invalid("snapshot unavailable"))?,
+                        r.note_id,
+                        &metadata,
+                    );
+                    match result {
+                        Ok(review) => {
+                            let r = self.replacement.as_mut().unwrap();
+                            r.fields.clear();
+                            r.document = format!(
+                                "Exact commit metadata (JSON)\n{}\n\nExact replacement Markdown bytes (inert display)\n{}",
+                                review.as_str(),
+                                review.write_plan().replacement_body()
+                            );
+                            r.digest = review.digest().to_owned();
+                            r.ranges = context_page_ranges(&r.document);
+                            r.viewed = vec![false; r.ranges.len()];
+                            r.viewed[0] = true;
+                            r.review = Some(review);
+                            self.choose_screen(Screen::ReplacementReview);
+                        }
+                        Err(_) => {
+                            self.choose_screen(Screen::RemoteTreeResult);
+                            return Err(rescue_core::RescueError::Invalid(
+                                "replacement metadata or local scope invalid; review again",
+                            ));
+                        }
+                    }
+                }
+            }
+            Command::ReplacementPage(page) => {
+                if self.screen == Screen::ReplacementReview
+                    && let Some(r) = self.replacement.as_mut()
+                    && page < r.ranges.len()
+                    && page.abs_diff(r.page) == 1
+                {
+                    r.page = page;
+                    r.viewed[page] = true;
+                }
+            }
+            Command::ConfirmReplacement => {
+                if self.screen != Screen::ReplacementReview {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "replacement review closed",
+                    ));
+                }
+                let r = self
+                    .replacement
+                    .as_ref()
+                    .ok_or(rescue_core::RescueError::Invalid("replacement unavailable"))?;
+                if r.project != self.project()?.id()
+                    || r.viewed.is_empty()
+                    || !r.viewed.iter().all(|v| *v)
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "view every replacement page first",
+                    ));
+                }
+                let r = self.replacement.as_mut().unwrap();
+                let review = r
+                    .review
+                    .take()
+                    .ok_or(rescue_core::RescueError::Invalid("review unavailable"))?;
+                let digest = std::mem::take(&mut r.digest);
+                let result = self.sync_store().confirm_replacement_attempt(
+                    self.store()?,
+                    review,
+                    self.tree_snapshot
+                        .as_ref()
+                        .ok_or(rescue_core::RescueError::Invalid("snapshot unavailable"))?,
+                    &digest,
+                );
+                match result {
+                    Ok(journaled) => {
+                        let sequence = journaled.record().sequence();
+                        drop(journaled); // No dispatch authority or body retained.
+                        let r = self.replacement.as_mut().unwrap();
+                        r.document = String::new();
+                        r.ranges.clear();
+                        r.viewed.clear();
+                        r.planned_sequence = Some(sequence);
+                        self.choose_screen(Screen::ReplacementPlanned);
+                    }
+                    Err(_) => {
+                        self.choose_screen(Screen::RemoteTreeResult);
+                        return Err(rescue_core::RescueError::Invalid(
+                            "replacement changed or attempt not confirmed; review again",
+                        ));
+                    }
+                }
+            }
+            Command::CancelReplacement => {
+                if !matches!(
+                    self.screen,
+                    Screen::ReplacementDetails
+                        | Screen::ReplacementReview
+                        | Screen::ReplacementPlanned
+                ) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "replacement review closed",
+                    ));
+                }
+                self.choose_screen(Screen::RemoteTreeResult);
+            }
+            Command::OpenAttemptJournal | Command::BackAttemptJournal => {
+                if !matches!(
+                    self.screen,
+                    Screen::SyncReadiness
+                        | Screen::ReplacementPlanned
+                        | Screen::AttemptCancelReview
+                ) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "open sync readiness first",
+                    ));
+                }
+                self.attempt_journal = self
+                    .sync_store()
+                    .attempts_read_only(self.store()?, self.project()?.id())?;
+                self.attempt_page = 0;
+                self.choose_screen(Screen::AttemptJournal);
+            }
+            Command::AttemptPage(page) => {
+                if self.screen == Screen::AttemptJournal {
+                    self.attempt_page = page.min(self.attempt_journal.len().div_ceil(4).max(1) - 1);
+                }
+            }
+            Command::ReviewCancelAttempt(sequence, revision) => {
+                if self.screen != Screen::AttemptJournal {
+                    return Err(rescue_core::RescueError::Invalid("attempt journal closed"));
+                }
+                use rescue_core::memory_sync_state::SyncAttemptStatus;
+                let project = self.project()?.id().to_owned();
+                if !self.attempt_journal.iter().any(|r| {
+                    r.project_id() == project
+                        && r.sequence() == sequence
+                        && r.revision() == revision
+                        && r.status() == SyncAttemptStatus::Planned
+                }) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "planned attempt unavailable",
+                    ));
+                }
+                self.attempt_cancel = Some((project, sequence, revision));
+                self.choose_screen(Screen::AttemptCancelReview);
+            }
+            Command::ConfirmCancelAttempt => {
+                if self.screen != Screen::AttemptCancelReview {
+                    return Err(rescue_core::RescueError::Invalid("cancel review closed"));
+                }
+                let (project, sequence, revision) =
+                    self.attempt_cancel
+                        .take()
+                        .ok_or(rescue_core::RescueError::Invalid(
+                            "cancel review unavailable",
+                        ))?;
+                if project != self.project()?.id() {
+                    return Err(rescue_core::RescueError::Invalid("project changed"));
+                }
+                let outcome = self.sync_store().cancel_planned_attempt(
+                    self.store()?,
+                    &project,
+                    sequence,
+                    revision,
+                );
+                self.attempt_journal = self
+                    .sync_store()
+                    .attempts_read_only(self.store()?, &project)?;
+                self.attempt_page = 0;
+                self.choose_screen(Screen::AttemptJournal);
+                outcome?;
+            }
             Command::ReviewPublicNote(path) => {
                 if self.screen != Screen::RemoteTreeResult {
                     return Err(rescue_core::RescueError::Invalid(
@@ -3972,6 +4331,11 @@ impl Controller {
                         | Screen::PlanReview
                         | Screen::PlanSaved
                         | Screen::PlanHistory
+                        | Screen::ReplacementDetails
+                        | Screen::ReplacementReview
+                        | Screen::ReplacementPlanned
+                        | Screen::AttemptJournal
+                        | Screen::AttemptCancelReview
                         | Screen::GitNoteRequest
                         | Screen::GitNoteWaiting
                         | Screen::GitNoteReview
@@ -4166,6 +4530,9 @@ impl Controller {
             Screen::PlanSelect => self.sync_plan.as_ref().map_or(0, |r| r.page),
             Screen::PlanReview => self.sync_plan.as_ref().map_or(0, |r| r.review_page),
             Screen::PlanHistory => self.sync_plan_history_page,
+            Screen::ReplacementDetails => self.replacement.as_ref().map_or(0, |r| r.fields.len()),
+            Screen::ReplacementReview => self.replacement.as_ref().map_or(0, |r| r.page),
+            Screen::AttemptJournal => self.attempt_page,
             Screen::AssociationAnchor => self
                 .association_review
                 .as_ref()
@@ -4228,6 +4595,11 @@ impl Controller {
             Screen::PlanReview => "Review local sync plan",
             Screen::PlanSaved => "Sync plan receipt",
             Screen::PlanHistory => "Sync plan history",
+            Screen::ReplacementDetails => "Replacement commit details",
+            Screen::ReplacementReview => "Review offline replacement",
+            Screen::ReplacementPlanned => "Local replacement planned",
+            Screen::AttemptJournal => "Sync attempt journal",
+            Screen::AttemptCancelReview => "Review cancel planned attempt",
             Screen::GitNoteRequest => "Review Git note request",
             Screen::GitNoteWaiting => "Public Git note retrieval",
             Screen::GitNoteReview => "Review downloaded Git note",
@@ -4916,6 +5288,7 @@ impl Controller {
                                         "Confirm local plan receipt (no execution)",
                                         Command::ConfirmSyncPlan,
                                     );
+                                    for row in review.comparisons().iter().filter(|row|row.kind()==rescue_core::memory_sync_state::SyncNoteChangeKind::Different && row.remote_blob_id().is_some() && row.local_blob_id().is_some()){if let Some(id)=row.local_note_id(){p.button(format!("Review offline replacement: {}",safe_context_text(row.path())),Command::OpenReplacement(id));}}
                                 }
                             }
                         }
@@ -4977,6 +5350,141 @@ impl Controller {
                     "Back to Sync readiness",
                     Command::Screen(Screen::SyncReadiness),
                 );
+            }
+            Screen::ReplacementDetails | Screen::ReplacementReview | Screen::ReplacementPlanned => {
+                p.secondary("Offline draft for ONE existing Markdown blob against historical snapshot; user-asserted vault association only. No source or GitHub changes, no authenticated authority, no dispatch or automatic retry.");
+                if let Some(r) = &self.replacement {
+                    p.heading(format!(
+                        "Private copy #{} · association {}",
+                        r.note_id, r.association_revision
+                    ));
+                    match self.screen {
+                        Screen::ReplacementDetails => {
+                            let i = r.fields.len();
+                            if let Some(label) = REPLACEMENT_FIELDS.get(i) {
+                                p.heading(format!("Commit detail {} of 5", i + 1));
+                                p.secondary("Enter explicit author/committer metadata, not a verified GitHub identity. Never enter a token or password.");
+                                if i == 2 {
+                                    p.secondary(
+                                        "Seconds since 1970-01-01 UTC; no timestamp is guessed.",
+                                    );
+                                }
+                                if i == 3 {
+                                    p.secondary(
+                                        "Example: +0800. Enter the actual intended offset.",
+                                    );
+                                }
+                                p.input(label, String::new(), i == 2);
+                                p.button(
+                                    if i == 4 {
+                                        "Prepare exact offline review"
+                                    } else {
+                                        "Next commit detail"
+                                    },
+                                    Command::ReplacementField,
+                                );
+                            }
+                        }
+                        Screen::ReplacementReview => {
+                            p.heading(format!("Review page {} of {}", r.page + 1, r.ranges.len()));
+                            p.secondary(format!("{} of {} pages viewed. Inert escaped representation; private content may be sensitive.",r.viewed.iter().filter(|v|**v).count(),r.ranges.len()));
+                            if let Some(range) = r.ranges.get(r.page) {
+                                p.widgets.push(Widget::Text(
+                                    safe_context_text(&r.document[range.clone()]),
+                                    6,
+                                ));
+                            }
+                            if r.page > 0 {
+                                p.button(
+                                    "Previous review page",
+                                    Command::ReplacementPage(r.page - 1),
+                                );
+                            }
+                            if r.page + 1 < r.ranges.len() {
+                                p.button("Next review page", Command::ReplacementPage(r.page + 1));
+                            }
+                            if !r.viewed.is_empty() && r.viewed.iter().all(|v| *v) {
+                                p.button(
+                                    "Record Planned locally (no dispatch)",
+                                    Command::ConfirmReplacement,
+                                );
+                            }
+                        }
+                        Screen::ReplacementPlanned => {
+                            p.heading(format!(
+                                "Local attempt #{}",
+                                r.planned_sequence.unwrap_or(0)
+                            ));
+                            p.text("Planned only. No credentials, network request or Git update. Exact draft bytes and inert intent discarded; receipt metadata retained. Cancel the planned attempt in the journal if no longer needed.");
+                            p.button("Open attempt journal", Command::OpenAttemptJournal);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                p.button("Back to tree (discard draft)", Command::CancelReplacement);
+            }
+            Screen::AttemptJournal => {
+                p.heading("Historical local attempt journal");
+                p.secondary("Status reflects recorded evidence only. Local rehearsal is not a remote update. No automatic retry or dispatch.");
+                let pages = self.attempt_journal.len().div_ceil(4).max(1);
+                p.secondary(format!(
+                    "Attempts page {} of {pages}",
+                    self.attempt_page + 1
+                ));
+                if self.attempt_journal.is_empty() {
+                    p.text("No attempts recorded for this project.");
+                }
+                for r in self
+                    .attempt_journal
+                    .iter()
+                    .skip(self.attempt_page * 4)
+                    .take(4)
+                {
+                    p.heading(format!(
+                        "Attempt #{} · revision {}",
+                        r.sequence(),
+                        r.revision()
+                    ));
+                    p.text(attempt_status_label(r));
+                    p.secondary(format!(
+                        "{} / {} · {}",
+                        safe_context_text(r.owner()),
+                        safe_context_text(r.repo()),
+                        safe_context_text(r.branch())
+                    ));
+                    p.secondary(format!("Old {}\nNew {}", r.old_oid(), r.new_oid()));
+                    if r.status() == rescue_core::memory_sync_state::SyncAttemptStatus::Planned {
+                        p.button(
+                            "Review cancellation of this planned attempt",
+                            Command::ReviewCancelAttempt(r.sequence(), r.revision()),
+                        );
+                    }
+                }
+                if self.attempt_page > 0 {
+                    p.button(
+                        "Previous attempts",
+                        Command::AttemptPage(self.attempt_page - 1),
+                    );
+                }
+                if self.attempt_page + 1 < pages {
+                    p.button("Next attempts", Command::AttemptPage(self.attempt_page + 1));
+                }
+                p.button(
+                    "Back to Sync readiness",
+                    Command::Screen(Screen::SyncReadiness),
+                );
+            }
+            Screen::AttemptCancelReview => {
+                if let Some((project, sequence, revision)) = &self.attempt_cancel {
+                    p.heading(format!("Cancel local planned attempt #{sequence}"));
+                    p.text(format!(
+                        "Project {} · attempt revision {revision}",
+                        safe_context_text(project)
+                    ));
+                    p.secondary("A still-Planned record is marked Not sent. No remote cancellation, retry or change. If status changed, confirmation fails closed.");
+                    p.button("Confirm local cancellation", Command::ConfirmCancelAttempt);
+                }
+                p.button("Keep planned attempt", Command::BackAttemptJournal);
             }
             Screen::GitNoteRequest
             | Screen::GitNoteWaiting
@@ -5663,6 +6171,12 @@ impl Controller {
                         "Read confirmed metadata-only comparison receipts",
                         "Local",
                         Command::OpenSyncPlanHistory,
+                    );
+                    p.row(
+                        "Sync attempt journal",
+                        "Review historical local or transport evidence; cancel planned attempts",
+                        "Local",
+                        Command::OpenAttemptJournal,
                     );
                 }
 
@@ -6650,6 +7164,9 @@ fn primary_action(cmd: &Command) -> bool {
             | Command::ConfirmAssociation
             | Command::PrepareSyncPlan
             | Command::ConfirmSyncPlan
+            | Command::ReplacementField
+            | Command::ConfirmReplacement
+            | Command::ConfirmCancelAttempt
             | Command::BeginPublicNote
             | Command::ApprovePublicNote
             | Command::BeginGitIndex(_)
@@ -9625,6 +10142,139 @@ mod tests {
         assert!(!history.contains("local-only private body"));
         assert!(c.back());
         assert_eq!(c.screen, Screen::SyncReadiness);
+    }
+
+    #[test]
+    fn replacement_review_requires_all_pages_and_journals_only_metadata_then_cancels() {
+        use rescue_core::memory_sync_state::{SyncAttemptEvidence, SyncAttemptStatus};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Workspace");
+        let project = c.project().unwrap().id().to_owned();
+        let lib = c.memory_library();
+        let body = format!(
+            "# private exact replacement\n{}\u{202e}\n",
+            "x".repeat(1300)
+        );
+        let id = lib
+            .commit_provider_import(
+                lib.prepare_provider_import(
+                    "com.example.documents",
+                    "root",
+                    "note",
+                    "Note.md",
+                    body.as_bytes(),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .0;
+        lib.set_project_link(id, &project, false, true).unwrap();
+        let (request, snapshot) = typed_tree_fixture();
+        set_typed_tree(&mut c, request, snapshot);
+        command(&mut c, Command::OpenVaultAssociation, "");
+        command(&mut c, Command::SelectAssociationAnchor(id), "");
+        for i in 1..c.association_review.as_ref().unwrap().ranges.len() {
+            command(&mut c, Command::AssociationReviewPage(i), "");
+        }
+        command(&mut c, Command::ConfirmAssociation, "");
+        command(&mut c, Command::OpenSyncPlan, "");
+        command(&mut c, Command::ToggleSyncPlanCopy(id), "");
+        command(&mut c, Command::PrepareSyncPlan, "");
+        c.execute(Command::OpenReplacement(id), String::new());
+        assert!(!c.error.is_empty());
+        for i in 1..c.sync_plan.as_ref().unwrap().ranges.len() {
+            command(&mut c, Command::SyncPlanReviewPage(i), "");
+        }
+        command(&mut c, Command::OpenReplacement(id), "");
+        c.execute(Command::ReplacementField, "ghp_fixture".into());
+        assert!(!c.error.is_empty());
+        assert!(c.replacement.as_ref().unwrap().fields.is_empty() && c.draft.is_empty());
+        for input in [
+            "Fixture author",
+            "fixture@example.invalid",
+            "1700000000",
+            "+0800",
+            "Reviewed fixture replacement",
+        ] {
+            command(&mut c, Command::ReplacementField, input);
+        }
+        assert_eq!(c.screen, Screen::ReplacementReview);
+        let r = c.replacement.as_ref().unwrap();
+        assert!(r.document.ends_with(&body));
+        assert!(r.fields.is_empty());
+        let pages = r.ranges.len();
+        c.execute(Command::ConfirmReplacement, String::new());
+        assert!(!c.error.is_empty());
+        assert!(
+            c.sync_store()
+                .attempts_read_only(c.store().unwrap(), &project)
+                .unwrap()
+                .is_empty()
+        );
+        command(&mut c, Command::ReplacementPage(pages - 1), "");
+        assert_eq!(c.replacement.as_ref().unwrap().page, 0);
+        for i in 1..pages {
+            command(&mut c, Command::ReplacementPage(i), "");
+        }
+        lib.set_project_link(id, &project, true, false).unwrap();
+        c.execute(Command::ConfirmReplacement, String::new());
+        assert!(!c.error.is_empty());
+        assert_eq!(c.screen, Screen::RemoteTreeResult);
+        assert!(c.replacement.is_none());
+        assert!(
+            c.sync_store()
+                .attempts_read_only(c.store().unwrap(), &project)
+                .unwrap()
+                .is_empty()
+        );
+        lib.set_project_link(id, &project, false, true).unwrap();
+        command(&mut c, Command::OpenSyncPlan, "");
+        command(&mut c, Command::ToggleSyncPlanCopy(id), "");
+        command(&mut c, Command::PrepareSyncPlan, "");
+        for i in 1..c.sync_plan.as_ref().unwrap().ranges.len() {
+            command(&mut c, Command::SyncPlanReviewPage(i), "");
+        }
+        command(&mut c, Command::OpenReplacement(id), "");
+        for input in [
+            "Fixture author",
+            "fixture@example.invalid",
+            "1700000000",
+            "+0800",
+            "Reviewed fixture replacement",
+        ] {
+            command(&mut c, Command::ReplacementField, input);
+        }
+        for i in 1..c.replacement.as_ref().unwrap().ranges.len() {
+            command(&mut c, Command::ReplacementPage(i), "");
+        }
+        command(&mut c, Command::ConfirmReplacement, "");
+        assert_eq!(c.screen, Screen::ReplacementPlanned);
+        assert!(c.replacement.as_ref().unwrap().document.is_empty());
+        let journal = c
+            .sync_store()
+            .attempts_read_only(c.store().unwrap(), &project)
+            .unwrap();
+        assert_eq!(journal.len(), 1);
+        assert_eq!(journal[0].status(), SyncAttemptStatus::Planned);
+        assert_eq!(journal[0].evidence(), SyncAttemptEvidence::LocalPlan);
+        assert_eq!(lib.get(id).unwrap().body, body);
+        command(&mut c, Command::OpenAttemptJournal, "");
+        assert!(c.replacement.is_none() && c.tree_snapshot.is_none());
+        assert!(!format!("{:?}", c.presentation().widgets).contains("private exact replacement"));
+        c.execute(Command::ConfirmCancelAttempt, String::new());
+        assert!(!c.error.is_empty());
+        command(
+            &mut c,
+            Command::ReviewCancelAttempt(journal[0].sequence(), journal[0].revision()),
+            "",
+        );
+        assert_eq!(c.screen, Screen::AttemptCancelReview);
+        command(&mut c, Command::ConfirmCancelAttempt, "");
+        assert_eq!(c.screen, Screen::AttemptJournal);
+        assert_eq!(c.attempt_journal[0].status(), SyncAttemptStatus::NotSent);
+        assert_eq!(lib.get(id).unwrap().body, body);
     }
 
     #[cfg(not(feature = "authenticated-git"))]
