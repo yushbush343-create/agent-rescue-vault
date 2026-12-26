@@ -16,6 +16,7 @@ enum Screen {
     AuthReview,
     AuthEntry,
     AuthRefsResult,
+    AuthTreeResult,
     Notes,
     GitSnapshot,
     RemoteRefs,
@@ -78,6 +79,8 @@ enum Command {
     CancelAuthenticatedRefs,
     #[cfg(feature = "authenticated-git")]
     AuthRefsPage(usize),
+    #[cfg(feature = "authenticated-git")]
+    SelectAuthenticatedBranch(usize),
     SearchNotes,
     ProjectNotes,
     AllNotes,
@@ -206,6 +209,9 @@ enum Widget {
         request_id: i64,
         owner: String,
         repo: String,
+        branch: String,
+        oid: String,
+        purpose: i32,
     },
     SecondaryButton(String, Command),
     FocusRow(String, String, String),
@@ -870,11 +876,14 @@ struct Controller {
     history_query: String,
     sync_readiness: Option<SyncReadinessFacts>,
     auth_target: Option<(String, String)>,
+    auth_branch: Option<(String, String)>,
     auth_pending: Option<i64>,
     auth_page: usize,
     auth_notice: String,
     #[cfg(feature = "authenticated-git")]
     auth_refs: Option<rescue_core::git_authenticated_transport::AuthenticatedGitRefs>,
+    #[cfg(feature = "authenticated-git")]
+    auth_tree: Option<rescue_core::git_authenticated_transport::AuthenticatedGitSnapshot>,
     association_readiness: AssociationReadiness,
     association_review: Option<LocalAssociationReview>,
     sync_plan: Option<LocalSyncPlan>,
@@ -978,11 +987,14 @@ impl Controller {
             history_query: String::new(),
             sync_readiness: None,
             auth_target: None,
+            auth_branch: None,
             auth_pending: None,
             auth_page: 0,
             auth_notice: String::new(),
             #[cfg(feature = "authenticated-git")]
             auth_refs: None,
+            #[cfg(feature = "authenticated-git")]
+            auth_tree: None,
             association_readiness: AssociationReadiness::Unknown,
             association_review: None,
             sync_plan: None,
@@ -1066,7 +1078,8 @@ impl Controller {
             Screen::AuthTarget
             | Screen::AuthReview
             | Screen::AuthEntry
-            | Screen::AuthRefsResult => Command::CancelAuthenticatedRefs,
+            | Screen::AuthRefsResult
+            | Screen::AuthTreeResult => Command::CancelAuthenticatedRefs,
             Screen::ImportPath | Screen::VaultSourcePath => Command::Screen(Screen::Notes),
             Screen::VaultSourceWaiting | Screen::VaultSourceReview => Command::CancelVaultSource,
             Screen::RemoteRefs => {
@@ -1182,20 +1195,30 @@ impl Controller {
     fn choose_screen(&mut self, screen: Screen) {
         if !matches!(
             screen,
-            Screen::AuthReview | Screen::AuthEntry | Screen::AuthRefsResult
+            Screen::AuthReview
+                | Screen::AuthEntry
+                | Screen::AuthRefsResult
+                | Screen::AuthTreeResult
         ) {
             self.auth_target = None;
+            self.auth_branch = None;
         }
         if screen != Screen::AuthEntry {
             self.auth_pending = None;
         }
-        if screen != Screen::AuthRefsResult {
+        if !matches!(screen, Screen::AuthRefsResult | Screen::AuthTreeResult) {
             self.auth_notice.clear();
             self.auth_page = 0;
+        }
+        if screen != Screen::AuthRefsResult {
             #[cfg(feature = "authenticated-git")]
             {
                 self.auth_refs = None;
             }
+        }
+        #[cfg(feature = "authenticated-git")]
+        if screen != Screen::AuthTreeResult {
+            self.auth_tree = None;
         }
         if screen == Screen::Settings && self.screen != Screen::Settings {
             self.settings_return = self.screen;
@@ -1518,12 +1541,21 @@ impl Controller {
     #[cfg(feature = "authenticated-git")]
     fn auth_scope(&self) -> Option<crate::credential_read::ReadScope> {
         let (owner, repo) = self.auth_target.as_ref()?;
-        crate::credential_read::ReadScope::refs(owner, repo)
+        match &self.auth_branch {
+            Some((branch, oid)) => {
+                crate::credential_read::ReadScope::tree(owner, repo, branch, oid)
+            }
+            None => crate::credential_read::ReadScope::refs(owner, repo),
+        }
     }
     fn discard_auth_state(&mut self) -> bool {
         if matches!(
             self.screen,
-            Screen::AuthTarget | Screen::AuthReview | Screen::AuthEntry | Screen::AuthRefsResult
+            Screen::AuthTarget
+                | Screen::AuthReview
+                | Screen::AuthEntry
+                | Screen::AuthRefsResult
+                | Screen::AuthTreeResult
         ) {
             self.choose_screen(Screen::SyncReadiness);
             true
@@ -1545,19 +1577,28 @@ impl Controller {
         }
         self.auth_pending = None;
         self.auth_refs = None;
+        self.auth_tree = None;
         self.auth_page = 0;
         self.auth_notice=match (status,outcome){
-            (1,Some(Ok(ReadObservation::Refs(refs)))) if self.auth_target.as_ref().is_some_and(|(owner,repo)|refs.owner()==owner && refs.repo()==repo)=>{
+            (1,Some(Ok(ReadObservation::Refs(refs)))) if self.auth_branch.is_none() && self.auth_target.as_ref().is_some_and(|(owner,repo)|refs.owner()==owner && refs.repo()==repo)=>{
                 self.auth_refs=Some(refs);
                 "Credentialed repository references observed. This is a historical read, not proof of account ownership or a connected account.".into()
+            }
+            (1,Some(Ok(ReadObservation::Tree(tree)))) if self.auth_target.as_ref().is_some_and(|(owner,repo)|tree.owner()==owner && tree.repo()==repo) && self.auth_branch.as_ref().is_some_and(|(branch,oid)|tree.branch()==branch && tree.commit_id()==oid)=>{
+                self.auth_tree=Some(tree);
+                "Credentialed depth-one selected tree structurally validated at the reviewed commit. Historical observation only; no parent history, account connection, import or sync.".into()
             }
             (1,Some(Err(GitAuthError::Unauthorized)))=>"Credentials rejected or access forbidden. No retry made; enter a fresh reviewed request.".into(),
             (1,Some(Err(GitAuthError::InvalidCredential|GitAuthError::InvalidScope)))=>"Credential or reviewed target was invalid. No account connection established.".into(),
             (1,Some(Err(GitAuthError::RateLimited)))=>"Repository read rate limited. No retry made.".into(),
             (0,_)=>"One-time read cancelled; result and credentials discarded. A running request may already have contacted the reviewed host.".into(),
-            _=>"Credentialed refs not confirmed. No result retained; the target, connection or a response limit may be unavailable, or another request may still be finishing.".into(),
+            _=>"Credentialed read not confirmed. No result retained; the target, connection or a response limit may be unavailable, or another request may still be finishing.".into(),
         };
-        self.choose_screen(Screen::AuthRefsResult);
+        self.choose_screen(if self.auth_branch.is_some() {
+            Screen::AuthTreeResult
+        } else {
+            Screen::AuthRefsResult
+        });
     }
     fn sync_store(&self) -> rescue_core::memory_sync_state::SyncStateStore {
         rescue_core::memory_sync_state::SyncStateStore::new(&self.root)
@@ -2381,6 +2422,37 @@ impl Controller {
                 }
             }
             #[cfg(feature = "authenticated-git")]
+            Command::SelectAuthenticatedBranch(index) => {
+                if self.screen != Screen::AuthRefsResult
+                    || self.auth_pending.is_some()
+                    || index / 6 != self.auth_page
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "review credentialed refs first",
+                    ));
+                }
+                let (branch, oid) = self
+                    .auth_refs
+                    .as_ref()
+                    .and_then(|r| r.refs().branches.iter().nth(index))
+                    .ok_or(rescue_core::RescueError::Invalid(
+                        "branch observation unavailable",
+                    ))?;
+                let (owner, repo) = self
+                    .auth_target
+                    .as_ref()
+                    .ok_or(rescue_core::RescueError::Invalid("target unavailable"))?;
+                if safe_auth_ref_label(branch) != *branch
+                    || crate::credential_read::ReadScope::tree(owner, repo, branch, oid).is_none()
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "branch not eligible for credentialed tree review",
+                    ));
+                }
+                self.auth_branch = Some((branch.clone(), oid.clone()));
+                self.choose_screen(Screen::AuthReview);
+            }
+            #[cfg(feature = "authenticated-git")]
             Command::AuthRefsPage(page) => {
                 if self.screen == Screen::AuthRefsResult {
                     self.auth_page = page.min(
@@ -2388,6 +2460,10 @@ impl Controller {
                             .as_ref()
                             .map_or(0, |r| r.refs().branches.len().div_ceil(6).saturating_sub(1)),
                     );
+                } else if self.screen == Screen::AuthTreeResult {
+                    self.auth_page = page.min(self.auth_tree.as_ref().map_or(0, |r| {
+                        r.snapshot().markdown().len().div_ceil(4).saturating_sub(1)
+                    }));
                 }
             }
             Command::RefreshSyncReadiness => {
@@ -3876,6 +3952,7 @@ impl Controller {
                         | Screen::AuthReview
                         | Screen::AuthEntry
                         | Screen::AuthRefsResult
+                        | Screen::AuthTreeResult
                         | Screen::ReconcileLabel
                         | Screen::ReconcileSelect
                         | Screen::ReconcileResult
@@ -4084,7 +4161,7 @@ impl Controller {
             Screen::Notes => self.notes_page,
             Screen::GitSnapshot => self.git_page,
             Screen::RemoteRefs => self.remote_page,
-            Screen::AuthRefsResult => self.auth_page,
+            Screen::AuthRefsResult | Screen::AuthTreeResult => self.auth_page,
             Screen::RemoteTreeResult => self.tree_page,
             Screen::PlanSelect => self.sync_plan.as_ref().map_or(0, |r| r.page),
             Screen::PlanReview => self.sync_plan.as_ref().map_or(0, |r| r.review_page),
@@ -4137,6 +4214,7 @@ impl Controller {
             Screen::AuthReview => "Review one-time Git read",
             Screen::AuthEntry => "One-time Git credential entry",
             Screen::AuthRefsResult => "Credentialed Git refs result",
+            Screen::AuthTreeResult => "Credentialed Git tree result",
             Screen::Notes => "Imported notes",
             Screen::GitSnapshot => "Git conflict snapshot",
             Screen::RemoteRefs => "Public Git remote",
@@ -4348,7 +4426,8 @@ impl Controller {
             Screen::AuthTarget
             | Screen::AuthReview
             | Screen::AuthEntry
-            | Screen::AuthRefsResult => {
+            | Screen::AuthRefsResult
+            | Screen::AuthTreeResult => {
                 if !cfg!(feature = "authenticated-git") {
                     p.text("Credentialed Git reads are not enabled in this build.");
                     p.button("Back to Sync readiness", Command::CancelAuthenticatedRefs);
@@ -4362,9 +4441,17 @@ impl Controller {
                     p.button("Cancel", Command::CancelAuthenticatedRefs);
                 } else if let Some((owner, repo)) = &self.auth_target {
                     p.heading(format!("{owner}/{repo}"));
+                    if let Some((branch, oid)) = &self.auth_branch {
+                        p.text(format!("Reviewed branch: {branch}"));
+                        p.secondary(format!("Reviewed commit: {oid}"));
+                    }
                     match self.screen {
                         Screen::AuthReview => {
-                            p.text("Purpose: discover Git references once from this exact GitHub repository over HTTPS.");
+                            if self.auth_branch.is_some() {
+                                p.text("Purpose: fetch only the reviewed branch tip as a depth-one Git tree over HTTPS. Fresh credentials required. If the tip changed, stop; no automatic retry.");
+                            } else {
+                                p.text("Purpose: discover Git references once from this exact GitHub repository over HTTPS.");
+                            }
                             p.secondary("Use an appropriately read-scoped GitHub token. Agent Rescue cannot inspect its permissions. The next screen takes one-time masked credentials, never stores them, and only submits after your explicit action. No checkout, account connection, upload, commit, push or sync.");
                             p.button(
                                 "Continue to one-time credential entry",
@@ -4380,6 +4467,15 @@ impl Controller {
                                     request_id,
                                     owner: owner.clone(),
                                     repo: repo.clone(),
+                                    branch: self
+                                        .auth_branch
+                                        .as_ref()
+                                        .map_or(String::new(), |(b, _)| b.clone()),
+                                    oid: self
+                                        .auth_branch
+                                        .as_ref()
+                                        .map_or(String::new(), |(_, o)| o.clone()),
+                                    purpose: if self.auth_branch.is_some() { 2 } else { 1 },
                                 });
                             }
                         }
@@ -4405,11 +4501,26 @@ impl Controller {
                                     "Branches page {} of {pages}",
                                     self.auth_page + 1
                                 ));
-                                for (name, oid) in
-                                    refs.branches.iter().skip(self.auth_page * 6).take(6)
+                                for (index, (name, oid)) in refs
+                                    .branches
+                                    .iter()
+                                    .enumerate()
+                                    .skip(self.auth_page * 6)
+                                    .take(6)
                                 {
                                     p.text(format!("{:?}", safe_auth_ref_label(name)));
                                     p.secondary(oid);
+                                    if safe_auth_ref_label(name) == *name
+                                        && crate::credential_read::ReadScope::tree(
+                                            owner, repo, name, oid,
+                                        )
+                                        .is_some()
+                                    {
+                                        p.button(
+                                            "Review depth-one tree for this branch",
+                                            Command::SelectAuthenticatedBranch(index),
+                                        );
+                                    }
                                 }
                                 if self.auth_page > 0 {
                                     p.button(
@@ -4424,6 +4535,47 @@ impl Controller {
                                     );
                                 }
                                 p.secondary("Credential supplied for one request; public repository access may not prove account authorization. These historical refs are not public-origin snapshot evidence and do not authorize any write. Result is discarded when leaving this screen.");
+                            }
+                            p.button(
+                                "Back to Sync readiness (discard result)",
+                                Command::CancelAuthenticatedRefs,
+                            );
+                        }
+                        Screen::AuthTreeResult => {
+                            p.text(&self.auth_notice);
+                            #[cfg(feature = "authenticated-git")]
+                            if let Some(result) = &self.auth_tree {
+                                let snapshot = result.snapshot();
+                                p.secondary(format!("Root tree: {}", snapshot.root_tree_id()));
+                                p.secondary(format!("{} tree entries; {} decoded objects; {} bounded Markdown paths; {} excluded Markdown paths",snapshot.entry_count(),result.object_count(),snapshot.markdown().len(),snapshot.skipped_markdown_count()));
+                                let pages = snapshot.markdown().len().div_ceil(4).max(1);
+                                p.heading(format!(
+                                    "Markdown paths page {} of {pages}",
+                                    self.auth_page + 1
+                                ));
+                                for row in
+                                    snapshot.markdown().iter().skip(self.auth_page * 4).take(4)
+                                {
+                                    p.text(format!("{:?}", safe_auth_ref_label(row.path())));
+                                    p.secondary(format!(
+                                        "Blob: {} • {} bytes",
+                                        row.object_id(),
+                                        row.byte_count()
+                                    ));
+                                }
+                                if self.auth_page > 0 {
+                                    p.button(
+                                        "Previous paths",
+                                        Command::AuthRefsPage(self.auth_page - 1),
+                                    );
+                                }
+                                if self.auth_page + 1 < pages {
+                                    p.button(
+                                        "Next paths",
+                                        Command::AuthRefsPage(self.auth_page + 1),
+                                    );
+                                }
+                                p.secondary("Private repository metadata is held only for this screen. No note bodies, import, association, write or sync. This is not public-origin evidence.");
                             }
                             p.button(
                                 "Back to Sync readiness (discard result)",
@@ -6572,15 +6724,20 @@ mod jni_bridge {
                     request_id,
                     owner,
                     repo,
+                    branch,
+                    oid,
+                    purpose,
                 } => {
                     let owner = env.new_string(owner)?;
                     let repo = env.new_string(repo)?;
-                    let empty = env.new_string("")?;
+                    let branch = env.new_string(branch)?;
+                    let oid = env.new_string(oid)?;
                     env.call_method(activity,jni_str!("addCredentialFields"),jni_sig!("(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V"),
-                        &[JValue::Long(request_id),JValue::Object(owner.as_ref()),JValue::Object(repo.as_ref()),JValue::Object(empty.as_ref()),JValue::Object(empty.as_ref()),JValue::Int(1)])?.v()?;
+                        &[JValue::Long(request_id),JValue::Object(owner.as_ref()),JValue::Object(repo.as_ref()),JValue::Object(branch.as_ref()),JValue::Object(oid.as_ref()),JValue::Int(purpose)])?.v()?;
                     env.delete_local_ref(owner);
                     env.delete_local_ref(repo);
-                    env.delete_local_ref(empty);
+                    env.delete_local_ref(branch);
+                    env.delete_local_ref(oid);
                 }
                 Widget::Choice(label, cmd, selected) => {
                     let index = s
@@ -7228,17 +7385,17 @@ mod jni_bridge {
         use zeroize::Zeroizing;
         owner
             .with_env(|env| -> jni::errors::Result<jboolean> {
-                // Only refs supported in this wave. Validate nonsecret scope
-                // and consume exact registered token *before* copying credentials.
-                if purpose != 1
-                    || !branch.try_to_string(env)?.is_empty()
-                    || !reviewed_oid.try_to_string(env)?.is_empty()
-                {
-                    return Ok(false);
-                }
+                // Validate exact nonsecret scope before copying credentials.
                 let repo_owner = repo_owner.try_to_string(env)?;
                 let repo = repo.try_to_string(env)?;
-                let Some(scope) = ReadScope::refs(&repo_owner, &repo) else {
+                let branch = branch.try_to_string(env)?;
+                let oid = reviewed_oid.try_to_string(env)?;
+                let scope = match purpose {
+                    1 if branch.is_empty() && oid.is_empty() => ReadScope::refs(&repo_owner, &repo),
+                    2 => ReadScope::tree(&repo_owner, &repo, &branch, &oid),
+                    _ => None,
+                };
+                let Some(scope) = scope else {
                     return Ok(false);
                 };
                 let Some(token) = auth_token(session, request_id) else {
@@ -9483,6 +9640,8 @@ mod tests {
         c.execute(Command::OpenAuthenticatedRefs, String::new());
         assert!(!c.error.is_empty());
         assert_eq!(c.screen, Screen::SyncReadiness);
+        c.execute(Command::Screen(Screen::AuthTreeResult), String::new());
+        assert_eq!(c.screen, Screen::SyncReadiness);
         c.execute(Command::Screen(Screen::AuthEntry), String::new());
         assert!(!c.error.is_empty());
         assert!(c.auth_target.is_none() && c.auth_pending.is_none());
@@ -9517,7 +9676,7 @@ mod tests {
         command(&mut c, Command::BeginAuthenticatedRefs, "");
         assert_eq!(c.screen, Screen::AuthEntry);
         let id = c.auth_pending.unwrap();
-        assert!(c.presentation().widgets.iter().any(|w|matches!(w,Widget::CredentialFields{request_id,owner,repo} if *request_id==id&&owner=="example"&&repo=="notes")));
+        assert!(c.presentation().widgets.iter().any(|w|matches!(w,Widget::CredentialFields{request_id,owner,repo,purpose:1,..} if *request_id==id&&owner=="example"&&repo=="notes")));
         assert!(
             !c.presentation()
                 .widgets
@@ -9550,6 +9709,69 @@ mod tests {
         );
         assert!(c.back());
         assert!(c.auth_target.is_none() && c.auth_refs.is_none());
+    }
+
+    #[cfg(feature = "authenticated-git")]
+    #[test]
+    fn credentialed_tree_review_uses_fresh_exact_scope_and_drops_stale_result() {
+        use crate::credential_read::{CredentialReadRegistry, ReadScope};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::SyncReadiness), "");
+        command(&mut c, Command::OpenAuthenticatedRefs, "");
+        command(&mut c, Command::ReviewAuthenticatedTarget, "example/notes");
+        command(&mut c, Command::BeginAuthenticatedRefs, "");
+        let first = c.auth_pending.unwrap();
+        c.finish_authenticated_refs(first, 2, None);
+        c.execute(Command::SelectAuthenticatedBranch(0), String::new());
+        assert!(!c.error.is_empty());
+        assert!(c.auth_branch.is_none());
+        // Seed only local fixture scope (not a forged typed credentialed result).
+        // Core transport independently exercises actual typed fixture responses.
+        let oid = "a".repeat(40);
+        c.auth_branch = Some(("topic/review".into(), oid.clone()));
+        c.choose_screen(Screen::AuthReview);
+        assert!(format!("{:?}", c.presentation().widgets).contains("depth-one"));
+        assert!(
+            !c.presentation()
+                .widgets
+                .iter()
+                .any(|w| matches!(w, Widget::CredentialFields { .. }))
+        );
+        command(&mut c, Command::BeginAuthenticatedRefs, "");
+        let second = c.auth_pending.unwrap();
+        assert!(second > first);
+        assert!(c.presentation().widgets.iter().any(|w|matches!(w,Widget::CredentialFields{request_id,owner,repo,branch,oid:tip,purpose:2} if *request_id==second && owner=="example" && repo=="notes" && branch=="topic/review" && tip==&oid)));
+        let scope = c.auth_scope().unwrap();
+        let mut registry = CredentialReadRegistry::default();
+        let token = auth_token(1, second).unwrap();
+        assert!(registry.register(token, scope.clone()));
+        assert!(
+            registry
+                .start(token, &ReadScope::refs("example", "notes").unwrap())
+                .is_none()
+        );
+        assert!(
+            registry
+                .start(
+                    token,
+                    &ReadScope::tree("example", "notes", "topic/review", &"b".repeat(40)).unwrap()
+                )
+                .is_none()
+        );
+        let ticket = registry.start(token, &scope).unwrap();
+        c.finish_authenticated_refs(first, 1, None);
+        assert_eq!(c.auth_pending, Some(second));
+        assert!(registry.finish(ticket.reject_credentials()));
+        c.finish_authenticated_refs(second, 1, registry.take(token));
+        assert_eq!(c.screen, Screen::AuthTreeResult);
+        assert!(c.auth_tree.is_none() && c.auth_refs.is_none() && c.remote_report.is_none());
+        command(&mut c, Command::AuthRefsPage(usize::MAX), "");
+        assert_eq!(c.auth_page, 0);
+        assert!(c.discard_auth_state());
+        assert!(c.auth_target.is_none() && c.auth_branch.is_none() && c.auth_tree.is_none());
+        c.finish_authenticated_refs(second, 1, None);
+        assert_eq!(c.screen, Screen::SyncReadiness);
     }
 
     #[cfg(feature = "authenticated-git")]
