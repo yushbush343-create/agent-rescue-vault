@@ -80,6 +80,8 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [x] Scoped exact existing-note replacement draft and deterministic Git object/pack generation; local temporary receive-pack rehearsal accepts exact update and rejects stale branch lease (QA27; no real remote writes)
 - [x] Opt-in one-time credentialed Git refs and exact shallow-tree metadata UI, secure masked input and stale/cancel gate (QA28 host/mock/ARM64 build; no live authentication or account connection proof)
 - [x] Scoped authenticated receive-pack transport and independent read-only ref reconciliation foundation; bounded durable write-ahead uncertainty journal with sealed outcomes (QA28 mock/isolated Git; no real remote mutation or native execute UI)
+- [x] Isolated selected historical Markdown checkout subset, exact verified digest, no-clobber atomic publication, and explicit CLI rehearsal (QA28 real temporary Git host tests; not a full worktree, Android runtime pending)
+- [x] Native offline single-note replacement review, Planned local attempt and explicit cancel; credentialed selected exact Markdown read/review (QA28 opt-in mock/host/ARM64, read approval discarded; no native push or authenticated private-copy persistence)
 - [ ] Native checkout, authenticated synchronization/commit/push, live local status and actual shared agent memory; Android runtime verification
 - [ ] UI accessibility/large-text and lifecycle acceptance on Android
 

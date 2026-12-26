@@ -316,3 +316,56 @@ manifest identity passed. Debug preview only; no device/runtime claim.
   attempt and sealed result. All tests used mock/local data, including
   stale/cancelled scope, panic/lost result, and concurrent read/write refusal.
   No live credentials, actual remote write, or write UI.
+
+## QA28 final seven-wave integrated verification
+
+| Wave | Rust all-feature passing entries | JVM default policy cases |
+|---|---:|---:|
+| 1 | 373 | 419 |
+| 2 | 394 | 463 |
+| 3 | 416 | 499 |
+| 4 | 442 | 511 |
+| 5 | 459 | 542 |
+| 6 | 476 | 613 |
+| 7 | 489 | 654 |
+
+Final default-feature Rust suite: 426 passing entries. All final Rust
+suites had zero failed or ignored; fmt, host strict Clippy (both feature
+configurations), ARM64 strict Clippy (both configurations), API35 Java
+compilation (both variants), 142 repeated opt-in credential cases and 18
+shell feature/symbol checks passed. Independent specialist test runs were
+not substituted for these integrated totals. During integration, stale
+lease diagnostic regression was reproduced/fixed, and default-only
+unreachable credential review states were explicitly documented so strict
+ARM64 lint passes without enabling credential navigation.
+
+The seven waves used six specialists in each wave (42 assignments).
+Authenticated refs, exact branch/tip shallow metadata and exact selected
+Markdown reading are opt-in, explicitly reviewed and one-time. Authenticated
+note approval is in memory and discarded, not persistent private import.
+Offline draft/attempt review, isolated selected Markdown checkout subset,
+and write-ahead credentialed dispatch/reconciliation core passed mocks
+and genuine local Git fixture tests. No live authenticated request,
+user credential, remote push, real original vault modification or physical
+Android/device test occurred. There is intentionally no native push
+button, no background retry, and no provider delivery or actual GitSync
+claim.
+
+Signed QA28 ARM64 debug previews (package dev.agentrescue.mobile.qa27,
+versionCode 28/versionName 0.1.27; distinct from QA26, same QA27 preview
+signing identity):
+- Default, auth feature off: 5,792,349 bytes, SHA256
+  21f351d88159855f978523ae950978314ef2773bef40f81c1141648fc80af5d3.
+- Opt-in credentialed read: 5,886,557 bytes, SHA256
+  83ebd43f9a84808e91d31b2850bb43ae343a23b7ecafcce1567d366e7c7d94d5.
+- Signing cert SHA256
+  ce9a239ff953be4eb40c8e28ab0aca45e977ed8bc5a6d775c577a7da618f37cb.
+- Package badging, launcher, exact JNI feature symbol inventory, ARM64
+  ELF 16KiB alignment, ZIP 16KiB alignment, CRC and v2/v3 signatures
+  verified for both. Java 8 source/target deprecation warnings only; no
+  physical install, runtime, TalkBack, memory/heat or live account pass.
+
+The remote mobile sync commit eaae680 changed only the executable mode of
+the test runner. The final local checkpoint history was rebased onto it
+without overwriting user changes; exact file contents match pre-rebase,
+only the runner mode differs. Invoke the runner via bash as documented.

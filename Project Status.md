@@ -569,3 +569,18 @@ are available without dispatch. Authenticated exact selected note review,
 isolated private historical Markdown checkout subsets, and journal-gated
 dispatch facade have mock/host/fixture evidence; no live remote credentials,
 remote write or full Git worktree. Android device acceptance is still open.
+
+### QA28 final wave 7
+Full six-specialist × seven-wave batch (42 assignments), 489 integrated
+all-feature Rust tests, 426 default Rust tests and 654 default JVM cases,
+142 opt-in reruns and 18 build-policy cases. Formatting, host and ARM64
+strict Clippy both configurations, both signed ARM64 preview APKs passed.
+Credentialed selected Markdown read is exact path/blob scoped, read-only,
+one-time and displayed for inert confirmation only. CLI checkout subset,
+durable attempt and independent ref reconciliation evidence remain bounded
+and conservative. No live authenticated requests or remote writes, no
+native push UI, no full live checkout or physical phone acceptance.
+Preserved mobile-sync main commit eaae680 (runner executable bit only).
+Actual Phase 4 acceptance still open; do not mark the entire phase or
+real agent connectivity complete. See the device acceptance protocol and
+authenticated-note private-copy design for next gates.
