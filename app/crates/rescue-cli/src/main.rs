@@ -2,7 +2,7 @@ use rescue_core::memory_export::{render_task_history, write_new_markdown};
 use rescue_core::{Project, TaskState, database::DatabaseStore as Store};
 use std::path::{Path, PathBuf};
 fn usage() -> &'static str {
-    "usage: rescue-cli <store-dir> <projects | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | check-public-remote OWNER REPO | inspect-public-pack OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-tree-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-shallow-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-shallow-tree-response ADVERTISEMENT_FILE RESPONSE_FILE BRANCH REVIEWED_SHA1 | inspect-public-note OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | inspect-pack-shallow-note-response ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | compare-pack-shallow-snapshots OWNER REPO BRANCH BEFORE_AD BEFORE_RESPONSE BEFORE_SHA1 AFTER_AD AFTER_RESPONSE AFTER_SHA1 | reconcile-note VAULT_ID NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE> (each reconciliation SOURCE: absent or file:PATH; Unix only)"
+    "usage: rescue-cli <store-dir> <projects | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | inspect-git-checkout CHECKOUT sha1|sha256 [--show-paths] | check-public-remote OWNER REPO | inspect-public-pack OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-tree-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-shallow-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-shallow-tree-response ADVERTISEMENT_FILE RESPONSE_FILE BRANCH REVIEWED_SHA1 | inspect-public-note OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | inspect-pack-shallow-note-response ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | compare-pack-shallow-snapshots OWNER REPO BRANCH BEFORE_AD BEFORE_RESPONSE BEFORE_SHA1 AFTER_AD AFTER_RESPONSE AFTER_SHA1 | reconcile-note VAULT_ID NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE> (each reconciliation SOURCE: absent or file:PATH; Unix only)"
 }
 /// Read only a caller-selected regular snapshot. Missing or inaccessible
 /// files are errors, never evidence of a deleted note. The input is not
@@ -229,6 +229,58 @@ fn print_snapshot_comparison(report: &rescue_core::git_snapshot_compare::GitSnap
     let remaining = report.changes().len().saturating_sub(MAX_PREVIEW_PATHS);
     if remaining > 0 {
         println!("{remaining} additional comparison paths not displayed");
+    }
+}
+
+/// Count-only default summary; path metadata appears solely on explicit
+/// request, with one shared cap across conflict and stage-zero paths.
+/// No body, checkout root, credentials or remote data is printed.
+fn print_checkout_observation(
+    report: &rescue_core::git_checkout_status::CheckoutReport,
+    show_paths: bool,
+) {
+    use rescue_core::git_checkout_status::TrackedPathState;
+    const MAX_PATHS: usize = 20;
+    let mut matching = 0;
+    let mut differing = 0;
+    let mut missing = 0;
+    let mut unknown = 0;
+    for row in &report.tracked {
+        match row.state {
+            TrackedPathState::RawBytesMatchIndex => matching += 1,
+            TrackedPathState::RawBytesDifferFromIndex => differing += 1,
+            TrackedPathState::Missing => missing += 1,
+            TrackedPathState::Unknown => unknown += 1,
+        }
+    }
+    println!(
+        "Read-only local checkout observation (not complete Git status or remote verification)"
+    );
+    println!("Limits: staged, untracked, mode and filters not checked");
+    println!("Observation: {:?}", report.status);
+    println!("Index entries (all stages): {}", report.index_entries);
+    println!("Index conflict paths: {}", report.conflicts.len());
+    println!("Tracked stage-zero paths: {}", report.tracked.len());
+    println!("Raw bytes matching index: {matching}");
+    println!("Raw bytes differing from index: {differing}");
+    println!("Tracked paths missing: {missing}");
+    println!("Tracked paths unknown: {unknown}");
+    if !show_paths {
+        return;
+    }
+    let conflict_count = report.conflicts.len().min(MAX_PATHS);
+    for entry in report.conflicts.iter().take(conflict_count) {
+        println!(
+            "{:?}: conflict; base={}, ours={}, theirs={}",
+            entry.path, entry.base, entry.ours, entry.theirs
+        );
+    }
+    for entry in report.tracked.iter().take(MAX_PATHS - conflict_count) {
+        println!("{:?}: {:?}", entry.path, entry.state);
+    }
+    let remaining = (report.conflicts.len() + report.tracked.len()).saturating_sub(MAX_PATHS);
+    if remaining > 0 {
+        println!("{remaining} additional checkout paths not displayed");
     }
 }
 
@@ -459,6 +511,22 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             for (name, oid) in refs.branches {
                 println!("{name:?}: {oid}");
             }
+            return Ok(());
+        }
+        ("inspect-git-checkout", [checkout, format, options @ ..]) => {
+            use rescue_core::{git_checkout_status::inspect_checkout, git_index::ObjectFormat};
+            let show_paths = match options {
+                [] => false,
+                [option] if option == "--show-paths" => true,
+                _ => return Err("checkout inspection accepts only optional --show-paths".into()),
+            };
+            let format = match format.as_str() {
+                "sha1" => ObjectFormat::Sha1,
+                "sha256" => ObjectFormat::Sha256,
+                _ => return Err("choose sha1 or sha256".into()),
+            };
+            let report = inspect_checkout(Path::new(checkout), format)?;
+            print_checkout_observation(&report, show_paths);
             return Ok(());
         }
         ("inspect-git-index", [index, format]) => {
