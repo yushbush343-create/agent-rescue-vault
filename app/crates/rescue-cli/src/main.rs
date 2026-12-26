@@ -2,7 +2,7 @@ use rescue_core::memory_export::{render_task_history, write_new_markdown};
 use rescue_core::{Project, TaskState, database::DatabaseStore as Store};
 use std::path::{Path, PathBuf};
 fn usage() -> &'static str {
-    "usage: rescue-cli <store-dir> <projects | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | inspect-git-checkout CHECKOUT sha1|sha256 [--show-paths] | check-public-remote OWNER REPO | inspect-public-pack OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-tree-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-shallow-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-shallow-tree-response ADVERTISEMENT_FILE RESPONSE_FILE BRANCH REVIEWED_SHA1 | inspect-public-note OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | inspect-pack-shallow-note-response ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | compare-pack-shallow-snapshots OWNER REPO BRANCH BEFORE_AD BEFORE_RESPONSE BEFORE_SHA1 AFTER_AD AFTER_RESPONSE AFTER_SHA1 | plan-pack-shallow-note-write ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH OLD_COMMIT PATH OLD_BLOB REPLACEMENT_FILE AUTHOR_METADATA_FILE MESSAGE_FILE | reconcile-note VAULT_ID NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE> (each reconciliation SOURCE: absent or file:PATH; author metadata file: four UTF-8 lines name/email/Unix seconds/timezone; Unix file reads only)"
+    "usage: rescue-cli <store-dir> <projects | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | inspect-git-checkout CHECKOUT sha1|sha256 [--show-paths] | check-public-remote OWNER REPO | inspect-public-pack OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-tree-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-shallow-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-shallow-tree-response ADVERTISEMENT_FILE RESPONSE_FILE BRANCH REVIEWED_SHA1 | inspect-public-note OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | inspect-pack-shallow-note-response ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | compare-pack-shallow-snapshots OWNER REPO BRANCH BEFORE_AD BEFORE_RESPONSE BEFORE_SHA1 AFTER_AD AFTER_RESPONSE AFTER_SHA1 | plan-pack-shallow-note-write ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH OLD_COMMIT PATH OLD_BLOB REPLACEMENT_FILE AUTHOR_METADATA_FILE MESSAGE_FILE | verify-pack-shallow-note-receive-report ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH OLD_COMMIT PATH OLD_BLOB REPLACEMENT_FILE AUTHOR_METADATA_FILE MESSAGE_FILE REVIEWED_PLAN_DIGEST RECEIVE_AD_FILE REPORT_FILE | reconcile-note VAULT_ID NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE> (each reconciliation SOURCE: absent or file:PATH; author metadata file: four UTF-8 lines name/email/Unix seconds/timezone; Unix file reads only)"
 }
 /// Read only a caller-selected regular snapshot. Missing or inaccessible
 /// files are errors, never evidence of a deleted note. The input is not
@@ -310,6 +310,73 @@ fn print_note_write_plan(plan: &rescue_core::git_write_plan::GitNoteWritePlan) {
     println!("Plan digest: {}", plan.digest());
 }
 
+/// Regenerate exactly the same immutable plan for inspection or report
+/// verification. No confirm step occurs until a caller supplies a prior digest.
+fn local_note_write_plan(
+    advertisement_file: &str,
+    response_file: &str,
+    replacement_file: &str,
+    author_metadata_file: &str,
+    message_file: &str,
+    selection: rescue_core::git_write_plan::GitNoteWriteSelection<'_>,
+) -> Result<rescue_core::git_write_plan::GitNoteWritePlan, Box<dyn std::error::Error>> {
+    use rescue_core::{
+        git_fetch::{
+            MAX_PACK_BYTES, MAX_SHALLOW_RESPONSE_OVERHEAD, decode_fetch_pack,
+            prepare_shallow_branch_fetch, verify_fetch_envelope,
+        },
+        git_remote::MAX_ADVERTISEMENT_BYTES,
+        git_write_plan::{GitCommitReview, prepare_git_note_write_plan},
+        memory_library::MAX_NOTE_BYTES,
+    };
+    const MAX_AUTHOR_FILE_BYTES: usize = 1024;
+    const MAX_MESSAGE_FILE_BYTES: usize = 512;
+    let ad = read_regular_snapshot(advertisement_file, MAX_ADVERTISEMENT_BYTES)?;
+    let request = prepare_shallow_branch_fetch(&ad, selection.branch)?;
+    if request.object_id() != selection.reviewed_old_commit {
+        return Err("selected old branch tip changed; review the advertisement again".into());
+    }
+    let response = read_regular_snapshot(
+        response_file,
+        MAX_PACK_BYTES + MAX_SHALLOW_RESPONSE_OVERHEAD,
+    )?;
+    let pack = decode_fetch_pack(&request, &verify_fetch_envelope(&request, &response)?)?;
+    let replacement = read_regular_snapshot(replacement_file, MAX_NOTE_BYTES)?;
+    let replacement = std::str::from_utf8(&replacement).map_err(|_| "replacement must be UTF-8")?;
+    let author = read_regular_snapshot(author_metadata_file, MAX_AUTHOR_FILE_BYTES)?;
+    let author = std::str::from_utf8(&author).map_err(|_| "author metadata must be UTF-8")?;
+    let mut fields = author.lines();
+    let (Some(author_name), Some(author_email), Some(unix_seconds), Some(timezone), None) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
+        return Err(
+            "author metadata requires exactly four lines: name, email, Unix seconds, timezone"
+                .into(),
+        );
+    };
+    let unix_seconds = unix_seconds
+        .parse::<i64>()
+        .map_err(|_| "invalid author Unix seconds")?;
+    let message = read_regular_snapshot(message_file, MAX_MESSAGE_FILE_BYTES)?;
+    let message = std::str::from_utf8(&message).map_err(|_| "message must be UTF-8")?;
+    Ok(prepare_git_note_write_plan(
+        &pack,
+        selection,
+        replacement,
+        GitCommitReview {
+            author_name,
+            author_email,
+            unix_seconds,
+            timezone,
+            message,
+        },
+    )?)
+}
+
 fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let [root, command, rest @ ..] = args else {
         return Err(usage().into());
@@ -376,54 +443,57 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 message_file,
             ],
         ) => {
+            let plan = local_note_write_plan(
+                advertisement_file,
+                response_file,
+                replacement_file,
+                author_metadata_file,
+                message_file,
+                rescue_core::git_write_plan::GitNoteWriteSelection {
+                    owner,
+                    repo,
+                    branch,
+                    reviewed_old_commit: old_commit,
+                    path,
+                    reviewed_old_blob: old_blob,
+                },
+            )?;
+            print_note_write_plan(&plan);
+            return Ok(());
+        }
+        (
+            "verify-pack-shallow-note-receive-report",
+            [
+                advertisement_file,
+                response_file,
+                owner,
+                repo,
+                branch,
+                old_commit,
+                path,
+                old_blob,
+                replacement_file,
+                author_metadata_file,
+                message_file,
+                reviewed_digest,
+                receive_ad_file,
+                report_file,
+            ],
+        ) => {
             use rescue_core::{
-                git_fetch::{
-                    MAX_PACK_BYTES, MAX_SHALLOW_RESPONSE_OVERHEAD, decode_fetch_pack,
-                    prepare_shallow_branch_fetch, verify_fetch_envelope,
+                git_receive_rehearsal::{
+                    prepare_local_receive_pack_rehearsal, verify_local_receive_pack_report,
                 },
                 git_remote::MAX_ADVERTISEMENT_BYTES,
-                git_write_plan::{
-                    GitCommitReview, GitNoteWriteSelection, prepare_git_note_write_plan,
-                },
-                memory_library::MAX_NOTE_BYTES,
+                git_write_plan::{GitNoteWriteSelection, GitWriteLease},
             };
-            const MAX_AUTHOR_FILE_BYTES: usize = 1024;
-            const MAX_MESSAGE_FILE_BYTES: usize = 512;
-            let ad = read_regular_snapshot(advertisement_file, MAX_ADVERTISEMENT_BYTES)?;
-            let request = prepare_shallow_branch_fetch(&ad, branch)?;
-            if request.object_id() != old_commit {
-                return Err(
-                    "selected old branch tip changed; review the advertisement again".into(),
-                );
-            }
-            let response = read_regular_snapshot(
+            const MAX_REPORT_FILE_BYTES: usize = 64 * 1024;
+            let plan = local_note_write_plan(
+                advertisement_file,
                 response_file,
-                MAX_PACK_BYTES + MAX_SHALLOW_RESPONSE_OVERHEAD,
-            )?;
-            let pack = decode_fetch_pack(&request, &verify_fetch_envelope(&request, &response)?)?;
-            let replacement = read_regular_snapshot(replacement_file, MAX_NOTE_BYTES)?;
-            let replacement =
-                std::str::from_utf8(&replacement).map_err(|_| "replacement must be UTF-8")?;
-            let author = read_regular_snapshot(author_metadata_file, MAX_AUTHOR_FILE_BYTES)?;
-            let author =
-                std::str::from_utf8(&author).map_err(|_| "author metadata must be UTF-8")?;
-            let mut fields = author.lines();
-            let (Some(author_name), Some(author_email), Some(unix_seconds), Some(timezone), None) = (
-                fields.next(),
-                fields.next(),
-                fields.next(),
-                fields.next(),
-                fields.next(),
-            ) else {
-                return Err("author metadata requires exactly four lines: name, email, Unix seconds, timezone".into());
-            };
-            let unix_seconds = unix_seconds
-                .parse::<i64>()
-                .map_err(|_| "invalid author Unix seconds")?;
-            let message = read_regular_snapshot(message_file, MAX_MESSAGE_FILE_BYTES)?;
-            let message = std::str::from_utf8(&message).map_err(|_| "message must be UTF-8")?;
-            let plan = prepare_git_note_write_plan(
-                &pack,
+                replacement_file,
+                author_metadata_file,
+                message_file,
                 GitNoteWriteSelection {
                     owner,
                     repo,
@@ -432,16 +502,34 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     path,
                     reviewed_old_blob: old_blob,
                 },
-                replacement,
-                GitCommitReview {
-                    author_name,
-                    author_email,
-                    unix_seconds,
-                    timezone,
-                    message,
-                },
             )?;
-            print_note_write_plan(&plan);
+            let lease = GitWriteLease {
+                owner,
+                repo,
+                branch,
+                observed_tip: old_commit,
+            };
+            // The explicit input digest must match the freshly regenerated
+            // reviewed intent; it is a local rehearsal binding, never a grant
+            // to send or mutate anything. The receive ad independently checks
+            // the old branch lease against the selected packet bytes.
+            let approved = plan.confirm(reviewed_digest, lease)?;
+            let receive_ad = read_regular_snapshot(receive_ad_file, MAX_ADVERTISEMENT_BYTES)?;
+            let rehearsal = prepare_local_receive_pack_rehearsal(approved, lease, &receive_ad)?;
+            let report = read_regular_snapshot(report_file, MAX_REPORT_FILE_BYTES)?;
+            let status = verify_local_receive_pack_report(&rehearsal, &report)?;
+            println!("Offline supplied receive-pack report (not ref proof or authorization)");
+            println!("Report cannot independently bind the new commit or prove actual execution");
+            println!("Reference: {:?}", rehearsal.reference());
+            println!("Old commit: {}", rehearsal.old_oid());
+            println!("Proposed commit: {}", rehearsal.new_oid());
+            println!("Plan digest: {}", rehearsal.approval_digest());
+            println!(
+                "Generated request bytes: {}",
+                rehearsal.request_bytes().len()
+            );
+            println!("Generated pack bytes: {}", rehearsal.pack_bytes().len());
+            println!("Status: {status:?}");
             return Ok(());
         }
         (
