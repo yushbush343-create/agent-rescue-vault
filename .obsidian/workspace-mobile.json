@@ -13,7 +13,7 @@
             "state": {
               "type": "markdown",
               "state": {
-                "file": "app/docs/ARCHITECTURE.md",
+                "file": "UI-UX Design Overhaul Master Prompt.md",
                 "mode": "source",
                 "source": false,
                 "backlinks": null,
@@ -21,7 +21,7 @@
                 "inlineTitle": null
               },
               "icon": "lucide-file",
-              "title": "ARCHITECTURE"
+              "title": "UI-UX Design Overhaul Master Prompt"
             }
           }
         ]
@@ -178,6 +178,10 @@
   },
   "active": "8ba15ff428125a57",
   "lastOpenFiles": [
+    "app/docs/ARCHITECTURE.md",
+    "Agent Rescue.md",
+    "app/docs/concepts/README.md",
+    "README.md",
     "Project Status.md",
     "Roadmap.md",
     "app/crates/rescue-core/tests/wave2.rs",
@@ -191,16 +195,13 @@
     "app/crates/rescue-core/src/tasks.rs",
     "app/crates/rescue-core/src/memory.rs",
     "app/docs/TEST-RESULTS.md",
-    "app/docs/ARCHITECTURE.md",
     "app/README.md",
     "Master Development Prompt.md",
     "Project and Memory.md",
-    "README.md",
     "Recovery.md",
     "Computing and Vision.md",
     "Collaboration.md",
     "Architecture.md",
-    "Agent Rescue.md",
     "Accounts and Security.md",
     "Agent-Rescue/Accounts and Security.md",
     "Agent-Rescue/Recovery.md",
