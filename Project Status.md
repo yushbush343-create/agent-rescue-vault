@@ -218,3 +218,22 @@ provider can leave pending operation, private snapshot I/O is bounded but still
 on the UI thread. No live vault link, auto-sync, provider connectivity or
 production acceptance. Next: supported local wiki-link/project relationships,
 then explicit Git/vault conflict workflow; actual phone acceptance stays open.
+
+## QA19 — local note relationships
+Six agents, two more waves (#5–6): title-only wiki link resolution, recognized
+backlinks, explicit missing/ambiguous states, stable target IDs, current-source
+revalidation, bounded navigation history, return to previous relationship list.
+One heading index per copied-note snapshot avoids repeated whole-note scans.
+Exact case-sensitive H1 title matching only; not Obsidian filename/path parity.
+Simple lexical scanner skips fences, paths, URLs, embeds and escaped references;
+aliases/fragments resolve to note, not anchor. Inline code/complex Markdown may
+produce lexical false positives. Only first 64 distinct supported references
+per copy are considered; imported markdown remains inert text; no network.
+147 Rust entries and 90 JVM policy cases pass, host/ARM64 Clippy, signed APK
+and alignment pass; 33 controller states, 15 new relationship viewport/theme
+checks with no horizontal overflow or browser errors. QA19 updates QA17/18
+using same package/key, version 19/0.1.18 SHA256
+f2800fe7a867e267622c352c4112c806f06f1a47ec07bd3e2b9039961c48e52d.
+Physical picker, performance and native actual interface still unverified.
+Next: bounded explicit note comparison and possible conflict marker detection
+for manual GitSync; no native Git index access or live sync yet.

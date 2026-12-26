@@ -260,9 +260,198 @@ impl MemoryLibrary {
         Ok(ranked.into_iter().map(|(_, summary)| summary).collect())
     }
 }
+#[derive(Clone, PartialEq, Eq)]
+pub enum TitleResolution {
+    Resolved(u64),
+    Missing,
+    Ambiguous(Vec<u64>),
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct NoteLink {
+    pub target: String,
+    pub resolution: TitleResolution,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct LinkReport {
+    pub links: Vec<NoteLink>,
+    pub truncated: bool,
+}
+fn explicit_heading(body: &str) -> Option<&str> {
+    body.trim_start_matches('\u{feff}')
+        .lines()
+        .find_map(|line| {
+            line.trim_start()
+                .strip_prefix("# ")
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+        })
+}
+fn eligible_title(target: &str) -> bool {
+    !target.is_empty() && target.len() <= 256 && !target.starts_with('.') && !target.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '[' | ']' | '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) && Path::new(target).extension().is_none()
+}
+fn title_links(body: &str) -> (Vec<String>, bool) {
+    let mut links: Vec<String> = vec![];
+    let mut truncated = false;
+    let mut fenced: Option<&str> = None;
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let marker = &trimmed[..3];
+            if fenced == Some(marker) {
+                fenced = None;
+            } else if fenced.is_none() {
+                fenced = Some(marker);
+            }
+            continue;
+        }
+        if fenced.is_some() {
+            continue;
+        }
+        let mut start = 0;
+        while let Some(at) = line[start..].find("[[") {
+            let at = start + at;
+            let inner_start = at + 2;
+            let Some(end) = line[inner_start..].find("]]") else {
+                break;
+            };
+            let end = inner_start + end;
+            let raw = &line[inner_start..end];
+            if let Some(nested) = raw.rfind("[[") {
+                start = inner_start + nested;
+                continue;
+            }
+            start = end + 2;
+            if line[..at].ends_with('!') || line[..at].ends_with('\\') {
+                continue;
+            }
+            let target = raw
+                .split('|')
+                .next()
+                .unwrap_or("")
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !eligible_title(target) || links.iter().any(|l| l == target) {
+                continue;
+            }
+            if links.len() == 64 {
+                truncated = true;
+                return (links, truncated);
+            }
+            links.push(target.into());
+        }
+    }
+    (links, truncated)
+}
+fn heading_index(s: &Snapshot) -> std::collections::BTreeMap<&str, Vec<u64>> {
+    let mut index = std::collections::BTreeMap::<&str, Vec<u64>>::new();
+    for note in &s.notes {
+        if let Some(title) = explicit_heading(&note.body) {
+            index.entry(title).or_default().push(note.id);
+        }
+    }
+    index
+}
+fn resolve_title(
+    index: &std::collections::BTreeMap<&str, Vec<u64>>,
+    target: &str,
+) -> TitleResolution {
+    match index.get(target).map(Vec::as_slice).unwrap_or_default() {
+        [] => TitleResolution::Missing,
+        [id] => TitleResolution::Resolved(*id),
+        ids => TitleResolution::Ambiguous(ids.to_vec()),
+    }
+}
+impl MemoryLibrary {
+    /// Resolve exact case-sensitive headings among local copies; never paths or remote URLs.
+    pub fn links(&self, id: u64) -> Result<LinkReport> {
+        let root = self.checked_root()?;
+        let _lock = self.lock(&root)?;
+        let s = self.load(&root)?;
+        let note = s
+            .notes
+            .iter()
+            .find(|n| n.id == id)
+            .ok_or(RescueError::Invalid("unknown memory note"))?;
+        let (targets, truncated) = title_links(&note.body);
+        let index = heading_index(&s);
+        let links = targets
+            .into_iter()
+            .map(|target| NoteLink {
+                resolution: resolve_title(&index, &target),
+                target,
+            })
+            .collect();
+        Ok(LinkReport { links, truncated })
+    }
+    /// Return only unique, explicitly resolved references to this note.
+    pub fn backlinks(&self, id: u64) -> Result<Vec<NoteSummary>> {
+        let root = self.checked_root()?;
+        let _lock = self.lock(&root)?;
+        let s = self.load(&root)?;
+        let note = s
+            .notes
+            .iter()
+            .find(|n| n.id == id)
+            .ok_or(RescueError::Invalid("unknown memory note"))?;
+        let Some(heading) = explicit_heading(&note.body) else {
+            return Ok(vec![]);
+        };
+        if resolve_title(&heading_index(&s), heading) != TitleResolution::Resolved(id) {
+            return Ok(vec![]);
+        }
+        Ok(s.notes
+            .iter()
+            .filter(|n| {
+                n.id != id
+                    && title_links(&n.body)
+                        .0
+                        .iter()
+                        .any(|target| target == heading)
+            })
+            .map(LibraryNote::summary)
+            .collect())
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn title_links_exact_aliases_ambiguity_and_removal() {
+        let root = tempfile::tempdir().unwrap();
+        let lib = MemoryLibrary::new(root.path());
+        let a=lib.import(b"# A\n[[Guide|label]] [[Guide#Part]] [[Missing]] [[Twin]] [[guide]] [[#local]] ![[Guide]] [[Folder/Guide]] [[https://evil.test]]\n```\n[[Code]]\n```").unwrap().0;
+        let g = lib.import(b"# Guide\nRead [[A]]").unwrap().0;
+        let x = lib.import(b"# Twin\nOne").unwrap().0;
+        let y = lib.import(b"# Twin\nTwo").unwrap().0;
+        let report = lib.links(a).unwrap();
+        assert!(!report.truncated);
+        assert_eq!(report.links.len(), 4);
+        assert!(report.links[0].resolution == TitleResolution::Resolved(g));
+        assert!(report.links[1].resolution == TitleResolution::Missing);
+        assert!(report.links[2].resolution == TitleResolution::Ambiguous(vec![x, y]));
+        assert!(report.links[3].resolution == TitleResolution::Missing);
+        assert_eq!(lib.backlinks(g).unwrap()[0].id, a);
+        assert_eq!(lib.backlinks(a).unwrap()[0].id, g);
+        lib.remove(x).unwrap();
+        assert!(lib.links(a).unwrap().links[2].resolution == TitleResolution::Resolved(y));
+        lib.remove(g).unwrap();
+        assert!(lib.links(a).unwrap().links[0].resolution == TitleResolution::Missing);
+    }
+    #[test]
+    fn title_link_cap_is_explicit() {
+        let root = tempfile::tempdir().unwrap();
+        let lib = MemoryLibrary::new(root.path());
+        let body = (0..65)
+            .map(|i| format!("[[Note {i}]]"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let id = lib.import(body.as_bytes()).unwrap().0;
+        let report = lib.links(id).unwrap();
+        assert!(report.truncated);
+        assert_eq!(report.links.len(), 64);
+    }
     #[test]
     fn selected_copies_persist_search_and_remove_without_reusing_ids() {
         let root = tempfile::tempdir().unwrap();

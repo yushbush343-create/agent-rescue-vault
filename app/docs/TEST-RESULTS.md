@@ -120,3 +120,10 @@
 - Thirty controller fixtures; five new note states, 20 viewport/large-text browser checks, no horizontal overflow or browser errors. Not Android screenshots.
 - QA18 same package/key as QA17, SHA256 c20a666484e34c405c2db90629de6b84411076c487b760c129f0562ffa78b550.
 - Device checks: Android SAF source provider, strict picker MIME, cancellation, slow provider, process death, reopen, accessibility, and real Obsidian interaction. No source modification, Git sync or physical test claimed.
+
+## QA19 — local links and backlinks
+- Six specialists, two further waves, 147 Rust test entries, zero failures/skips. Host/ARM64 Clippy and fmt pass. Existing 90 JVM policy cases unchanged; SDK35 ARM64 signed build, JNI/ELF/alignment/CRC checks pass.
+- Core exact heading match, alias/fragment, missing/ambiguous target, deletion, cap, bounded local backlink checks. Controller follow/back and stale ambiguity/deletion fail closed.
+- 33 controller fixture screens; 15 relationship viewport/text/theme checks with no horizontal overflow or browser errors, host preview only.
+- QA19 SHA256 f2800fe7a867e267622c352c4112c806f06f1a47ec07bd3e2b9039961c48e52d.
+- Lexical Markdown subset, not full vault topology; native Android runtime and performance unverified.

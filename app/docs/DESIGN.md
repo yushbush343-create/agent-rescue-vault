@@ -61,3 +61,10 @@ projects and offline, not connected to a live vault. Search, compact count,
 six-note pages, bounded raw text and a separate removal confirmation keep
 navigation deliberate. Host screenshots of empty, populated, search, reader
 and removal states inspected. Real native render and accessibility remain open.
+
+## QA19 — relationships
+A distinct source note header, outgoing recognized links and backlinks ledger
+with local copy labels. Missing/ambiguous titles are not actionable. Link
+selection revalidates the local destination and Back restores source context.
+Raw note text remains inert; no decorative or invented network graph.
+Host dark/light and large-text proxies inspected; native device acceptance pending.

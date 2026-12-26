@@ -13,6 +13,7 @@ enum Screen {
     Memory,
     Notes,
     Note,
+    Relationships,
     RemoveNote,
     ExportReview,
     Recovery,
@@ -40,6 +41,11 @@ enum Command {
     NotesPage(usize),
     OpenNote(u64),
     NotePage(usize),
+    OpenRelationships,
+    RelationshipPage(usize),
+    FollowTitle(String, u64),
+    FollowBacklink(u64),
+    ReturnFromLinkedNote,
     BeginImport,
     ConfirmRemoveNote,
     RemoveSelectedNote,
@@ -205,6 +211,10 @@ struct Controller {
     notes_query: String,
     notes_page: usize,
     note_page: usize,
+    relationship_page: usize,
+    relationship_report: Option<rescue_core::memory_library::LinkReport>,
+    relationship_backlinks: Vec<rescue_core::memory_library::NoteSummary>,
+    note_stack: Vec<(u64, usize, usize)>,
     notes: Vec<rescue_core::memory_library::NoteSummary>,
     selected_note: Option<rescue_core::memory_library::LibraryNote>,
     notes_error: bool,
@@ -257,6 +267,10 @@ impl Controller {
             notes_query: String::new(),
             notes_page: 0,
             note_page: 0,
+            relationship_page: 0,
+            relationship_report: None,
+            relationship_backlinks: vec![],
+            note_stack: vec![],
             notes: vec![],
             selected_note: None,
             notes_error: false,
@@ -296,7 +310,14 @@ impl Controller {
                     Command::Screen(Screen::Memory)
                 }
             }
-            Screen::Note => Command::Screen(Screen::Notes),
+            Screen::Note => {
+                if self.note_stack.is_empty() {
+                    Command::Screen(Screen::Notes)
+                } else {
+                    Command::ReturnFromLinkedNote
+                }
+            }
+            Screen::Relationships => Command::Screen(Screen::Note),
             Screen::RemoveNote => Command::Screen(Screen::Note),
             Screen::ExportReview => {
                 if self.export_stage != 0 {
@@ -373,8 +394,14 @@ impl Controller {
         if screen == Screen::Notes {
             self.refresh_notes();
         }
-        if !matches!(screen, Screen::Note | Screen::RemoveNote) {
+        if !matches!(
+            screen,
+            Screen::Note | Screen::RemoveNote | Screen::Relationships
+        ) {
             self.selected_note = None;
+            self.note_stack.clear();
+            self.relationship_report = None;
+            self.relationship_backlinks.clear();
         }
         self.screen = screen;
         self.dependency_draft.clear();
@@ -493,6 +520,49 @@ impl Controller {
             }
         }
     }
+    fn refresh_relationships(&mut self) -> rescue_core::Result<()> {
+        let id = self
+            .selected_note
+            .as_ref()
+            .ok_or(rescue_core::RescueError::Invalid("note unavailable"))?
+            .id;
+        let store = self.memory_library();
+        let report = store
+            .links(id)
+            .map_err(|_| rescue_core::RescueError::Invalid("local links unavailable"))?;
+        let backlinks = store
+            .backlinks(id)
+            .map_err(|_| rescue_core::RescueError::Invalid("local backlinks unavailable"))?;
+        self.relationship_report = Some(report);
+        self.relationship_backlinks = backlinks;
+        Ok(())
+    }
+    fn follow_local(&mut self, id: u64) -> rescue_core::Result<()> {
+        if self.note_stack.len() >= 16 {
+            return Err(rescue_core::RescueError::Invalid(
+                "linked note navigation limit; go back first",
+            ));
+        }
+        let previous = self
+            .selected_note
+            .as_ref()
+            .ok_or(rescue_core::RescueError::Invalid("note unavailable"))?
+            .id;
+        let note = self
+            .memory_library()
+            .get(id)
+            .map_err(|_| rescue_core::RescueError::Invalid("linked note no longer available"))?;
+        if previous == id {
+            self.screen = Screen::Note;
+            return Ok(());
+        }
+        self.note_stack
+            .push((previous, self.note_page, self.relationship_page));
+        self.selected_note = Some(note);
+        self.note_page = 0;
+        self.screen = Screen::Note;
+        Ok(())
+    }
     fn finish_import(&mut self, text: &str, status: i32) {
         if !self.import_pending || self.screen != Screen::Notes {
             return;
@@ -577,6 +647,69 @@ impl Controller {
                 self.notes_page = page;
                 self.refresh_notes();
             }
+            Command::OpenRelationships => {
+                if self.screen != Screen::Note {
+                    return Err(rescue_core::RescueError::Invalid("open a note first"));
+                }
+                self.refresh_relationships()?;
+                self.relationship_page = 0;
+                self.screen = Screen::Relationships;
+            }
+            Command::RelationshipPage(page) => {
+                if self.screen != Screen::Relationships {
+                    return Err(rescue_core::RescueError::Invalid("relationships closed"));
+                }
+                self.refresh_relationships()?;
+                self.relationship_page = page;
+            }
+            Command::FollowTitle(target, id) => {
+                if self.screen != Screen::Relationships {
+                    return Err(rescue_core::RescueError::Invalid("relationships closed"));
+                }
+                self.refresh_relationships()?;
+                if !self.relationship_report.as_ref().is_some_and(|r| {
+                    r.links.iter().any(|l| {
+                        l.target == target
+                            && l.resolution
+                                == rescue_core::memory_library::TitleResolution::Resolved(id)
+                    })
+                }) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "link changed; review local relationships",
+                    ));
+                }
+                self.follow_local(id)?;
+            }
+            Command::FollowBacklink(id) => {
+                if self.screen != Screen::Relationships {
+                    return Err(rescue_core::RescueError::Invalid("relationships closed"));
+                }
+                self.refresh_relationships()?;
+                if !self.relationship_backlinks.iter().any(|n| n.id == id) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "backlink changed; review local relationships",
+                    ));
+                }
+                self.follow_local(id)?;
+            }
+            Command::ReturnFromLinkedNote => {
+                let (id, page, relationship_page) = *self
+                    .note_stack
+                    .last()
+                    .ok_or(rescue_core::RescueError::Invalid("no prior note"))?;
+                let note = self.memory_library().get(id).map_err(|_| {
+                    rescue_core::RescueError::Invalid(
+                        "prior note no longer available; return to library",
+                    )
+                })?;
+                self.note_stack.pop();
+                self.selected_note = Some(note);
+                self.note_page = page;
+                self.relationship_page = relationship_page;
+                self.screen = Screen::Note;
+                self.refresh_relationships()?;
+                self.screen = Screen::Relationships;
+            }
             Command::OpenNote(id) => {
                 if self.screen != Screen::Notes {
                     return Err(rescue_core::RescueError::Invalid("notes closed"));
@@ -587,6 +720,7 @@ impl Controller {
                         .map_err(|_| rescue_core::RescueError::Invalid("note unavailable"))?,
                 );
                 self.note_page = 0;
+                self.note_stack.clear();
                 self.screen = Screen::Note;
             }
             Command::NotePage(page) => {
@@ -1149,9 +1283,10 @@ impl Controller {
             Screen::Recovery => self.recovery_page,
             Screen::Notes => self.notes_page,
             Screen::Note => self.note_page,
+            Screen::Relationships => self.relationship_page,
             _ => 0,
         };
-        let note = if self.screen == Screen::Note {
+        let note = if matches!(self.screen, Screen::Note | Screen::Relationships) {
             self.selected_note.as_ref().map(|n| n.id).unwrap_or(0)
         } else {
             0
@@ -1174,6 +1309,7 @@ impl Controller {
             Screen::Memory => "Memory",
             Screen::Notes => "Imported notes",
             Screen::Note => "Read note",
+            Screen::Relationships => "Note relationships",
             Screen::RemoveNote => "Remove copy",
             Screen::ExportReview => "Review Markdown",
             Screen::Recovery => "Recovery queue",
@@ -1212,7 +1348,7 @@ impl Controller {
                     p.text(&self.notes_notice);
                 }
                 if self.import_pending {
-                    p.secondary("Waiting for selected document…");
+                    p.secondary("Waiting for selected document. Cancel in the picker with Android Back; if the provider stalls, reopen the app and check copied notes.");
                     return p;
                 }
                 p.button("Import Markdown note", Command::BeginImport);
@@ -1261,10 +1397,89 @@ impl Controller {
                 }
                 p.button("Back to Memory", Command::Screen(Screen::Memory));
             }
+            Screen::Relationships => {
+                use rescue_core::memory_library::TitleResolution;
+                if let Some(n) = &self.selected_note {
+                    p.info(
+                        n.summary().title,
+                        format!("Copy {} · local title links", n.id),
+                        "Private",
+                    );
+                    p.secondary("Exact, case-sensitive headings in copied notes only. Aliases and fragments resolve to the note, not an anchor. No original vault or network access.");
+                    if let Some(report) = &self.relationship_report {
+                        let resolved = report
+                            .links
+                            .iter()
+                            .filter(|l| matches!(l.resolution, TitleResolution::Resolved(_)))
+                            .count();
+                        p.heading(format!(
+                            "{resolved} resolved · {} unresolved",
+                            report.links.len() - resolved
+                        ));
+                        if report.truncated {
+                            p.secondary(
+                                "Showing the first 64 distinct recognized title references.",
+                            );
+                        }
+                        let pages = report.links.len().div_ceil(6).max(1);
+                        let page = self.relationship_page.min(pages - 1);
+                        for l in report.links.iter().skip(page * 6).take(6) {
+                            match &l.resolution {
+                                TitleResolution::Resolved(id) => p.row(
+                                    &l.target,
+                                    format!("Copy {id}"),
+                                    "Local copy",
+                                    Command::FollowTitle(l.target.clone(), *id),
+                                ),
+                                TitleResolution::Missing => p.info(
+                                    &l.target,
+                                    "Import a copy with the exact heading",
+                                    "Missing",
+                                ),
+                                TitleResolution::Ambiguous(ids) => p.info(
+                                    &l.target,
+                                    format!("{} matching copies · choose from library", ids.len()),
+                                    "Ambiguous",
+                                ),
+                            }
+                        }
+                        if report.links.is_empty() {
+                            p.secondary("No supported outgoing title links.");
+                        }
+                        if page > 0 {
+                            p.button("Previous links", Command::RelationshipPage(page - 1));
+                        }
+                        if page + 1 < pages {
+                            p.button("Next links", Command::RelationshipPage(page + 1));
+                        }
+                        p.heading("Recognized backlinks");
+                        p.secondary("Up to 64 supported title references checked per copied note.");
+                        if self.relationship_backlinks.is_empty() {
+                            p.secondary("No recognized unique backlinks.");
+                        }
+                        for n in &self.relationship_backlinks {
+                            p.row(
+                                &n.title,
+                                format!("Copy {}", n.id),
+                                "Local copy",
+                                Command::FollowBacklink(n.id),
+                            );
+                        }
+                    }
+                }
+                p.button("Back to note", Command::Screen(Screen::Note));
+                p.button("Back to imported notes", Command::Screen(Screen::Notes));
+            }
             Screen::Note => {
                 if let Some(n) = &self.selected_note {
                     p.empty(n.summary().title);
-                    p.secondary("Read-only local copy · Not synced. Links and markup are displayed as text.");
+                    p.secondary("Read-only local copy · Not synced. Raw markup remains inert.");
+                    p.row(
+                        "Note relationships",
+                        "Open recognized local wiki links and backlinks",
+                        "Local",
+                        Command::OpenRelationships,
+                    );
                     let (text, pages) = Self::note_page_text(&n.body, self.note_page);
                     let page = self.note_page.min(pages - 1);
                     p.secondary(format!("Copy {} · Page {} of {}", n.id, page + 1, pages));
@@ -1276,6 +1491,12 @@ impl Controller {
                         p.button("Next text page", Command::NotePage(page + 1));
                     }
                     p.button("Remove private copy", Command::ConfirmRemoveNote);
+                }
+                if !self.note_stack.is_empty() {
+                    p.button(
+                        "Back to previous relationships",
+                        Command::ReturnFromLinkedNote,
+                    );
                 }
                 p.button("Back to imported notes", Command::Screen(Screen::Notes));
             }
@@ -2726,7 +2947,7 @@ mod tests {
         dump(c.presentation(), "Notes / empty", &mut out);
         command(&mut c, Command::BeginImport, "");
         c.finish_import(
-            "# Character pipeline\n\nReview topology before rigging.\n[[Animation notes]]",
+            "# Character pipeline\n\nReview topology before rigging.\n[[Animation notes]] [[Material checklist]] [[Rig draft]]",
             1,
         );
         dump(c.presentation(), "Notes / imported", &mut out);
@@ -2734,6 +2955,26 @@ mod tests {
         dump(c.presentation(), "Notes / search", &mut out);
         command(&mut c, Command::OpenNote(1), "");
         dump(c.presentation(), "Note / read", &mut out);
+        c.memory_library()
+            .import(b"# Animation notes\n[[Character pipeline]]")
+            .unwrap();
+        c.memory_library()
+            .import(b"# Rig draft\nFirst draft")
+            .unwrap();
+        c.memory_library()
+            .import(b"# Rig draft\nSecond draft")
+            .unwrap();
+        command(&mut c, Command::OpenRelationships, "");
+        dump(c.presentation(), "Note / relationships", &mut out);
+        command(
+            &mut c,
+            Command::FollowTitle("Animation notes".into(), 2),
+            "",
+        );
+        dump(c.presentation(), "Linked note / read", &mut out);
+        assert!(c.back());
+        dump(c.presentation(), "Note / relationships return", &mut out);
+        command(&mut c, Command::Screen(Screen::Note), "");
         command(&mut c, Command::ConfirmRemoveNote, "");
         dump(c.presentation(), "Note / remove confirmation", &mut out);
         command(&mut c, Command::Screen(Screen::Notes), "");
@@ -2813,6 +3054,44 @@ mod tests {
         if let Some(path) = std::env::var_os("AGENT_RESCUE_HOST_FIXTURES") {
             std::fs::write(path, out).unwrap();
         }
+    }
+    #[test]
+    fn note_relationship_navigation_and_stale_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Workspace");
+        command(&mut c, Command::Screen(Screen::Notes), "");
+        let a = c
+            .memory_library()
+            .import(b"# A\n[[Guide]] [[Missing]]")
+            .unwrap()
+            .0;
+        let guide = c.memory_library().import(b"# Guide\n[[A]]").unwrap().0;
+        command(&mut c, Command::Screen(Screen::Notes), "");
+        command(&mut c, Command::OpenNote(a), "");
+        command(&mut c, Command::OpenRelationships, "");
+        assert!(
+            c.presentation()
+                .widgets
+                .iter()
+                .any(|w| matches!(w,Widget::Row(_,_,_,Command::FollowTitle(_,id)) if *id==guide))
+        );
+        command(&mut c, Command::FollowTitle("Guide".into(), guide), "");
+        assert_eq!(c.selected_note.as_ref().unwrap().id, guide);
+        assert!(c.back());
+        assert_eq!(c.screen, Screen::Relationships);
+        assert_eq!(c.selected_note.as_ref().unwrap().id, a);
+        c.memory_library()
+            .import(b"# Guide\nDuplicate title")
+            .unwrap();
+        c.execute(Command::FollowTitle("Guide".into(), guide), String::new());
+        assert!(!c.error.is_empty());
+        assert_eq!(c.selected_note.as_ref().unwrap().id, a);
+        c.memory_library().remove(guide).unwrap();
+        c.execute(Command::FollowTitle("Guide".into(), guide), String::new());
+        assert!(!c.error.is_empty());
+        assert_eq!(c.selected_note.as_ref().unwrap().id, a);
     }
     #[test]
     fn imported_note_lifecycle_is_private_and_persists() {
