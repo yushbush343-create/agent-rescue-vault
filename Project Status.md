@@ -561,3 +561,11 @@ Journaled write-ahead uncertainty and exact sealed outcome/inconclusive read
 reconciliation now exist as core software; no real live write or auth test
 and no native execution control. Phase 4 still open for device, actual vault
 checkout/synchronization, and shared agent delivery.
+
+### QA28 wave 6
+476 Rust all-feature, 421 default tests and 613 JVM cases passed. Native
+offline exact-note replacement preview and Planned/cancelled attempt journal
+are available without dispatch. Authenticated exact selected note review,
+isolated private historical Markdown checkout subsets, and journal-gated
+dispatch facade have mock/host/fixture evidence; no live remote credentials,
+remote write or full Git worktree. Android device acceptance is still open.

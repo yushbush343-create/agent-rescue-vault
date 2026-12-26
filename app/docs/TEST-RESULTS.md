@@ -292,3 +292,27 @@ manifest identity passed. Debug preview only; no device/runtime claim.
   credential access used; no native push UI.
 - Read-only bounded CLI journal summary uses existing private data only;
   does not initialize missing state or migrate/open unsafe DB sidecars.
+
+## QA28 integrated wave 6
+- 476 locked Rust all-feature and 421 default workspace tests passed,
+  zero failures/ignored. Strict all-feature host Clippy and fmt passed.
+- 613 default JVM policy checks, 104 enabled-variant credential checks
+  rerun, 15 shell build-policy checks; both actual API35 Java variants
+  compiled.
+- Native offline replacement review accepts one exact Different note and
+  explicit commit metadata; all review pages required; records Planned
+  local attempt only, drops inert plan bytes, allows confirmed NotSent
+  cancellation; stale sources rejected without modifying selected copies.
+- Authenticated exact selected Markdown core review is separate from
+  public/local evidence, rejects credential echo after decompression,
+  consumes approval digest and remains in-memory only.
+- Private historical checkout subset copies explicitly selected eligible
+  Markdown into a new isolated private directory using Linux no-follow
+  descriptor paths, atomic no-replace publish, and fsync; genuine local
+  Git fixture, source/index/HEAD unchanged. Not a complete Git worktree;
+  Android syscall/runtime acceptance remains unverified.
+- Authenticated dispatch facade uses exact reviewed scope, durable
+  write-ahead uncertainty, single-branch process reservation, one transport
+  attempt and sealed result. All tests used mock/local data, including
+  stale/cancelled scope, panic/lost result, and concurrent read/write refusal.
+  No live credentials, actual remote write, or write UI.
