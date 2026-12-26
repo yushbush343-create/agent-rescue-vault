@@ -88,6 +88,22 @@ pub(crate) struct ContextDatabaseIdentity {
     #[cfg(unix)]
     inode: u64,
 }
+impl ContextDatabaseIdentity {
+    /// App-private keyed scope token; never persist raw database paths/inodes.
+    pub(crate) fn scope_fingerprint(&self, key: &[u8; 32]) -> String {
+        let mut hash = blake3::Hasher::new_keyed(key);
+        hash.update(b"agent-rescue/sync-database-scope/v1\0");
+        let root = self.canonical_root.as_os_str().as_encoded_bytes();
+        hash.update(&(root.len() as u64).to_le_bytes());
+        hash.update(root);
+        #[cfg(unix)]
+        {
+            hash.update(&self.device.to_le_bytes());
+            hash.update(&self.inode.to_le_bytes());
+        }
+        hash.finalize().to_hex().to_string()
+    }
+}
 pub struct DatabaseStore {
     root: PathBuf,
 }

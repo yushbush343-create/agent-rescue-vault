@@ -1,0 +1,838 @@
+//! Private, explicit provider-copy vault association and local sync-plan review
+//! history. Association is the user's assertion, not proof of a linked GitSync
+//! vault. A receipt records a plan review only, never transfer, merge, commit,
+//! push, credentials, authorization to upload, or remote freshness.
+use crate::{
+    RescueError, Result,
+    database::DatabaseStore,
+    git_note_review::GitNoteOrigin,
+    git_public_snapshot::VerifiedPublicGitSnapshot,
+    git_remote::public_github_endpoint,
+    memory_library::{LibraryNote, MemoryLibrary},
+    open_regular, validate_id,
+};
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeSet, HashSet},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
+const STATE: &str = ".memory-sync-state.json";
+const LOCK: &str = ".memory-sync-state.lock";
+const KEY: &str = ".memory-sync-key";
+const MAX_STATE_BYTES: usize = 256 * 1024;
+pub const MAX_ASSOCIATIONS: usize = 128;
+pub const MAX_SYNC_RECEIPTS: usize = 128;
+pub const MAX_SYNC_PLAN_NOTES: usize = 8;
+type Key = [u8; 32];
+
+fn invalid(message: &'static str) -> RescueError {
+    RescueError::Invalid(message)
+}
+fn hex(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn oid(s: &str) -> bool {
+    hex(s, 40) && !s.bytes().all(|b| b == b'0')
+}
+fn mac(key: &Key, domain: &[u8], fields: &[&[u8]]) -> String {
+    let mut h = blake3::Hasher::new_keyed(key);
+    h.update(domain);
+    for bytes in fields {
+        h.update(&(bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    }
+    h.finalize().to_hex().to_string()
+}
+
+/// Exact, historical source identity of an immutable typed Git snapshot. The
+/// boolean indicates receipt of the typed anonymous public shallow-fetch
+/// source, not authentication, ownership, or authorization to write.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncRemoteIdentity {
+    owner: String,
+    repo: String,
+    branch: String,
+    commit_id: String,
+    tree_id: String,
+    public_fetch: bool,
+}
+impl SyncRemoteIdentity {
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+    pub fn repo(&self) -> &str {
+        &self.repo
+    }
+    pub fn branch(&self) -> &str {
+        &self.branch
+    }
+    pub fn commit_id(&self) -> &str {
+        &self.commit_id
+    }
+    pub fn tree_id(&self) -> &str {
+        &self.tree_id
+    }
+    pub fn is_public_fetch(&self) -> bool {
+        self.public_fetch
+    }
+    fn from_snapshot(s: &VerifiedPublicGitSnapshot) -> Result<Self> {
+        let r = s.source();
+        let remote = Self {
+            owner: r.owner().into(),
+            repo: r.repo().into(),
+            branch: r.branch().into(),
+            commit_id: r.commit_id().into(),
+            tree_id: s.snapshot().root_tree_id().into(),
+            public_fetch: r.origin() == GitNoteOrigin::PublicGitHubShallowFetch,
+        };
+        remote.validate()?;
+        Ok(remote)
+    }
+    fn validate(&self) -> Result<()> {
+        public_github_endpoint(&self.owner, &self.repo)
+            .map_err(|_| invalid("invalid sync repository labels"))?;
+        if self.branch.is_empty()
+            || self.branch.len() > 245
+            || !self.branch.is_ascii()
+            || self.branch.chars().any(char::is_control)
+            || gix_validate::reference::name(
+                format!("refs/heads/{}", self.branch).as_bytes().into(),
+            )
+            .is_err()
+            || !oid(&self.commit_id)
+            || !oid(&self.tree_id)
+        {
+            return Err(invalid("invalid sync source identity"));
+        }
+        // Labels only. Refuse common credential-like token prefixes; no
+        // credential parameter or URL/URI is accepted or retained.
+        for label in [&self.owner, &self.repo, &self.branch] {
+            let lower = label.to_ascii_lowercase();
+            if [
+                "ghp_",
+                "gho_",
+                "ghu_",
+                "ghs_",
+                "ghr_",
+                "github_pat_",
+                "sk-",
+                "xoxb-",
+                "xoxp-",
+            ]
+            .iter()
+            .any(|p| lower.contains(p))
+            {
+                return Err(invalid("credential-like sync label refused"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Current user-asserted association. Private scope and anchor binding are
+/// persisted only to reject stale/cross-database use, never as provider IDs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultSyncAssociation {
+    project_id: String,
+    revision: u64,
+    anchor_note_id: u64,
+    remote: SyncRemoteIdentity,
+    database_scope: String,
+    anchor_binding: String,
+}
+impl VaultSyncAssociation {
+    pub fn project_id(&self) -> &str {
+        &self.project_id
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn anchor_note_id(&self) -> u64 {
+        self.anchor_note_id
+    }
+    pub fn remote(&self) -> &SyncRemoteIdentity {
+        &self.remote
+    }
+    fn validate(&self) -> Result<()> {
+        validate_id(&self.project_id)?;
+        self.remote.validate()?;
+        if self.revision == 0
+            || self.anchor_note_id == 0
+            || !hex(&self.database_scope, 64)
+            || !hex(&self.anchor_binding, 64)
+        {
+            return Err(invalid("invalid sync association"));
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PlanKind {
+    LocalPlanOnly,
+}
+
+/// Historical scope review receipt, not a grant or evidence of any sync work.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncPlanReceipt {
+    sequence: u64,
+    kind: PlanKind,
+    project_id: String,
+    database_scope: String,
+    association_revision: u64,
+    project_revision: u64,
+    remote_commit: String,
+    public_fetch: bool,
+    note_ids: Vec<u64>,
+    digest: String,
+}
+impl SyncPlanReceipt {
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+    pub fn project_id(&self) -> &str {
+        &self.project_id
+    }
+    pub fn association_revision(&self) -> u64 {
+        self.association_revision
+    }
+    pub fn project_revision(&self) -> u64 {
+        self.project_revision
+    }
+    pub fn note_ids(&self) -> &[u64] {
+        &self.note_ids
+    }
+    pub fn remote_commit(&self) -> &str {
+        &self.remote_commit
+    }
+    pub fn is_public_fetch(&self) -> bool {
+        self.public_fetch
+    }
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+    fn validate(&self) -> Result<()> {
+        validate_id(&self.project_id)?;
+        if self.sequence == 0
+            || self.association_revision == 0
+            || self.project_revision == 0
+            || !hex(&self.database_scope, 64)
+            || !hex(&self.digest, 64)
+            || !oid(&self.remote_commit)
+            || self.note_ids.is_empty()
+            || self.note_ids.len() > MAX_SYNC_PLAN_NOTES
+            || self.note_ids[0] == 0
+            || self.note_ids.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Err(invalid("invalid sync plan receipt"));
+        }
+        Ok(())
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    version: u32,
+    next_association: u64,
+    next_receipt: u64,
+    associations: Vec<VaultSyncAssociation>,
+    receipts: Vec<SyncPlanReceipt>,
+}
+impl Default for Snapshot {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            next_association: 1,
+            next_receipt: 1,
+            associations: vec![],
+            receipts: vec![],
+        }
+    }
+}
+impl Snapshot {
+    fn validate(&self) -> Result<()> {
+        if self.version != 1
+            || self.next_association == 0
+            || self.next_receipt == 0
+            || self.associations.len() > MAX_ASSOCIATIONS
+            || self.receipts.len() > MAX_SYNC_RECEIPTS
+            || self.receipts.is_empty() && self.next_receipt != 1
+            || self
+                .receipts
+                .last()
+                .is_some_and(|r| r.sequence.checked_add(1) != Some(self.next_receipt))
+            || self
+                .receipts
+                .windows(2)
+                .any(|p| p[0].sequence.checked_add(1) != Some(p[1].sequence))
+        {
+            return Err(invalid("invalid sync state bounds"));
+        }
+        let mut projects = HashSet::new();
+        let mut revisions = HashSet::new();
+        for a in &self.associations {
+            a.validate()?;
+            if a.revision >= self.next_association
+                || !projects.insert(&a.project_id)
+                || !revisions.insert(a.revision)
+            {
+                return Err(invalid("duplicate sync association"));
+            }
+        }
+        let mut digests = HashSet::new();
+        for r in &self.receipts {
+            r.validate()?;
+            if r.association_revision >= self.next_association || !digests.insert(&r.digest) {
+                return Err(invalid("invalid sync receipt identity"));
+            }
+        }
+        Ok(())
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    mac: String,
+    snapshot: Snapshot,
+}
+
+/// Explicit association preview; consume only after showing the full metadata
+/// and confirming the association is an assertion, not live source identity.
+pub struct AssociationReview {
+    association: VaultSyncAssociation,
+    expected: Option<u64>,
+    project_binding: String,
+    preview: String,
+    digest: String,
+}
+impl AssociationReview {
+    pub fn as_str(&self) -> &str {
+        &self.preview
+    }
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+}
+/// Review only the exact selected plan scope. No note bodies or upload
+/// payloads are included. Scope must never authorize execution.
+pub struct SyncPlanReview {
+    association: VaultSyncAssociation,
+    project_revision: u64,
+    project_binding: String,
+    note_ids: Vec<u64>,
+    note_bindings: Vec<String>,
+    preview: String,
+    digest: String,
+}
+impl SyncPlanReview {
+    pub fn as_str(&self) -> &str {
+        &self.preview
+    }
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+}
+
+pub struct SyncStateStore {
+    root: PathBuf,
+}
+impl SyncStateStore {
+    pub fn new(root: impl AsRef<Path>) -> Self {
+        Self {
+            root: root.as_ref().into(),
+        }
+    }
+    fn root(&self) -> Result<PathBuf> {
+        if !fs::symlink_metadata(&self.root)?.is_dir() {
+            return Err(invalid("sync state root must be private directory"));
+        }
+        Ok(fs::canonicalize(&self.root)?)
+    }
+    fn lock(root: &Path) -> Result<File> {
+        let file = open_regular(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false),
+            &root.join(LOCK),
+        )?;
+        check_links(&file, false)?;
+        FileExt::lock_exclusive(&file)?;
+        Ok(file)
+    }
+    fn load(root: &Path) -> Result<(Snapshot, Key)> {
+        let file = match open_regular(OpenOptions::new().read(true), &root.join(STATE)) {
+            Ok(file) => file,
+            Err(RescueError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok((Snapshot::default(), create_or_read_key(root)?));
+            }
+            Err(e) => return Err(e),
+        };
+        check_links(&file, true)?;
+        let key = read_key(root)?;
+        let mut bytes = vec![];
+        file.take(MAX_STATE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_STATE_BYTES {
+            return Err(invalid("sync state file exceeds limit"));
+        }
+        let e: Envelope = serde_json::from_slice(&bytes)?;
+        e.snapshot.validate()?;
+        if binding(root, &key, &e.snapshot)? != e.mac {
+            return Err(RescueError::Integrity);
+        }
+        Ok((e.snapshot, key))
+    }
+    fn save(root: &Path, key: &Key, snapshot: Snapshot) -> Result<()> {
+        snapshot.validate()?;
+        let mac = binding(root, key, &snapshot)?;
+        let bytes = serde_json::to_vec(&Envelope { mac, snapshot })?;
+        if bytes.len() > MAX_STATE_BYTES {
+            return Err(invalid("sync state file exceeds limit"));
+        }
+        let mut file = tempfile::NamedTempFile::new_in(root)?;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        file.persist(root.join(STATE)).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        File::open(root)?.sync_all()?;
+        Ok(())
+    }
+    pub fn prepare_association(
+        &self,
+        db: &DatabaseStore,
+        project_id: &str,
+        anchor: u64,
+        remote: &VerifiedPublicGitSnapshot,
+        expected: Option<u64>,
+    ) -> Result<AssociationReview> {
+        let root = self.root()?;
+        let _lock = Self::lock(&root)?;
+        let (s, key) = Self::load(&root)?;
+        association_review(&root, &s, &key, db, project_id, anchor, remote, expected)
+    }
+    /// Consume explicit approval after fresh database and private note validation.
+    pub fn confirm_association(
+        &self,
+        db: &DatabaseStore,
+        review: AssociationReview,
+        remote: &VerifiedPublicGitSnapshot,
+        approved_digest: &str,
+    ) -> Result<VaultSyncAssociation> {
+        if approved_digest != review.digest {
+            return Err(invalid("association digest mismatch"));
+        }
+        let root = self.root()?;
+        let _lock = Self::lock(&root)?;
+        let (mut s, key) = Self::load(&root)?;
+        let fresh = association_review(
+            &root,
+            &s,
+            &key,
+            db,
+            &review.association.project_id,
+            review.association.anchor_note_id,
+            remote,
+            review.expected,
+        )?;
+        if fresh.digest != review.digest
+            || fresh.association != review.association
+            || fresh.project_binding != review.project_binding
+        {
+            return Err(invalid("association review stale"));
+        }
+        if let Some(existing) = s
+            .associations
+            .iter_mut()
+            .find(|a| a.project_id == fresh.association.project_id)
+        {
+            *existing = fresh.association.clone();
+        } else {
+            if s.associations.len() >= MAX_ASSOCIATIONS {
+                return Err(invalid("sync association quota"));
+            }
+            s.associations.push(fresh.association.clone());
+        }
+        s.next_association = s
+            .next_association
+            .checked_add(1)
+            .ok_or(invalid("association revision exhausted"))?;
+        Self::save(&root, &key, s)?;
+        Ok(fresh.association)
+    }
+    /// Return historical current association metadata; a plan still rechecks
+    /// anchor and remote commit against current private observations.
+    pub fn association(
+        &self,
+        db: &DatabaseStore,
+        project_id: &str,
+    ) -> Result<Option<VaultSyncAssociation>> {
+        let root = self.root()?;
+        let _lock = Self::lock(&root)?;
+        let (s, key) = Self::load(&root)?;
+        let (scope, _, _) = project_state(db, &key, project_id)?;
+        let result = s.associations.iter().find(|a| a.project_id == project_id);
+        if result.is_some_and(|a| a.database_scope != scope) {
+            return Err(invalid("sync database scope mismatch"));
+        }
+        Ok(result.cloned())
+    }
+    pub fn prepare_plan(
+        &self,
+        db: &DatabaseStore,
+        project_id: &str,
+        association_revision: u64,
+        remote: &VerifiedPublicGitSnapshot,
+        note_ids: &[u64],
+    ) -> Result<SyncPlanReview> {
+        let root = self.root()?;
+        let _lock = Self::lock(&root)?;
+        let (s, key) = Self::load(&root)?;
+        plan_review(
+            &root,
+            &s,
+            &key,
+            db,
+            project_id,
+            association_revision,
+            remote,
+            note_ids,
+        )
+    }
+    /// Records only the reviewed plan scope after all validated observations
+    /// match; does not run it. No active permission survives the receipt.
+    pub fn confirm_plan(
+        &self,
+        db: &DatabaseStore,
+        review: SyncPlanReview,
+        remote: &VerifiedPublicGitSnapshot,
+        approved_digest: &str,
+    ) -> Result<SyncPlanReceipt> {
+        if approved_digest != review.digest {
+            return Err(invalid("plan approval digest mismatch"));
+        }
+        let root = self.root()?;
+        let _lock = Self::lock(&root)?;
+        let (mut s, key) = Self::load(&root)?;
+        let fresh = plan_review(
+            &root,
+            &s,
+            &key,
+            db,
+            &review.association.project_id,
+            review.association.revision,
+            remote,
+            &review.note_ids,
+        )?;
+        if fresh.digest != review.digest
+            || fresh.association != review.association
+            || fresh.project_binding != review.project_binding
+            || fresh.note_bindings != review.note_bindings
+        {
+            return Err(invalid("sync plan review stale"));
+        }
+        let receipt = SyncPlanReceipt {
+            sequence: s.next_receipt,
+            kind: PlanKind::LocalPlanOnly,
+            project_id: fresh.association.project_id,
+            database_scope: fresh.association.database_scope,
+            association_revision: fresh.association.revision,
+            project_revision: fresh.project_revision,
+            remote_commit: fresh.association.remote.commit_id,
+            public_fetch: fresh.association.remote.public_fetch,
+            note_ids: fresh.note_ids,
+            digest: fresh.digest,
+        };
+        if let Some(old) = s.receipts.iter().find(|r| r.digest == receipt.digest) {
+            let mut expected = receipt.clone();
+            expected.sequence = old.sequence;
+            if *old != expected {
+                return Err(RescueError::Integrity);
+            }
+            return Ok(old.clone());
+        }
+        s.next_receipt = s
+            .next_receipt
+            .checked_add(1)
+            .ok_or(invalid("sync receipt sequence exhausted"))?;
+        if s.receipts.len() == MAX_SYNC_RECEIPTS {
+            s.receipts.remove(0);
+        }
+        s.receipts.push(receipt.clone());
+        Self::save(&root, &key, s)?;
+        Ok(receipt)
+    }
+    pub fn receipts(&self, db: &DatabaseStore, project_id: &str) -> Result<Vec<SyncPlanReceipt>> {
+        let root = self.root()?;
+        let _lock = Self::lock(&root)?;
+        let (s, key) = Self::load(&root)?;
+        let (scope, _, _) = project_state(db, &key, project_id)?;
+        if s.associations
+            .iter()
+            .any(|a| a.project_id == project_id && a.database_scope != scope)
+        {
+            return Err(invalid("sync database scope mismatch"));
+        }
+        Ok(s.receipts
+            .into_iter()
+            .rev()
+            .filter(|r| r.project_id == project_id && r.database_scope == scope)
+            .collect())
+    }
+}
+fn project_state(db: &DatabaseStore, key: &Key, id: &str) -> Result<(String, u64, String)> {
+    validate_id(id)?;
+    let identity = db.context_identity()?;
+    let project = db.load(id)?;
+    if db.context_identity()? != identity {
+        return Err(invalid("sync database identity changed"));
+    }
+    Ok((
+        identity.scope_fingerprint(key),
+        project.revision(),
+        mac(
+            key,
+            b"agent-rescue/sync-project/v1\0",
+            &[&crate::encode_project(&project)?],
+        ),
+    ))
+}
+fn note_binding(key: &Key, note: &LibraryNote) -> Result<String> {
+    Ok(mac(
+        key,
+        b"agent-rescue/sync-selected-copy/v1\0",
+        &[&serde_json::to_vec(note)?],
+    ))
+}
+#[allow(clippy::too_many_arguments)]
+fn association_review(
+    root: &Path,
+    s: &Snapshot,
+    key: &Key,
+    db: &DatabaseStore,
+    id: &str,
+    anchor: u64,
+    remote: &VerifiedPublicGitSnapshot,
+    expected: Option<u64>,
+) -> Result<AssociationReview> {
+    let (scope, rev, project_binding) = project_state(db, key, id)?;
+    let existing = s.associations.iter().find(|a| a.project_id == id);
+    if existing.map(|a| a.revision) != expected
+        || existing.is_some_and(|a| a.database_scope != scope)
+    {
+        return Err(invalid("association revision or database scope changed"));
+    }
+    let (_, notes) = MemoryLibrary::new(root).context_notes(id, &[anchor])?;
+    let note = &notes[0];
+    if !note.provider_verified() {
+        return Err(invalid("anchor must be verified local provider copy"));
+    }
+    if project_state(db, key, id)? != (scope.clone(), rev, project_binding.clone()) {
+        return Err(invalid("project changed during association review"));
+    }
+    let association = VaultSyncAssociation {
+        project_id: id.into(),
+        revision: s.next_association,
+        anchor_note_id: anchor,
+        remote: SyncRemoteIdentity::from_snapshot(remote)?,
+        database_scope: scope,
+        anchor_binding: note_binding(key, note)?,
+    };
+    let preview = serde_json::to_string_pretty(&serde_json::json!({
+        "kind":"user_asserted_local_vault_association_only", "project_id":id,
+        "association_revision":association.revision, "anchor_note_id":anchor,
+        "remote":association.remote, "warning":"Not proof of vault linkage, remote freshness, or upload authority."
+    }))?;
+    let digest = mac(
+        key,
+        b"agent-rescue/sync-association-review/v1\0",
+        &[
+            root_scope(root, key)?.as_bytes(),
+            &serde_json::to_vec(&association)?,
+            project_binding.as_bytes(),
+            preview.as_bytes(),
+        ],
+    );
+    Ok(AssociationReview {
+        association,
+        expected,
+        project_binding,
+        preview,
+        digest,
+    })
+}
+#[allow(clippy::too_many_arguments)]
+fn plan_review(
+    root: &Path,
+    s: &Snapshot,
+    key: &Key,
+    db: &DatabaseStore,
+    id: &str,
+    revision: u64,
+    remote: &VerifiedPublicGitSnapshot,
+    ids: &[u64],
+) -> Result<SyncPlanReview> {
+    if ids.is_empty() || ids.len() > MAX_SYNC_PLAN_NOTES {
+        return Err(invalid("select one to eight plan copies"));
+    }
+    let mut note_ids = ids.to_vec();
+    note_ids.sort_unstable();
+    if note_ids.windows(2).any(|x| x[0] == x[1]) {
+        return Err(invalid("duplicate sync plan copy"));
+    }
+    let association = s
+        .associations
+        .iter()
+        .find(|a| a.project_id == id && a.revision == revision)
+        .ok_or(invalid("sync association revision changed"))?
+        .clone();
+    let (scope, project_revision, project_binding) = project_state(db, key, id)?;
+    if association.database_scope != scope
+        || association.remote != SyncRemoteIdentity::from_snapshot(remote)?
+    {
+        return Err(invalid("sync source scope or reviewed snapshot changed"));
+    }
+    let mut read_ids = note_ids.clone();
+    read_ids.push(association.anchor_note_id);
+    read_ids.sort_unstable();
+    read_ids.dedup();
+    let (_, notes) = MemoryLibrary::new(root).context_notes(id, &read_ids)?;
+    let anchor = notes
+        .iter()
+        .find(|n| n.id == association.anchor_note_id)
+        .ok_or(invalid("sync anchor unavailable"))?;
+    if !anchor.provider_verified() || note_binding(key, anchor)? != association.anchor_binding {
+        return Err(invalid("sync anchor changed; re-associate"));
+    }
+    let mut paths = BTreeSet::new();
+    let mut note_bindings = vec![];
+    let mut items = vec![];
+    for id in &note_ids {
+        let note = notes
+            .iter()
+            .find(|n| n.id == *id)
+            .ok_or(invalid("sync copy unavailable"))?;
+        let path = note
+            .source_path
+            .as_deref()
+            .ok_or(invalid("sync copy missing path"))?;
+        if !note.same_provider_vault(anchor) || !paths.insert(path) {
+            return Err(invalid(
+                "sync copies must share anchor vault and distinct exact paths",
+            ));
+        }
+        note_bindings.push(note_binding(key, note)?);
+        items.push(serde_json::json!({"id":id,"path":path,"bytes":note.body.len()}));
+    }
+    if project_state(db, key, id)? != (scope, project_revision, project_binding.clone()) {
+        return Err(invalid("project changed during sync plan review"));
+    }
+    let preview = serde_json::to_string_pretty(&serde_json::json!({
+        "kind":"local_plan_only","project_id":id,"association_revision":revision,
+        "project_revision":project_revision,"remote":association.remote,
+        "selected_copies":items,"warning":"Scope review only; no source changes, synchronization, or upload."
+    }))?;
+    let digest = mac(
+        key,
+        b"agent-rescue/sync-plan-review/v1\0",
+        &[
+            root_scope(root, key)?.as_bytes(),
+            &serde_json::to_vec(&association)?,
+            project_binding.as_bytes(),
+            &serde_json::to_vec(&note_bindings)?,
+            preview.as_bytes(),
+        ],
+    );
+    Ok(SyncPlanReview {
+        association,
+        project_revision,
+        project_binding,
+        note_ids,
+        note_bindings,
+        preview,
+        digest,
+    })
+}
+fn check_links(file: &File, private: bool) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        if meta.nlink() != 1 || private && meta.mode() & 0o077 != 0 {
+            return Err(invalid("unsafe private sync state file"));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (file, private);
+    Ok(())
+}
+fn root_scope(root: &Path, key: &Key) -> Result<String> {
+    let metadata = fs::metadata(root)?;
+    let path = root.as_os_str().as_encoded_bytes();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(mac(
+            key,
+            b"agent-rescue/sync-library-scope/v1\0",
+            &[
+                path,
+                &metadata.dev().to_le_bytes(),
+                &metadata.ino().to_le_bytes(),
+            ],
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        Ok(mac(key, b"agent-rescue/sync-library-scope/v1\0", &[path]))
+    }
+}
+fn binding(root: &Path, key: &Key, snapshot: &Snapshot) -> Result<String> {
+    Ok(mac(
+        key,
+        b"agent-rescue/sync-state-store/v1\0",
+        &[
+            root_scope(root, key)?.as_bytes(),
+            &serde_json::to_vec(snapshot)?,
+        ],
+    ))
+}
+fn read_key(root: &Path) -> Result<Key> {
+    let file = open_regular(OpenOptions::new().read(true), &root.join(KEY))?;
+    check_links(&file, true)?;
+    if file.metadata()?.len() != 32 {
+        return Err(invalid("invalid sync state key"));
+    }
+    let mut bytes = vec![];
+    file.take(33).read_to_end(&mut bytes)?;
+    bytes
+        .try_into()
+        .map_err(|_| invalid("invalid sync state key"))
+}
+fn create_or_read_key(root: &Path) -> Result<Key> {
+    match read_key(root) {
+        Ok(k) => Ok(k),
+        Err(RescueError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+            let mut key = [0; 32];
+            getrandom::fill(&mut key).map_err(|_| invalid("sync key generation failed"))?;
+            let mut f = tempfile::NamedTempFile::new_in(root)?;
+            f.write_all(&key)?;
+            f.as_file().sync_all()?;
+            f.persist_noclobber(root.join(KEY)).map_err(|e| e.error)?;
+            #[cfg(unix)]
+            File::open(root)?.sync_all()?;
+            Ok(key)
+        }
+        Err(e) => Err(e),
+    }
+}

@@ -20,6 +20,7 @@ pub mod memory_library;
 pub mod memory_note_export;
 mod memory_provider;
 pub mod memory_reconciliation;
+pub mod memory_sync_state;
 pub mod note_reconciliation;
 pub mod preferences;
 pub mod recovery;
