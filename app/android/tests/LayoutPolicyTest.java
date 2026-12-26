@@ -37,7 +37,9 @@ public class LayoutPolicyTest {
                 "Import with path label","Imported notes","Read note","Note relationships","Compare copies",
                 "Choose comparison","Remove copy","Review Markdown","Review private note export",
                 "Choose vault association anchor","Review vault association","Vault association saved",
-                "Reconciliation label","Choose reconciliation copies","Local reconciliation result"};
+                "Reconciliation label","Choose reconciliation copies","Local reconciliation result",
+                "Choose sync comparison copies","Review local sync plan","Sync plan receipt","Sync plan history",
+                "Review authenticated access","Authenticated Git credential entry","Authenticated Git read"};
         for(String title:privateScreens){
             if(!LayoutPolicy.secureWindow(title))throw new AssertionError("private screen unprotected: "+title);
             checked++;
@@ -68,7 +70,8 @@ public class LayoutPolicyTest {
                 {"Review downloaded Git note","Next note page","Previous note page","Note page 4 of 5","2"},
                 {"Read note","Next text page","Previous text page","Copy 2 · Page 2 of 4","1"},
                 {"Context preparation history","Next receipts","Previous receipts","Page 2 of 4","1"},
-                {"Review private note export","Next export page","Previous export page","Review page 2 of 4","2"}};
+                {"Review private note export","Next export page","Previous export page","Review page 2 of 4","2"},
+                {"Review local sync plan","Next review page","Previous review page","Review page 2 of 4","2"}};
         for(String[] page:pages){
             int role=Integer.parseInt(page[4]);
             if(!LayoutPolicy.pagedReview(page[0])

@@ -1,6 +1,8 @@
 package dev.agentrescue.mobile;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -27,6 +29,11 @@ public final class CredentialWorkerPolicyTest {
         ok(CredentialWorkerPolicy.Review.refs(1,1,"example","repo.git")==null);
         ok(CredentialWorkerPolicy.Review.tree(1,1,"example","repo","main","0".repeat(40))==null);
         ok(CredentialWorkerPolicy.Review.tree(1,1,"example","repo","main\n","a".repeat(40))==null);
+        for(String tokenLabel:new String[]{"ghp_mock","GHO_mock","ghU_mock","GHS_mock","ghr_mock","GitHub_PAT_mock"}){
+            ok(CredentialWorkerPolicy.Review.refs(1,1,tokenLabel,"repo")==null);
+            ok(CredentialWorkerPolicy.Review.refs(1,1,"owner",tokenLabel)==null);
+            ok(CredentialWorkerPolicy.Review.tree(1,1,"owner","repo","feature/"+tokenLabel,"a".repeat(40))==null);
+        }
         CredentialWorkerPolicy.Review first=refs(1,1);
         ok(gate.begin(first));
         ok(!gate.begin(refs(1,2)));
@@ -102,6 +109,36 @@ public final class CredentialWorkerPolicyTest {
         ok(max!=null);
         max.run((r,u,t)->{captured[0]=u;captured[1]=t;return u.length==39&&t.length==512;});
         ok(gate.complete(max,1,9)==1&&zero(captured[0])&&zero(captured[1]));
+        // ABI verification loads but never initializes the Activity or JNI library.
+        Class<?> activity=Class.forName("dev.agentrescue.mobile.RescueActivity",false,
+                CredentialWorkerPolicyTest.class.getClassLoader());
+        Method fields=activity.getDeclaredMethod("addCredentialFields",long.class,String.class,String.class,
+                String.class,String.class,int.class);
+        ok(Modifier.isPrivate(fields.getModifiers())&&!Modifier.isNative(fields.getModifiers())
+                &&fields.getReturnType()==void.class);
+        Method workerAbi=activity.getDeclaredMethod("nativeFetchAuthenticatedGit",long.class,long.class,
+                String.class,String.class,String.class,String.class,int.class,byte[].class,byte[].class);
+        ok(Modifier.isPrivate(workerAbi.getModifiers())&&Modifier.isNative(workerAbi.getModifiers())
+                &&workerAbi.getReturnType()==boolean.class);
+        Method callback=activity.getDeclaredMethod("nativeAuthenticatedGitResult",long.class,long.class,int.class);
+        ok(Modifier.isPrivate(callback.getModifiers())&&Modifier.isNative(callback.getModifiers())
+                &&callback.getReturnType()==void.class);
+        Method discard=activity.getDeclaredMethod("discardAuthenticatedGit");
+        ok(Modifier.isPrivate(discard.getModifiers())&&discard.getReturnType()==void.class);
+        // Compose the exact shared-network reservation token with credential
+        // cancellation: a canceled queued task cannot release a new operation.
+        CredentialWorkerPolicy.Review reserved=refs(1,10);
+        ok(RescueActivity.PublicTreeGate.reserveNetwork(reserved)&&gate.begin(reserved));
+        CredentialWorkerPolicy.Task reservedTask=gate.submit(reserved,USER,TOKEN);
+        ok(reservedTask!=null);
+        gate.discard(reserved);
+        ok(!gate.busy()&&RescueActivity.PublicTreeGate.releaseNetwork(reserved));
+        Object later=new Object();
+        ok(RescueActivity.PublicTreeGate.reserveNetwork(later));
+        reservedTask.run((r,u,t)->{throw new AssertionError("discarded task ran");});
+        ok(!RescueActivity.PublicTreeGate.releaseNetwork(reserved)
+                &&RescueActivity.PublicTreeGate.networkBusy());
+        ok(RescueActivity.PublicTreeGate.releaseNetwork(later));
         System.out.println("Credential worker policy: "+checked+" cases passed");
     }
 }

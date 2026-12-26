@@ -154,3 +154,52 @@ credential buffers even across Activity recreation, but does not substitute
 for the shared reference/tree/note/network gate. No actual account operation,
 token entry, token persistence or Android runtime verification is claimed by
 the host policy tests.
+
+## QA27 wave 3: private Activity bridge (native route not connected yet)
+
+RescueActivity now contains a dedicated, private renderer entry point and
+worker/callback ABI for later typed native integration:
+
+- addCredentialFields(long requestId, String owner, String repo, String branch,
+  String reviewedOid, int purpose) — only call after the exact native review
+  and request registration. Purpose 1 is one authenticated refs read, with
+  empty branch/OID; purpose 2 is a reviewed exact shallow tree.
+- nativeFetchAuthenticatedGit(long session, long requestId, String owner,
+  String repo, String branch, String reviewedOid, int purpose,
+  byte[] username, byte[] token) -> boolean — invoked once, off main thread,
+  with temporary mutable credential buffers. Rust must consume/zero its copies
+  and atomically match the pre-registered exact request. The worker keeps a
+  typed candidate on the Rust side; Java receives no body, Git pack, or secret
+  response.
+- nativeAuthenticatedGitResult(long session, long requestId, int status) —
+  1 means typed result ready, 2 failure, 0 canceled/discarded. Status 0 does
+  not prove the network call never started. Rust must match session/request
+  and current reviewed purpose, discard stale registry results and clear
+  pending state; it must not fabricate success without a typed candidate.
+- discardAuthenticatedGit() — silent Java cancellation after Rust invalidates
+  its exact request.
+
+The Java entry is not assigned to generic nativeAction input, and requires a
+fresh strictly increasing native request per Activity session. It validates
+conservative target shapes, rejecting common case-insensitive GitHub token
+prefixes at the start of destination/branch components, without claiming this
+detects every possible secret. The shared network reservation is taken before
+mounting the dedicated protected fields, and blocks overlapping storage,
+public-ref/tree/note and credential operations. Submit consumes and clears
+the exact fields, removes entry controls, and leaves only explicit cancel
+while the bounded native read runs. Navigation, redraw, pause, rotation, Back
+and destruction discard entry and prevent late callback delivery. Queued work
+is wiped without sending; a running worker retains the reservation until its
+native call returns and buffers are wiped. Java cancellation sends a
+token-scoped asynchronous status, never a synchronous re-entry during render.
+Do not rerender/reuse a canceled credential request: native integration must
+require a fresh explicit review/token. No target, credentials or request are
+saved in Activity state.
+
+The ABI is reflection-tested without initializing the Activity or loading JNI,
+and the worker/shared gate composition is tested on host. The Kotlin/Java
+framework behavior, keyboard masking, provider response, screenshot protection
+and actual native lifecycle remain physical-device gates. The credential
+renderer is not called anywhere in the Rust UI this wave; do not surface it
+until the native review/controller/token registry and JNI symbols are
+integrated, tested and guarded. No actual credential or account was used.

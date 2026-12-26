@@ -414,6 +414,17 @@ public final class RescueActivity extends Activity {
     private native boolean nativeFetchPublicNote(long session,long requestId,String owner,String repo,
             String branch,String reviewedOid,String path,String blobId);
     private native void nativePublicNoteResult(long session,long requestId,int status);
+    // Dedicated auth ABI, intentionally unreachable until Rust registers the
+    // exact reviewed request and calls addCredentialFields. No generic action
+    // or String-valued credential route.
+    private native boolean nativeFetchAuthenticatedGit(long session,long requestId,String owner,String repo,
+            String branch,String reviewedOid,int purpose,byte[] username,byte[] token);
+    private native void nativeAuthenticatedGitResult(long session,long requestId,int status);
+    private final CredentialWorkerPolicy credentialWorker=new CredentialWorkerPolicy();
+    private CredentialWorkerPolicy.Review credentialReview;
+    private SecureCredentialFields credentialFields;
+    private LinearLayout credentialPanel;
+    private long lastCredentialRequest;
     private static final int MAX_TREE_JSON_BYTES=512*1024;
     private final PublicTreeGate publicTree=new PublicTreeGate();
     private final PublicTreeGate publicNote=new PublicTreeGate();
@@ -457,7 +468,8 @@ public final class RescueActivity extends Activity {
     }
 
     private boolean networkWorkPending(){
-        return remoteChecking||publicTree.busy()||publicNote.busy()||PublicTreeGate.networkBusy();
+        return remoteChecking||publicTree.busy()||publicNote.busy()||credentialWorker.busy()
+                ||CredentialWorkerPolicy.workerBusy()||PublicTreeGate.networkBusy();
     }
     private boolean storageWorkPending(){
         return importPicking||importReading||exportPicking||exportWriting
@@ -635,6 +647,197 @@ public final class RescueActivity extends Activity {
     // Rust owns and invalidates the corresponding candidate/request registry.
     // Java suppresses callbacks immediately but never releases a running worker.
     private void discardPublicNoteFetch(){publicNote.discard();}
+
+    /**
+     * Called only by a reviewed native credential-entry widget. Purpose 1 is
+     * refs, purpose 2 is the exact reviewed shallow branch/OID. The native
+     * controller must reserve the request before rendering, and never reuse it.
+     */
+    private void addCredentialFields(long requestId,String repoOwner,String repo,String branch,
+            String reviewedOid,int purpose){
+        final long owner=session;
+        if(owner==0||isDestroyed()||requestId<=lastCredentialRequest)return;
+        // A new reviewed attempt supersedes only a cleared or idle previous
+        // request. Even immediate failures are delivered asynchronously.
+        lastCredentialRequest=requestId;
+        CredentialWorkerPolicy.Review review=null;
+        if(purpose==1&&"".equals(branch)&&"".equals(reviewedOid))
+            review=CredentialWorkerPolicy.Review.refs(owner,requestId,repoOwner,repo);
+        else if(purpose==2)
+            review=CredentialWorkerPolicy.Review.tree(owner,requestId,repoOwner,repo,branch,reviewedOid);
+        if(review==null||content==null||storageWorkPending()||networkWorkPending()
+                ||!PublicTreeGate.reserveNetwork(review)){
+            postAuthenticatedStatus(owner,requestId,2);return;
+        }
+        if(!credentialWorker.begin(review)){
+            PublicTreeGate.releaseNetwork(review);postAuthenticatedStatus(owner,requestId,2);return;
+        }
+        credentialReview=review;
+        try{
+            // Defend even if a future renderer changes the secure screen title.
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            root.setSaveFromParentEnabled(false);
+            root.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+            if(Build.VERSION.SDK_INT>=29)
+                root.setImportantForContentCapture(View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS);
+            LinearLayout panel=vertical();
+            credentialPanel=panel;
+            panel.addView(label("One-time GitHub read · "+review.owner+"/"+review.repo,16,foreground,true));
+            if(review.purpose==CredentialWorkerPolicy.Purpose.SHALLOW_TREE){
+                panel.addView(label("Purpose: read-only shallow tree inspection.",14,secondary,false));
+                panel.addView(label("Reviewed branch: "+review.branch+" · "+review.reviewedOid,14,secondary,false));
+            }else panel.addView(label("Purpose: read repository references only.",14,secondary,false));
+            space(panel,8);
+            panel.addView(label("Credentials are not saved. No commit, push or sync. Leaving discards this entry/result.",14,secondary,false));
+            EditText username=credentialField(panel,"GitHub username");
+            EditText token=credentialField(panel,"Read-scoped token");
+            credentialFields=SecureCredentialFields.configure(getWindow(),review,username,token);
+            final CredentialWorkerPolicy.Review exactReview=review;
+            panel.addView(credentialButton("Submit one-time read",true,new View.OnClickListener(){
+                @Override public void onClick(View ignored){submitCredentialFields(exactReview);}
+            }));
+            panel.addView(credentialButton("Cancel and discard credentials",false,new View.OnClickListener(){
+                @Override public void onClick(View ignored){cancelCredentialReview(exactReview,0,true);}
+            }));
+            content.addView(panel,new LinearLayout.LayoutParams(-1,-2));
+            space(content,8);
+        }catch(RuntimeException unavailable){
+            cancelCredentialReview(review,2,true);
+        }
+    }
+
+    private EditText credentialField(LinearLayout panel,String title){
+        space(panel,12);
+        TextView fieldLabel=label(title,14,secondary,true);
+        EditText field=new EditText(this);field.setId(View.generateViewId());
+        field.setTextColor(foreground);field.setHintTextColor(secondary);field.setTextSize(17);
+        field.setBackground(interactive(this.panel,border,6));
+        field.setMinHeight(dp(56));field.setPadding(dp(14),dp(12),dp(14),dp(12));
+        fieldLabel.setLabelFor(field.getId());panel.addView(fieldLabel);space(panel,8);
+        panel.addView(field,new LinearLayout.LayoutParams(-1,-2));
+        // Never assign this to the generic input field or save its text.
+        return field;
+    }
+
+    private Button credentialButton(String title,boolean primary,View.OnClickListener listener){
+        Button button=new Button(this);button.setAllCaps(false);button.setText(title);
+        button.setTextSize(15);button.setTextColor(primary?onAccent:foreground);
+        button.setSingleLine(false);button.setMaxLines(Integer.MAX_VALUE);
+        button.setMinHeight(dp(54));button.setMinimumHeight(dp(54));
+        button.setMinWidth(0);button.setMinimumWidth(0);
+        button.setPadding(dp(16),dp(11),dp(16),dp(11));
+        button.setBackground(interactive(primary?accent:bg,primary?0:border,9));
+        button.setBackgroundTintList(null);button.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(-1,-2);params.topMargin=dp(10);
+        button.setLayoutParams(params);button.setOnClickListener(listener);return button;
+    }
+
+    private void submitCredentialFields(CredentialWorkerPolicy.Review review){
+        if(review!=credentialReview||credentialFields==null||session!=review.session||isDestroyed())return;
+        SecureCredentialFields fields=credentialFields;
+        credentialFields=null;
+        CredentialWorkerPolicy.Task task=fields.submit(credentialWorker);
+        if(task==null){cancelCredentialReview(review,2,true);return;}
+        // Remove both entry fields and submit control before scheduling. Never
+        // retain or restore entered credentials during controller re-render.
+        try{
+            hideCredentialKeyboard();
+            LinearLayout entry=credentialPanel;
+            if(entry!=null){
+                entry.removeAllViews();
+                entry.addView(label("Reading the reviewed target. Cancel to discard the result.",15,foreground,false));
+                entry.addView(credentialButton("Cancel and discard result",false,new View.OnClickListener(){
+                    @Override public void onClick(View ignored){cancelCredentialReview(review,0,true);}
+                }));
+            }
+            launchAuthenticatedWorker(new WeakReference<>(this),review,task);
+        }catch(RuntimeException unavailable){cancelCredentialReview(review,2,true);}
+    }
+
+    private static void launchAuthenticatedWorker(WeakReference<RescueActivity> activity,
+            CredentialWorkerPolicy.Review review,CredentialWorkerPolicy.Task task){
+        new Thread(new Runnable(){@Override public void run(){
+            try{
+                task.run(new CredentialWorkerPolicy.Operation(){
+                    @Override public boolean run(CredentialWorkerPolicy.Review exact,byte[] username,byte[] token){
+                        RescueActivity live=activity.get();
+                        if(live==null)return false;
+                        int purpose=exact.purpose==CredentialWorkerPolicy.Purpose.REF_DISCOVERY?1:2;
+                        return live.nativeFetchAuthenticatedGit(exact.session,exact.request,exact.owner,exact.repo,
+                                exact.branch,exact.reviewedOid,purpose,username,token);
+                    }
+                });
+            }catch(LinkageError unavailable){
+                // Unwired preview must fail closed, never simulate a result.
+            }finally{
+                PublicTreeGate.releaseNetwork(review);
+            }
+            new Handler(Looper.getMainLooper()).post(new Runnable(){@Override public void run(){
+                RescueActivity live=activity.get();
+                if(live!=null)live.finishAuthenticatedWorker(review,task);
+            }});
+        }},"agent-rescue-auth-read").start();
+    }
+
+    private void finishAuthenticatedWorker(CredentialWorkerPolicy.Review review,CredentialWorkerPolicy.Task task){
+        int status=credentialWorker.complete(task,review.session,review.request);
+        if(review!=credentialReview)return;
+        credentialReview=null;credentialFields=null;credentialPanel=null;
+        if(status!=0)reportAuthenticatedStatus(review.session,review.request,status);
+    }
+
+    /** Silent native discard after Rust has invalidated the exact request. */
+    private void discardAuthenticatedGit(){
+        CredentialWorkerPolicy.Review review=credentialReview;
+        if(review!=null)cancelCredentialReview(review,0,false);
+    }
+
+    private void cancelCredentialReview(CredentialWorkerPolicy.Review review,int status,boolean notify){
+        if(review==null||review!=credentialReview)return;
+        credentialReview=null;
+        SecureCredentialFields fields=credentialFields;credentialFields=null;
+        LinearLayout panel=credentialPanel;credentialPanel=null;
+        try{
+            if(fields!=null)fields.discard(credentialWorker);
+            else credentialWorker.discard(review);
+            if(panel!=null){hideCredentialKeyboard();panel.removeAllViews();}
+        }catch(RuntimeException unavailable){
+            credentialWorker.discard(review);
+        }finally{
+            // A running native call retains the shared reservation until its
+            // worker actually returns. Queued/discarded input releases immediately.
+            if(!credentialWorker.busy())PublicTreeGate.releaseNetwork(review);
+            if(notify)postAuthenticatedStatus(review.session,review.request,status);
+        }
+    }
+
+    private void hideCredentialKeyboard(){
+        try{
+            View focused=getCurrentFocus();
+            if(focused!=null){
+                android.view.inputmethod.InputMethodManager ime=(android.view.inputmethod.InputMethodManager)
+                        getSystemService(INPUT_METHOD_SERVICE);
+                if(ime!=null)ime.hideSoftInputFromWindow(focused.getWindowToken(),0);
+            }
+        }catch(RuntimeException unavailable){
+            // Never let a keyboard service failure skip clearing the entry.
+        }
+    }
+
+    private void cancelAuthenticatedForLifecycle(){
+        CredentialWorkerPolicy.Review review=credentialReview;
+        if(review!=null)cancelCredentialReview(review,0,true);
+    }
+
+    private void postAuthenticatedStatus(long owner,long requestId,int status){
+        new Handler(Looper.getMainLooper()).post(new Runnable(){@Override public void run(){
+            if(lastCredentialRequest==requestId)reportAuthenticatedStatus(owner,requestId,status);
+        }});
+    }
+    private void reportAuthenticatedStatus(long owner,long requestId,int status){
+        if(owner!=0&&session==owner&&!isDestroyed()&&lastCredentialRequest==requestId)
+            nativeAuthenticatedGitResult(owner,requestId,status==1?1:status==0?0:2);
+    }
     private long session;
     private LinearLayout content;
     private EditText input;
@@ -664,6 +867,7 @@ public final class RescueActivity extends Activity {
         if(state!=null&&state.getBoolean("markdown_export_pending"))Toast.makeText(this,"Previous export status unavailable; check the chosen file before retrying.",Toast.LENGTH_LONG).show();
     }
     @Override public void onConfigurationChanged(Configuration configuration) {
+        cancelAuthenticatedForLifecycle();
         super.onConfigurationChanged(configuration);
         if(session!=0){
             lifecycleRefresh=true;
@@ -678,12 +882,13 @@ public final class RescueActivity extends Activity {
         }
     }
     @Override public void onBackPressed() {
+        cancelAuthenticatedForLifecycle();
         animateNext=true;
         if (session == 0 || !nativeBack(session)) super.onBackPressed();
         animateNext=false;
     }
     private void resetMotion(View view){if(view!=null){view.animate().cancel();view.setAlpha(1);view.setTranslationY(0);}}
-    @Override public void onPause(){resetMotion(content);resetMotion(feedbackTarget);super.onPause();}
+    @Override public void onPause(){cancelAuthenticatedForLifecycle();resetMotion(content);resetMotion(feedbackTarget);super.onPause();}
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putBoolean("markdown_export_pending",markdownExport.busy());
@@ -697,6 +902,7 @@ public final class RescueActivity extends Activity {
         state.putInt("vault_next_request",vaultImport.nextRequest());
     }
     @Override public void onDestroy() {
+        discardAuthenticatedGit();
         markdownExport.destroy();
         discardPublicNoteFetch();
         discardPublicTreeFetch();
@@ -764,6 +970,7 @@ public final class RescueActivity extends Activity {
     }
     // Rust decides what is presented; Android handles keyboard, widgets and drawing.
     private void beginScreen(boolean isDark, String title, String destinationKey, long revision, boolean confirmed) {
+        cancelAuthenticatedForLifecycle();
         dark=isDark;
         // Never lower protection while the previous private view is still
         // mounted. A nonprivate destination clears the flag only after replacement.
@@ -877,7 +1084,7 @@ public final class RescueActivity extends Activity {
             if(ime!=null)ime.hideSoftInputFromWindow(getCurrentFocus().getWindowToken(),0);
         }
         setContentView(root);root.requestApplyInsets();
-        if(!LayoutPolicy.secureWindow(pendingTitle))clearSecureAfterDraw(root);
+        if(!LayoutPolicy.secureWindow(pendingTitle)&&credentialReview==null)clearSecureAfterDraw(root);
         retainedInputDraft=null;
         if(restoreInputFocus&&input!=null){
             input.requestFocus();
@@ -929,7 +1136,7 @@ public final class RescueActivity extends Activity {
                 mountedRoot.postOnAnimation(new Runnable(){@Override public void run(){
                     android.view.ViewTreeObserver observer=mountedRoot.getViewTreeObserver();
                     if(observer.isAlive())observer.removeOnDrawListener(listener);
-                    if(LayoutPolicy.canClearSecureWindow(root==mountedRoot,mountedRoot.isAttachedToWindow(),true,pendingTitle))
+                    if(credentialReview==null&&LayoutPolicy.canClearSecureWindow(root==mountedRoot,mountedRoot.isAttachedToWindow(),true,pendingTitle))
                         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
                 }});
             }

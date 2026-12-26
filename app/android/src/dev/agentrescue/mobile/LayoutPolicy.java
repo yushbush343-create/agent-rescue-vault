@@ -34,6 +34,9 @@ final class LayoutPolicy {
             case "Remove copy": case "Review Markdown": case "Review private note export":
             case "Choose vault association anchor": case "Review vault association": case "Vault association saved":
             case "Reconciliation label": case "Choose reconciliation copies": case "Local reconciliation result":
+            case "Choose sync comparison copies": case "Review local sync plan": case "Sync plan receipt":
+            case "Sync plan history": case "Review authenticated access": case "Authenticated Git credential entry":
+            case "Authenticated Git read":
                 return true;
             default:return false;
         }
@@ -52,10 +55,11 @@ final class LayoutPolicy {
     static boolean pagedReview(String title) {
         return "Review exact context".equals(title)||"Review vault source".equals(title)
                 ||"Review downloaded Git note".equals(title)||"Read note".equals(title)
-                ||"Context preparation history".equals(title)||"Review private note export".equals(title);
+                ||"Context preparation history".equals(title)||"Review private note export".equals(title)
+                ||"Review local sync plan".equals(title);
     }
     static boolean reviewPageButton(String screen,String button) {
-        if("Review exact context".equals(screen)||"Review vault source".equals(screen))
+        if("Review exact context".equals(screen)||"Review vault source".equals(screen)||"Review local sync plan".equals(screen))
             return "Next review page".equals(button)||"Previous review page".equals(button);
         if("Review downloaded Git note".equals(screen))
             return "Next note page".equals(button)||"Previous note page".equals(button);
@@ -77,7 +81,7 @@ final class LayoutPolicy {
             return role==1&&text.matches("Copy [1-9][0-9]* · Page [1-9][0-9]* of [1-9][0-9]*");
         if("Context preparation history".equals(screen))
             return role==1&&text.matches("Page [1-9][0-9]* of [1-9][0-9]*");
-        if("Review private note export".equals(screen))
+        if("Review private note export".equals(screen)||"Review local sync plan".equals(screen))
             return role==2&&text.matches("Review page [1-9][0-9]* of [1-9][0-9]*");
         return false;
     }

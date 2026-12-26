@@ -38,14 +38,21 @@ final class CredentialWorkerPolicy {
         }
         private static boolean component(String value){
             return value!=null&&value.matches("[A-Za-z0-9_.-]{1,100}")&&!value.startsWith(".")
-                    &&!value.endsWith(".git")&&!value.contains("..");
+                    &&!value.endsWith(".git")&&!value.contains("..")&&!credentialShaped(value);
+        }
+        // Conservative prefix guard against accidental GitHub token paste in
+        // destination labels, not a scanner or authentication proof.
+        private static boolean credentialShaped(String component){
+            for(String prefix:new String[]{"ghp_","gho_","ghu_","ghs_","ghr_","github_pat_"})
+                if(component.regionMatches(true,0,prefix,0,prefix.length()))return true;
+            return false;
         }
         // Early input-shape checks only. Rust's validated Git ref type is authoritative.
         private static boolean validBranch(String value){
             if(value==null||value.isEmpty()||value.length()>245||value.startsWith("/")||value.endsWith("/")
                     ||value.endsWith(".")||value.contains("..")||value.contains("@{")||"@".equals(value))return false;
             for(String part:value.split("/",-1))
-                if(part.isEmpty()||part.startsWith(".")||part.endsWith(".lock"))return false;
+                if(part.isEmpty()||part.startsWith(".")||part.endsWith(".lock")||credentialShaped(part))return false;
             for(int i=0;i<value.length();i++){
                 char c=value.charAt(i);
                 if(c<0x21||c>0x7e||"~^:?*[\\]".indexOf(c)>=0)return false;
