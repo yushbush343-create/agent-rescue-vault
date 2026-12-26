@@ -14,6 +14,8 @@ enum Screen {
     Notes,
     Note,
     Relationships,
+    ComparePicker,
+    CompareResult,
     RemoveNote,
     ExportReview,
     Recovery,
@@ -42,6 +44,9 @@ enum Command {
     OpenNote(u64),
     NotePage(usize),
     OpenRelationships,
+    OpenCompare,
+    CompareWith(u64),
+    CompareReadRight,
     RelationshipPage(usize),
     FollowTitle(String, u64),
     FollowBacklink(u64),
@@ -212,6 +217,11 @@ struct Controller {
     notes_page: usize,
     note_page: usize,
     relationship_page: usize,
+    compare_candidates: Vec<rescue_core::memory_library::NoteSummary>,
+    compare_result: Option<(
+        rescue_core::memory_library::NoteSummary,
+        rescue_core::memory_library::NoteComparison,
+    )>,
     relationship_report: Option<rescue_core::memory_library::LinkReport>,
     relationship_backlinks: Vec<rescue_core::memory_library::NoteSummary>,
     note_stack: Vec<(u64, usize, usize)>,
@@ -268,6 +278,8 @@ impl Controller {
             notes_page: 0,
             note_page: 0,
             relationship_page: 0,
+            compare_candidates: vec![],
+            compare_result: None,
             relationship_report: None,
             relationship_backlinks: vec![],
             note_stack: vec![],
@@ -317,7 +329,8 @@ impl Controller {
                     Command::ReturnFromLinkedNote
                 }
             }
-            Screen::Relationships => Command::Screen(Screen::Note),
+            Screen::Relationships | Screen::ComparePicker => Command::Screen(Screen::Note),
+            Screen::CompareResult => Command::OpenCompare,
             Screen::RemoveNote => Command::Screen(Screen::Note),
             Screen::ExportReview => {
                 if self.export_stage != 0 {
@@ -396,12 +409,20 @@ impl Controller {
         }
         if !matches!(
             screen,
-            Screen::Note | Screen::RemoveNote | Screen::Relationships
+            Screen::Note
+                | Screen::RemoveNote
+                | Screen::Relationships
+                | Screen::ComparePicker
+                | Screen::CompareResult
         ) {
             self.selected_note = None;
             self.note_stack.clear();
             self.relationship_report = None;
             self.relationship_backlinks.clear();
+        }
+        if !matches!(screen, Screen::ComparePicker | Screen::CompareResult) {
+            self.compare_candidates.clear();
+            self.compare_result = None;
         }
         self.screen = screen;
         self.dependency_draft.clear();
@@ -646,6 +667,74 @@ impl Controller {
             Command::NotesPage(page) => {
                 self.notes_page = page;
                 self.refresh_notes();
+            }
+            Command::OpenCompare => {
+                if !matches!(
+                    self.screen,
+                    Screen::Note | Screen::CompareResult | Screen::ComparePicker
+                ) {
+                    return Err(rescue_core::RescueError::Invalid("open a note first"));
+                }
+                let id = self
+                    .selected_note
+                    .as_ref()
+                    .ok_or(rescue_core::RescueError::Invalid("note unavailable"))?
+                    .id;
+                let lib = self.memory_library();
+                lib.get(id).map_err(|_| {
+                    rescue_core::RescueError::Invalid("source copy no longer available")
+                })?;
+                self.compare_candidates = lib
+                    .list()
+                    .map_err(|_| rescue_core::RescueError::Invalid("note library unavailable"))?
+                    .into_iter()
+                    .filter(|n| n.id != id)
+                    .collect();
+                self.compare_result = None;
+                self.screen = Screen::ComparePicker;
+            }
+            Command::CompareWith(id) => {
+                if self.screen != Screen::ComparePicker
+                    || !self.compare_candidates.iter().any(|n| n.id == id)
+                {
+                    return Err(rescue_core::RescueError::Invalid("choose another copy"));
+                }
+                let left = self
+                    .selected_note
+                    .as_ref()
+                    .ok_or(rescue_core::RescueError::Invalid("note unavailable"))?
+                    .id;
+                let lib = self.memory_library();
+                let report = lib.compare(left, id).map_err(|_| {
+                    rescue_core::RescueError::Invalid("comparison copy no longer available")
+                })?;
+                let right = lib
+                    .get(id)
+                    .map_err(|_| {
+                        rescue_core::RescueError::Invalid("comparison copy no longer available")
+                    })?
+                    .summary();
+                self.compare_result = Some((right, report));
+                self.screen = Screen::CompareResult;
+            }
+            Command::CompareReadRight => {
+                if self.screen != Screen::CompareResult {
+                    return Err(rescue_core::RescueError::Invalid("comparison closed"));
+                }
+                let id = self
+                    .compare_result
+                    .as_ref()
+                    .ok_or(rescue_core::RescueError::Invalid("comparison unavailable"))?
+                    .0
+                    .id;
+                // Explicitly return to library source rather than reusing the relationship stack.
+                self.selected_note =
+                    Some(self.memory_library().get(id).map_err(|_| {
+                        rescue_core::RescueError::Invalid("copy no longer available")
+                    })?);
+                self.note_stack.clear();
+                self.note_page = 0;
+                self.choose_screen(Screen::Note);
             }
             Command::OpenRelationships => {
                 if self.screen != Screen::Note {
@@ -1310,6 +1399,8 @@ impl Controller {
             Screen::Notes => "Imported notes",
             Screen::Note => "Read note",
             Screen::Relationships => "Note relationships",
+            Screen::ComparePicker => "Choose comparison",
+            Screen::CompareResult => "Compare copies",
             Screen::RemoveNote => "Remove copy",
             Screen::ExportReview => "Review Markdown",
             Screen::Recovery => "Recovery queue",
@@ -1397,6 +1488,87 @@ impl Controller {
                 }
                 p.button("Back to Memory", Command::Screen(Screen::Memory));
             }
+            Screen::ComparePicker => {
+                if let Some(n) = &self.selected_note {
+                    p.info(
+                        n.summary().title,
+                        format!("Source A · copy {}", n.id),
+                        "Private",
+                    );
+                }
+                p.secondary("Select another private copy (B). Read-only comparison, not Git status or merge resolution.");
+                if self.compare_candidates.is_empty() {
+                    p.empty("No other copies");
+                    p.text("Import another note before comparing.");
+                }
+                for n in &self.compare_candidates {
+                    p.row(
+                        &n.title,
+                        format!("Copy {} · {} bytes", n.id, n.byte_count),
+                        "Compare",
+                        Command::CompareWith(n.id),
+                    );
+                }
+                p.button("Cancel", Command::Screen(Screen::Note));
+            }
+            Screen::CompareResult => {
+                if let Some((right, r)) = &self.compare_result {
+                    p.empty(if r.exact_equal {
+                        "Identical content"
+                    } else {
+                        "Different content"
+                    });
+                    if let Some(n) = &self.selected_note {
+                        p.info(
+                            n.summary().title,
+                            format!("A · copy {} · {} lines", n.id, r.left_lines),
+                            "Source",
+                        );
+                    }
+                    p.info(
+                        &right.title,
+                        format!("B · copy {} · {} lines", right.id, r.right_lines),
+                        "Comparison",
+                    );
+                    p.heading("Exact text comparison");
+                    p.secondary("Matching requires identical line endings. The changed middle region is not a minimal line-by-line diff.");
+                    p.info(
+                        "Matching start",
+                        format!("{} lines", r.common_prefix_lines),
+                        "Prefix",
+                    );
+                    p.info(
+                        "Matching end",
+                        format!("{} lines", r.common_suffix_lines),
+                        "Suffix",
+                    );
+                    p.info(
+                        "Changed middle region",
+                        format!(
+                            "A: {} lines · B: {} lines",
+                            r.left_changed_lines, r.right_changed_lines
+                        ),
+                        "Review",
+                    );
+                    p.heading("Possible conflict marker lines");
+                    p.info(
+                        "Marker-like syntax",
+                        format!(
+                            "A: {} · B: {}",
+                            r.left_possible_markers, r.right_possible_markers
+                        ),
+                        if r.left_possible_markers + r.right_possible_markers > 0 {
+                            "Review"
+                        } else {
+                            "None found"
+                        },
+                    );
+                    p.secondary("These are text patterns, not verified Git conflicts. Ordinary Markdown can match. No files changed; GitSync is separate.");
+                    p.button("Read comparison copy", Command::CompareReadRight);
+                }
+                p.button("Choose another", Command::OpenCompare);
+                p.button("Back to source note", Command::Screen(Screen::Note));
+            }
             Screen::Relationships => {
                 use rescue_core::memory_library::TitleResolution;
                 if let Some(n) = &self.selected_note {
@@ -1474,6 +1646,12 @@ impl Controller {
                 if let Some(n) = &self.selected_note {
                     p.empty(n.summary().title);
                     p.secondary("Read-only local copy · Not synced. Raw markup remains inert.");
+                    p.row(
+                        "Compare private copies",
+                        "Choose another imported note",
+                        "Local",
+                        Command::OpenCompare,
+                    );
                     p.row(
                         "Note relationships",
                         "Open recognized local wiki links and backlinks",
@@ -2959,7 +3137,7 @@ mod tests {
             .import(b"# Animation notes\n[[Character pipeline]]")
             .unwrap();
         c.memory_library()
-            .import(b"# Rig draft\nFirst draft")
+            .import(b"# Rig draft\n<<<<<<< HEAD\nFirst draft\n=======\nAlternate draft\n>>>>>>> branch\n")
             .unwrap();
         c.memory_library()
             .import(b"# Rig draft\nSecond draft")
@@ -2974,6 +3152,11 @@ mod tests {
         dump(c.presentation(), "Linked note / read", &mut out);
         assert!(c.back());
         dump(c.presentation(), "Note / relationships return", &mut out);
+        command(&mut c, Command::Screen(Screen::Note), "");
+        command(&mut c, Command::OpenCompare, "");
+        dump(c.presentation(), "Compare / choose", &mut out);
+        command(&mut c, Command::CompareWith(3), "");
+        dump(c.presentation(), "Compare / result", &mut out);
         command(&mut c, Command::Screen(Screen::Note), "");
         command(&mut c, Command::ConfirmRemoveNote, "");
         dump(c.presentation(), "Note / remove confirmation", &mut out);
@@ -3054,6 +3237,36 @@ mod tests {
         if let Some(path) = std::env::var_os("AGENT_RESCUE_HOST_FIXTURES") {
             std::fs::write(path, out).unwrap();
         }
+    }
+    #[test]
+    fn comparison_explicit_stale_and_non_mutating() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::Notes), "");
+        let a = c.memory_library().import(b"# A\nold\n").unwrap().0;
+        let b = c
+            .memory_library()
+            .import(b"# A\nnew\n<<<<<<< HEAD\n")
+            .unwrap()
+            .0;
+        command(&mut c, Command::Screen(Screen::Notes), "");
+        command(&mut c, Command::OpenNote(a), "");
+        command(&mut c, Command::OpenCompare, "");
+        assert_eq!(c.compare_candidates.len(), 1);
+        command(&mut c, Command::CompareWith(b), "");
+        let (_, r) = c.compare_result.as_ref().unwrap();
+        assert_eq!(r.common_prefix_lines, 1);
+        assert_eq!(r.right_possible_markers, 1);
+        assert_eq!(c.memory_library().get(a).unwrap().body, "# A\nold\n");
+        assert_eq!(
+            c.memory_library().get(b).unwrap().body,
+            "# A\nnew\n<<<<<<< HEAD\n"
+        );
+        command(&mut c, Command::OpenCompare, "");
+        c.memory_library().remove(b).unwrap();
+        c.execute(Command::CompareWith(b), String::new());
+        assert!(!c.error.is_empty());
+        assert!(c.compare_result.is_none());
     }
     #[test]
     fn note_relationship_navigation_and_stale_target() {

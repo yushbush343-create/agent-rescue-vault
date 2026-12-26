@@ -414,9 +414,154 @@ impl MemoryLibrary {
             .collect())
     }
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteComparison {
+    pub exact_equal: bool,
+    pub left_lines: usize,
+    pub right_lines: usize,
+    pub common_prefix_lines: usize,
+    pub common_suffix_lines: usize,
+    pub left_changed_lines: usize,
+    pub right_changed_lines: usize,
+    pub left_possible_markers: usize,
+    pub right_possible_markers: usize,
+}
+fn marker_count(lines: &[&str]) -> usize {
+    lines
+        .iter()
+        .filter(|line| {
+            let line = line.trim_end_matches(['\r', '\n']);
+            let Some(marker) = line.as_bytes().first().copied() else {
+                return false;
+            };
+            if !matches!(marker, b'<' | b'|' | b'=' | b'>') {
+                return false;
+            }
+            let width = line.as_bytes().iter().take_while(|c| **c == marker).count();
+            if width < 7 {
+                return false;
+            }
+            let rest = &line[width..];
+            if marker == b'=' {
+                rest.is_empty()
+            } else {
+                rest.is_empty() || rest.starts_with(' ')
+            }
+        })
+        .count()
+}
+impl MemoryLibrary {
+    /// Compare two selected private snapshots without writing or merging.
+    /// The middle spans are not a minimal edit-distance diff.
+    pub fn compare(&self, left_id: u64, right_id: u64) -> Result<NoteComparison> {
+        if left_id == right_id {
+            return Err(RescueError::Invalid("select two distinct copies"));
+        }
+        let root = self.checked_root()?;
+        let _lock = self.lock(&root)?;
+        let s = self.load(&root)?;
+        let left = s
+            .notes
+            .iter()
+            .find(|n| n.id == left_id)
+            .ok_or(RescueError::Invalid("unknown memory note"))?;
+        let right = s
+            .notes
+            .iter()
+            .find(|n| n.id == right_id)
+            .ok_or(RescueError::Invalid("unknown memory note"))?;
+        Ok(compare_bodies(&left.body, &right.body))
+    }
+}
+fn compare_bodies(left: &str, right: &str) -> NoteComparison {
+    let a: Vec<_> = left.split_inclusive('\n').collect();
+    let b: Vec<_> = right.split_inclusive('\n').collect();
+    let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    NoteComparison {
+        exact_equal: left == right,
+        left_lines: a.len(),
+        right_lines: b.len(),
+        common_prefix_lines: prefix,
+        common_suffix_lines: suffix,
+        left_changed_lines: a.len() - prefix - suffix,
+        right_changed_lines: b.len() - prefix - suffix,
+        left_possible_markers: marker_count(&a),
+        right_possible_markers: marker_count(&b),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn comparison_summarizes_middle_without_mutating_or_double_counting() {
+        let root = tempfile::tempdir().unwrap();
+        let lib = MemoryLibrary::new(root.path());
+        let left = b"# Plan\nsame\nold\ntail\n";
+        let right = b"# Plan\nsame\nnew\nextra\ntail\n";
+        let a = lib.import(left).unwrap().0;
+        let b = lib.import(right).unwrap().0;
+        let c = lib.compare(a, b).unwrap();
+        assert!(!c.exact_equal);
+        assert_eq!(
+            (
+                c.left_lines,
+                c.right_lines,
+                c.common_prefix_lines,
+                c.common_suffix_lines,
+                c.left_changed_lines,
+                c.right_changed_lines
+            ),
+            (4, 5, 2, 1, 1, 2)
+        );
+        assert_eq!(lib.get(a).unwrap().body.as_bytes(), left);
+        assert_eq!(lib.get(b).unwrap().body.as_bytes(), right);
+        assert!(lib.compare(a, a).is_err());
+        lib.remove(b).unwrap();
+        assert!(lib.compare(a, b).is_err());
+    }
+    #[test]
+    fn comparison_preserves_newlines_and_labels_only_possible_markers() {
+        let equal = compare_bodies("a\n", "a\n");
+        assert!(equal.exact_equal);
+        assert_eq!(
+            (
+                equal.common_prefix_lines,
+                equal.common_suffix_lines,
+                equal.left_changed_lines
+            ),
+            (1, 0, 0)
+        );
+        let ending = compare_bodies("a\n", "a");
+        assert!(!ending.exact_equal);
+        assert_eq!(
+            (ending.left_changed_lines, ending.right_changed_lines),
+            (1, 1)
+        );
+        let inserted = compare_bodies("a\nb\n", "a\nb\nc\n");
+        assert_eq!(
+            (inserted.left_changed_lines, inserted.right_changed_lines),
+            (0, 1)
+        );
+        let markers = compare_bodies(
+            "<<<<<<< HEAD\r\nold\r\n=======\r\nnew\r\n>>>>>>> branch\r\n",
+            "# Plan\n",
+        );
+        assert_eq!(markers.left_possible_markers, 3);
+        assert_eq!(markers.right_possible_markers, 0);
+        assert!(!compare_bodies("日本語\r\n", "日本語\n").exact_equal);
+        assert_eq!(
+            compare_bodies("========\n", "# note").left_possible_markers,
+            1
+        );
+        let huge = "a\n".repeat(32768);
+        assert!(compare_bodies(&huge, &huge).exact_equal);
+    }
     #[test]
     fn title_links_exact_aliases_ambiguity_and_removal() {
         let root = tempfile::tempdir().unwrap();

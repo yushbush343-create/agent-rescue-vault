@@ -127,3 +127,11 @@
 - 33 controller fixture screens; 15 relationship viewport/text/theme checks with no horizontal overflow or browser errors, host preview only.
 - QA19 SHA256 f2800fe7a867e267622c352c4112c806f06f1a47ec07bd3e2b9039961c48e52d.
 - Lexical Markdown subset, not full vault topology; native Android runtime and performance unverified.
+
+## QA20 — local comparison
+- Seventh wave, 150 Rust passing entries, zero failures/skips; host/ARM64 Clippy and fmt pass; unchanged 90 JVM layout/motion policy checks.
+- Core exact text and line endings, changed middle bounds, possible marker-like syntax, large repeated-line input, deletion/stale copy rejection, no mutation.
+- Android controller selection, stable IDs, fresh comparison, stale deletion, source preservation; signed ARM64 APK and CRC/JNI/ELF alignment verified.
+- 35 controller fixture states; 10 comparison viewport/theme checks no overflow or JS errors, not native device screenshots.
+- QA20 SHA256 b1d41c44ac058bbe6bc030fe919571696f7c101e5859836e712e27c3be831dda. Same preview package/signing identity as QA17–19.
+- No physical Android, actual Git repository conflict/merge, or live sync verified.

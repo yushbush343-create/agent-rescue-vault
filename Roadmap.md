@@ -62,7 +62,8 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [x] Import user-selected Markdown copies, private durable local search, paginated reader and confirmed removal (QA18 host/build)
 - [x] Resolve supported imported-note title links and unique backlinks, with missing/ambiguous states and bounded navigation (QA19)
 - [ ] Full source-vault paths, richer project relationship mapping and physical import/reopen verification
-- [ ] Git synchronization, conflict detection and shared agent memory
+- [x] Explicit read-only comparison of two local copies and possible conflict-marker lines (QA20, not Git index detection)
+- [ ] Native Git synchronization, actual repository conflict detection and shared agent memory
 - [ ] UI accessibility/large-text and lifecycle acceptance on Android
 
 See [[Master Development Prompt]], [[Project Status]], [[Architecture]].

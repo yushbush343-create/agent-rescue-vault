@@ -237,3 +237,23 @@ f2800fe7a867e267622c352c4112c806f06f1a47ec07bd3e2b9039961c48e52d.
 Physical picker, performance and native actual interface still unverified.
 Next: bounded explicit note comparison and possible conflict marker detection
 for manual GitSync; no native Git index access or live sync yet.
+
+## QA20 — private note comparison, end of seven-wave batch
+Final sixth-specialist wave (#7) adds explicit selection of two local copies,
+exact newline-sensitive equality, common line prefix/suffix and changed middle
+region counts; possible marker-like lines (runs of 7+ same Git marker chars)
+are advisory only, including possible false positives in Markdown. No minimal
+diff, merge, automatic overwrite, source edits, Git repository or sync claim.
+Two-copy snapshot loaded under one lock, linear bounded comparison, stale
+selection fails, existing copies unchanged. 150 Rust entries, zero failures/skips,
+90 JVM policy tests (unchanged layout/motion glue), host/ARM64 Clippy, signed APK
+verification pass; 35 controller states and 10 compare viewport/theme checks.
+QA20 updates QA17–19 using same package/key dev.agentrescue.mobile.qa17,
+20/0.1.19 SHA256 b1d41c44ac058bbe6bc030fe919571696f7c101e5859836e712e27c3be831dda.
+Seven waves completed with six specialists; four verified commits (QA17–20).
+All phase acceptance gates remain honestly open; Phase 4 local subset expanded,
+native Git integration and Android live workflow not done. Next: actual
+device file-picker/import/export/Obsidian handoff evidence; safe Git adapter
+research and explicit vault access/conflict detection. Android SAF grants
+document URIs, not ordinary filesystem repository paths; manual GitSync is
+currently separate. No credentials added or new account needed.

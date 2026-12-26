@@ -35,3 +35,12 @@ Host test/controller evidence does not establish phone runtime, TalkBack behavio
 3. Review activity export before/after import; private note text must be absent, never open links automatically.
 4. Cancel removal then confirm; only private active copy should disappear, original document unchanged. Reopen to verify.
 5. Exercise orientation, provider interruption, launcher relaunch, multi-window, large text, TalkBack and responsiveness at note quota. Do not treat a compiled APK as device acceptance.
+
+## QA20 comparison and handoff
+Install over QA17–19 without uninstalling; verify copies and projects survive.
+Import two dummy revisions, including CRLF/no final newline and marker-looking
+Markdown, compare and read both; verify neither original nor app copy changes.
+Select another copy or cancel. Review history export remains identity-redacted.
+Save one reviewed dummy file via system picker, open in Obsidian, then optionally
+run GitSync manually. Check provider errors, stalled I/O, picker Back, process
+recreation and TalkBack. A marker warning is not verified Git index conflict.

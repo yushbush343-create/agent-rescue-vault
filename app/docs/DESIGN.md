@@ -68,3 +68,10 @@ with local copy labels. Missing/ambiguous titles are not actionable. Link
 selection revalidates the local destination and Back restores source context.
 Raw note text remains inert; no decorative or invented network graph.
 Host dark/light and large-text proxies inspected; native device acceptance pending.
+
+## QA20 — note comparison
+Explicit A/B copied-note selection with title and stable copy ID. Compact one-
+column local comparison summary, counts of matching start/end and unmatched middle
+lines, marker-like syntax warning, no fake merge decision or network status.
+Source and comparison can be read separately. Dark/light controller-derived
+host previews inspected, no Android native render acceptance claim.
