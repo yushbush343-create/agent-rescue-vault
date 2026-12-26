@@ -27,6 +27,8 @@ pub mod memory_library;
 pub mod memory_note_export;
 mod memory_provider;
 pub mod memory_reconciliation;
+#[cfg(feature = "authenticated-git")]
+pub mod memory_sync_dispatch;
 pub mod memory_sync_state;
 pub mod note_reconciliation;
 pub mod preferences;

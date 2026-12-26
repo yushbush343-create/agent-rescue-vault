@@ -634,6 +634,23 @@ impl JournaledSyncIntent {
     pub fn record(&self) -> &SyncAttemptRecord {
         &self.record
     }
+    /// Borrow exact inert plan metadata for the dispatch facade's separately
+    /// reviewed scope check. Does not release or execute the approved intent.
+    #[cfg(feature = "authenticated-git")]
+    pub(crate) fn reviewed_write_scope(
+        &self,
+    ) -> crate::git_authenticated_write_transport::GitWriteScope<'_> {
+        let update = self.intent.intent();
+        crate::git_authenticated_write_transport::GitWriteScope {
+            owner: update.owner(),
+            repo: update.repo(),
+            branch: update.branch(),
+            path: self.intent.path(),
+            reviewed_old_oid: update.old_oid(),
+            reviewed_new_oid: update.new_oid(),
+            approved_digest: self.intent.digest(),
+        }
+    }
     /// Detach an inert artifact for LOCAL diagnostics only. This is not a
     /// journaled authenticated dispatch; cancelling the record cannot revoke
     /// already detached bytes. A real adapter must consume the original
@@ -1230,7 +1247,7 @@ impl SyncStateStore {
     /// durably mark potential dispatch before it can leave this boundary.
     /// This is not authorization to send or proof of a live remote lease.
     #[cfg(feature = "authenticated-git")]
-    pub fn begin_authenticated_attempt(
+    pub(crate) fn begin_authenticated_attempt(
         &self,
         db: &DatabaseStore,
         start: JournaledSyncIntent,
@@ -1325,7 +1342,7 @@ impl SyncStateStore {
     /// retry; even report acceptance remains blocking until exact new ref is
     /// independently observed. No causal attribution to this write is claimed.
     #[cfg(feature = "authenticated-git")]
-    pub fn record_authenticated_write_outcome(
+    pub(crate) fn record_authenticated_write_outcome(
         &self,
         db: &DatabaseStore,
         ticket: SyncDispatchTicket,
@@ -1402,7 +1419,7 @@ impl SyncStateStore {
     /// this ticket, never use it for remote write approval or automatic retry.
     /// No network request or journal mutation occurs in this method.
     #[cfg(feature = "authenticated-git")]
-    pub fn begin_authenticated_reconciliation(
+    pub(crate) fn begin_authenticated_reconciliation(
         &self,
         db: &DatabaseStore,
         project_id: &str,
@@ -1451,7 +1468,7 @@ impl SyncStateStore {
     /// or unavailable remains blocked. Only the reviewed new tip clears the
     /// uncertainty as VerifiedRef; even that is observation, not causality.
     #[cfg(feature = "authenticated-git")]
-    pub fn record_authenticated_reconciliation(
+    pub(crate) fn record_authenticated_reconciliation(
         &self,
         db: &DatabaseStore,
         ticket: SyncReconciliationTicket,
