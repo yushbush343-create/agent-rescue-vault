@@ -4,6 +4,7 @@
 use crate::{
     Project, RescueError, Result, TaskState,
     agents::AgentKind,
+    database::{ContextDatabaseIdentity, DatabaseStore},
     memory_library::{ContextLibraryIdentity, MemoryLibrary},
 };
 use serde::Serialize;
@@ -42,6 +43,7 @@ pub struct ContextPreview {
     note_ids: Vec<u64>,
     project_snapshot: blake3::Hash,
     library_identity: ContextLibraryIdentity,
+    database_identity: Option<ContextDatabaseIdentity>,
     document: String,
     digest: String,
 }
@@ -131,9 +133,48 @@ impl ContextPreview {
             note_ids: ids,
             project_snapshot,
             library_identity,
+            database_identity: None,
             document,
             digest,
         })
+    }
+
+    /// Bind an explicit local preparation review to the actual app-private
+    /// database instance as well as the library. Required for split-state
+    /// receipt recording. The supplied project must match the persisted state.
+    pub fn prepare_with_database(
+        database: &DatabaseStore,
+        project: &Project,
+        library: &MemoryLibrary,
+        task_id: &str,
+        recipient_id: &str,
+        note_ids: &[u64],
+    ) -> Result<Self> {
+        let identity = database.context_identity()?;
+        let current = database.load(project.id())?;
+        if &current != project {
+            return Err(RescueError::Invalid("project changed; review again"));
+        }
+        let mut preview = Self::prepare(&current, library, task_id, recipient_id, note_ids)?;
+        if database.context_identity()? != identity || database.load(project.id())? != current {
+            return Err(RescueError::Invalid("database changed; review again"));
+        }
+        preview.database_identity = Some(identity);
+        Ok(preview)
+    }
+
+    pub(crate) fn validate_database(
+        &self,
+        database: &DatabaseStore,
+        require_binding: bool,
+    ) -> Result<()> {
+        match &self.database_identity {
+            Some(expected) if database.context_identity()? == *expected => Ok(()),
+            None if !require_binding => Ok(()),
+            _ => Err(RescueError::Invalid(
+                "database review identity changed; review again",
+            )),
+        }
     }
 
     pub fn as_str(&self) -> &str {

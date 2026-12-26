@@ -403,3 +403,31 @@ Six specialists integrated after QA24 remote main 913835a.
 - Integrated 263 Rust tests passed, 173 JVM policy cases, API35 Java compile,
   host Clippy and fmt all passed. No physical device runtime or authenticated
   push/sync claim. Wave2 ARM64 Clippy also passed.
+
+## QA25 development — swarm wave 4/7
+- Explicit depth-one shallow SHA-1 negotiation and bounded HTTPS transport
+  with genuine Git depth-one fixtures. Checks advertised shallow capability,
+  exact reviewed tip, legal shallow response framing; rejects unexpected
+  history. Existing full-history fetch retained; live shallow transfer
+  not yet observed.
+- Live public repository tree inspection, full-history transport:
+  main 913835a5a568e56be0077b1a9579ba66b9fcdbc9, tree
+  3c78734663cda4f0647e4e2a867a56778463870e, 95 entries, 852168 expanded
+  bytes, 20 eligible Markdown paths, zero skipped. No local checkout,
+  remote modification, or parent-history verification.
+- Android explicit reviewed branch/tip tree inspection with bounded metadata
+  JSON, paginated results, worker gate and stale/cancel handling; no note
+  body or pack crosses Java. No automatic import.
+- Exact one-shot Git Markdown note review core, binds selected repository/
+  branch labels and validated commit/blob/path/body. No persistence yet;
+  source labels are not independent remote attestation.
+- Audit reproduced cross-database preview replay in otherwise identical
+  split DB state. Added database-bound review API and file identity check;
+  UI uses it. Wrong DB, copied DB file, unbound split state and replaced
+  note library all reject. Metadata-only receipts remain local.
+- Integrated 287 Rust tests passed, 193 JVM policy cases, Java API35 compile,
+  host Clippy and fmt passed. Wave3 QA25 signed ARM64 APK built and delivered:
+  package dev.agentrescue.mobile.qa25 25/0.1.24, separate from QA24 because
+  prior signing key unavailable. SHA256
+  dfa056c43c78d3dbc60cb7e56b7d9dbbc00906138d227aa597bc8a679ffe5469.
+  No physical phone test.

@@ -276,11 +276,57 @@ fn android_separate_state_root_uses_authoritative_database() {
     state.assign("task", "agent").unwrap();
     let state = db.save(&state, None).unwrap();
     let library = MemoryLibrary::new(dir.path());
-    let preview = ContextPreview::prepare(&state, &library, "task", "agent", &[note]).unwrap();
+    let preview =
+        ContextPreview::prepare_with_database(&db, &state, &library, "task", "agent", &[note])
+            .unwrap();
     let receipts = ContextReceiptStore::new(dir.path());
     let (_, receipt) = receipts
         .confirm_and_record_with_database(&preview, preview.digest(), &db)
         .unwrap();
     assert_eq!(receipt.project_revision(), state.revision());
     assert_eq!(receipts.list_for_task("proj", "task").unwrap().len(), 1);
+}
+
+#[test]
+fn split_database_review_is_not_transferable_to_identical_other_state_store() {
+    let (dir, _, note) = fixture();
+    let a = DatabaseStore::new(dir.path().join("state-a"));
+    let b = DatabaseStore::new(dir.path().join("state-b"));
+    let make = || {
+        let mut p = Project::new("proj", "Private Project Title").unwrap();
+        p.add_task("task", "Private Task Title").unwrap();
+        p.register_agent(
+            "agent",
+            "Private Name",
+            AgentRole::Developer,
+            AgentKind::Simulated,
+        )
+        .unwrap();
+        p.assign("task", "agent").unwrap();
+        p
+    };
+    let p1 = a.save(&make(), None).unwrap();
+    let p2 = b.save(&make(), None).unwrap();
+    assert_eq!(p1, p2);
+    let library = MemoryLibrary::new(dir.path());
+    let receipts = ContextReceiptStore::new(dir.path());
+    let unbound = ContextPreview::prepare(&p1, &library, "task", "agent", &[note]).unwrap();
+    assert!(
+        receipts
+            .confirm_and_record_with_database(&unbound, unbound.digest(), &a)
+            .is_err()
+    );
+    let preview =
+        ContextPreview::prepare_with_database(&a, &p1, &library, "task", "agent", &[note]).unwrap();
+    assert!(
+        receipts
+            .confirm_and_record_with_database(&preview, preview.digest(), &b)
+            .is_err()
+    );
+    assert!(receipts.list_for_task("proj", "task").unwrap().is_empty());
+    assert!(
+        receipts
+            .confirm_and_record_with_database(&preview, preview.digest(), &a)
+            .is_ok()
+    );
 }

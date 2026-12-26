@@ -76,6 +76,10 @@ public final class RescueActivity extends Activity {
     private void beginMarkdownExport(String filename) {
         if(exportPicking||exportWriting||importPicking||importReading||session==0)return;
         final long owner=session;
+        if(networkWorkPending()){
+            new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){reportExport(owner,2);}});
+            return;
+        }
         if(!"agent-rescue-history.md".equals(filename)){
             new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){reportExport(owner,2);}});
             return;
@@ -138,7 +142,7 @@ public final class RescueActivity extends Activity {
     private void beginGitIndexImport(){
         if(session==0)return;
         final long owner=session;
-        if(importPicking||importReading||exportPicking||exportWriting){
+        if(importPicking||importReading||exportPicking||exportWriting||networkWorkPending()){
             new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){reportGitIndex(owner,new byte[0],2);}});
             return;
         }
@@ -194,7 +198,7 @@ public final class RescueActivity extends Activity {
     private void beginMarkdownImport(){
         if(session==0)return;
         final long owner=session;
-        if(importPicking||importReading||exportPicking||exportWriting){
+        if(importPicking||importReading||exportPicking||exportWriting||networkWorkPending()){
             new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){reportImport(owner,"",2);}});
             return;
         }
@@ -266,7 +270,7 @@ public final class RescueActivity extends Activity {
         if(owner==0||isDestroyed())return;
         final Object attempt=vaultImport.newAttempt();
         if(importPicking||importReading||exportPicking||exportWriting||vaultImport.busy()
-                ||vaultWorkerBusy.get()) {
+                ||vaultWorkerBusy.get()||networkWorkPending()) {
             postVaultLaunchFailure(owner,attempt);
             return;
         }
@@ -362,31 +366,150 @@ public final class RescueActivity extends Activity {
         }
     }
 
-    // Rust handles the fixed HTTPS request and validates the capped response.
-    // Java only schedules off-main-thread work and forwards a live-session result.
+    // Rust performs bounded fixed-target HTTPS, pack and tree validation.
+    // Java only schedules work and delivers a matching live-session result.
     private native byte[] nativeFetchPublicRemote(String repoOwner,String repo);
     private native void nativePublicRemoteResult(long owner,byte[] data);
+    private native String nativeFetchPublicTree(String owner,String repo,String branch,String reviewedOid);
+    private native void nativePublicTreeResult(long session,String json,int status);
+    private static final int MAX_TREE_JSON_BYTES=512*1024;
+    // A reference or tree worker keeps this process-wide reservation until the
+    // native call actually returns, including after Activity destruction.
+    private static final AtomicBoolean publicNetworkBusy=new AtomicBoolean(false);
+    private final PublicTreeGate publicTree=new PublicTreeGate();
+
+    /** Main-thread identity gate, including deferred launch failures. */
+    static final class PublicTreeGate {
+        private Object latest;
+        private Object active;
+        Object newAttempt(){latest=new Object();return latest;}
+        boolean isLatest(Object attempt){return attempt!=null&&attempt==latest;}
+        boolean busy(){return active!=null;}
+        boolean claim(Object attempt){
+            if(active!=null||!isLatest(attempt))return false;
+            active=attempt;
+            return true;
+        }
+        boolean complete(Object attempt){
+            if(attempt==null||attempt!=active)return false;
+            active=null;
+            return isLatest(attempt);
+        }
+        void discard(){latest=null;}
+        static String checkedJson(String response){
+            if(response==null||response.isEmpty()||response.length()>MAX_TREE_JSON_BYTES
+                    ||response.getBytes(StandardCharsets.UTF_8).length>MAX_TREE_JSON_BYTES)return "";
+            return response;
+        }
+    }
+
+    private boolean networkWorkPending(){
+        return remoteChecking||publicTree.busy()||publicNetworkBusy.get();
+    }
+    private boolean storageWorkPending(){
+        return importPicking||importReading||exportPicking||exportWriting
+                ||vaultImport.busy()||vaultWorkerBusy.get();
+    }
+    private void reportRemote(long owner,byte[] data){
+        if(owner!=0&&session==owner&&!isDestroyed())nativePublicRemoteResult(owner,data);
+    }
     private void beginPublicRemoteCheck(final String repoOwner,final String repo){
         final long owner=session;
-        if(owner==0||isDestroyed())return;
+        if(owner==0||isDestroyed()||remoteChecking)return;
+        if(storageWorkPending()||networkWorkPending()||!publicNetworkBusy.compareAndSet(false,true)){
+            new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
+                reportRemote(owner,new byte[0]);
+            }});
+            return;
+        }
         remoteChecking=true;
         try {new Thread(new Runnable(){public void run(){
             byte[] bytes;
             try {bytes=nativeFetchPublicRemote(repoOwner,repo);}
             catch(RuntimeException failed){bytes=new byte[0];}
+            finally {publicNetworkBusy.set(false);}
             final byte[] result=bytes==null?new byte[0]:bytes;
             new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
                 remoteChecking=false;
-                if(session==owner&&!isDestroyed())nativePublicRemoteResult(owner,result);
+                reportRemote(owner,result);
             }});
         }},"agent-rescue-remote-ref").start();}
         catch(RuntimeException unavailable){
+            publicNetworkBusy.set(false);
             new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
                 remoteChecking=false;
-                if(session==owner&&!isDestroyed())nativePublicRemoteResult(owner,new byte[0]);
+                reportRemote(owner,new byte[0]);
             }});
         }
     }
+
+    private void beginPublicTreeFetch(final String repoOwner,final String repo,
+            final String branch,final String reviewedOid){
+        final long owner=session;
+        if(owner==0||isDestroyed())return;
+        final Object attempt=publicTree.newAttempt();
+        if(storageWorkPending()||networkWorkPending()||!publicNetworkBusy.compareAndSet(false,true)){
+            postPublicTreeFailure(owner,attempt);
+            return;
+        }
+        if(!publicTree.claim(attempt)){
+            publicNetworkBusy.set(false);
+            postPublicTreeFailure(owner,attempt);
+            return;
+        }
+        try {
+            launchPublicTreeWorker(new WeakReference<>(this),owner,attempt,repoOwner,repo,branch,reviewedOid);
+        } catch(RuntimeException unavailable) {
+            publicNetworkBusy.set(false);
+            new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
+                finishPublicTree(owner,attempt,"",2);
+            }});
+        }
+    }
+
+    private static void launchPublicTreeWorker(WeakReference<RescueActivity> activity,long owner,
+            Object attempt,String repoOwner,String repo,String branch,String reviewedOid){
+        new Thread(new Runnable(){public void run(){
+            String json="";
+            try {
+                RescueActivity live=activity.get();
+                if(live!=null){
+                    String response=live.nativeFetchPublicTree(repoOwner,repo,branch,reviewedOid);
+                    // Bound the bridge response again before posting it. Rust has
+                    // already enforced byte and JSON limits before creating it.
+                    json=PublicTreeGate.checkedJson(response);
+                }
+            } catch(RuntimeException ignored) {
+                // No raw response, repository details or private data in logs.
+            } finally {
+                publicNetworkBusy.set(false);
+            }
+            final String checked=json;
+            new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
+                RescueActivity live=activity.get();
+                if(live!=null)live.finishPublicTree(owner,attempt,checked,checked.isEmpty()?2:1);
+            }});
+        }},"agent-rescue-public-tree").start();
+    }
+
+    private void postPublicTreeFailure(long owner,Object attempt){
+        new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
+            if(publicTree.isLatest(attempt))reportPublicTree(owner,"",2);
+        }});
+    }
+
+    private void finishPublicTree(long owner,Object attempt,String json,int status){
+        if(publicTree.complete(attempt))reportPublicTree(owner,json,status);
+    }
+
+    private void reportPublicTree(long owner,String json,int status){
+        if(owner!=0&&session==owner&&!isDestroyed())
+            nativePublicTreeResult(owner,status==1?json:"",status==1?1:2);
+    }
+
+    // Rust has invalidated its pending selection; do not deliver any late
+    // callback. Do not release the actual worker reservation early.
+    private void discardPublicTreeFetch(){publicTree.discard();}
     private long session;
     private LinearLayout content;
     private EditText input;
@@ -407,6 +530,7 @@ public final class RescueActivity extends Activity {
         if(state!=null&&state.getBoolean("vault_source_pending"))Toast.makeText(this,"Previous vault source selection interrupted. No result retained.",Toast.LENGTH_LONG).show();
         if(state!=null&&state.getBoolean("git_read_pending"))Toast.makeText(this,"Previous Git snapshot inspection interrupted. No result retained.",Toast.LENGTH_LONG).show();
         if(state!=null&&state.getBoolean("remote_check_pending"))Toast.makeText(this,"Previous remote check interrupted. No result retained.",Toast.LENGTH_LONG).show();
+        if(state!=null&&state.getBoolean("public_tree_pending"))Toast.makeText(this,"Previous Git tree inspection interrupted. No result retained.",Toast.LENGTH_LONG).show();
         if(state!=null&&state.getBoolean("markdown_import_pending"))Toast.makeText(this,"Previous import interrupted; check copied notes before retrying.",Toast.LENGTH_LONG).show();
         if(state!=null&&state.getBoolean("markdown_export_pending"))Toast.makeText(this,"Previous export status unavailable; check the chosen file before retrying.",Toast.LENGTH_LONG).show();
     }
@@ -431,10 +555,12 @@ public final class RescueActivity extends Activity {
         state.putBoolean("markdown_import_pending",!vaultImport.busy()&&((importPicking&&!importGit)||(importReading&&!gitReading)));
         state.putBoolean("git_read_pending",(importPicking&&importGit)||gitReading);
         state.putBoolean("remote_check_pending",remoteChecking);
+        state.putBoolean("public_tree_pending",publicTree.busy());
         state.putBoolean("vault_source_pending",vaultImport.busy());
         state.putInt("vault_next_request",vaultImport.nextRequest());
     }
     @Override public void onDestroy() {
+        discardPublicTreeFetch();
         cancelVaultSourceImport();
         vaultImport.destroy();
         vaultCancellation=null;

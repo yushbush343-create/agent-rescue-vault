@@ -62,7 +62,24 @@ fn valid_ref(name: &str) -> bool {
         && name.starts_with("refs/")
         && gix_validate::reference::name(name.as_bytes().into()).is_ok()
 }
-pub fn parse_advertisement(mut data: &[u8]) -> io::Result<RemoteRefs> {
+pub fn parse_advertisement(data: &[u8]) -> io::Result<RemoteRefs> {
+    parse_advertisement_capabilities(data).map(|(refs, _)| refs)
+}
+
+/// Validate the entire advertisement and require exactly the shallow
+/// capability token; do not infer shallow support from deepen-* or text.
+pub(crate) fn parse_shallow_advertisement(data: &[u8]) -> io::Result<RemoteRefs> {
+    let (refs, shallow) = parse_advertisement_capabilities(data)?;
+    if !shallow {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Git server did not advertise shallow fetch",
+        ));
+    }
+    Ok(refs)
+}
+
+fn parse_advertisement_capabilities(mut data: &[u8]) -> io::Result<(RemoteRefs, bool)> {
     if data.len() > MAX_ADVERTISEMENT_BYTES {
         return Err(invalid());
     }
@@ -79,6 +96,7 @@ pub fn parse_advertisement(mut data: &[u8]) -> io::Result<RemoteRefs> {
     let mut hash_len = 40;
     let mut empty = false;
     let mut previous_ref = None;
+    let mut shallow = false;
     while let Some(packet) = next_packet(&mut data)? {
         if count >= MAX_REFS || empty {
             return Err(invalid());
@@ -100,7 +118,12 @@ pub fn parse_advertisement(mut data: &[u8]) -> io::Result<RemoteRefs> {
             }
             let mut format_seen = false;
             for cap in caps.split_ascii_whitespace() {
-                if let Some(format) = cap.strip_prefix("object-format=") {
+                if cap == "shallow" {
+                    if shallow {
+                        return Err(invalid());
+                    }
+                    shallow = true;
+                } else if let Some(format) = cap.strip_prefix("object-format=") {
                     if format_seen {
                         return Err(invalid());
                     }
@@ -165,11 +188,14 @@ pub fn parse_advertisement(mut data: &[u8]) -> io::Result<RemoteRefs> {
     {
         return Err(invalid());
     }
-    Ok(RemoteRefs {
-        head,
-        default_branch,
-        branches,
-    })
+    Ok((
+        RemoteRefs {
+            head,
+            default_branch,
+            branches,
+        },
+        shallow,
+    ))
 }
 #[cfg(feature = "remote-https")]
 pub fn fetch_public_advertisement(

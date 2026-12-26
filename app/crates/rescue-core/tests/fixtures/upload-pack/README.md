@@ -65,3 +65,38 @@ and independently capped 8 MiB reconstructed output. Missing/cyclic/thin bases,
 duplicate IDs, malformed commands and mismatched lengths fail closed.
 It does not parse commit/tree/tag payload semantics, validate reachable graph
 closure, authorize content, or perform filesystem extraction/checkout.
+
+## Depth-one fixtures (Wave 4)
+The shallow fixtures were generated with Git 2.56.1. Unlike whole-history
+negotiation, depth one sends the explicit capability and `deepen 1`. Actual
+Git emits a `0034shallow <40-hex-id>` pkt-line without a newline, then a flush,
+NAK and raw PACK. The parser also permits the exact optional LF pkt-line,
+but rejects missing/extra/unshallow/mismatched markers or flushes.
+
+In a new empty scratch repository:
+```sh
+git init -q --object-format=sha1 --initial-branch=main
+printf 'fixture prior note\n' >Note.md
+git add Note.md
+GIT_AUTHOR_DATE=2020-01-01T00:00:00Z GIT_COMMITTER_DATE=2020-01-01T00:00:00Z \
+  git -c user.name=Fixture -c user.email=fixture@example.invalid \
+  -c commit.gpgsign=false commit -qm initial
+printf 'fixture current note\n' >Note.md
+git add Note.md
+GIT_AUTHOR_DATE=2020-01-01T00:01:00Z GIT_COMMITTER_DATE=2020-01-01T00:01:00Z \
+  git -c user.name=Fixture -c user.email=fixture@example.invalid \
+  -c commit.gpgsign=false commit -qm update
+oid=$(git rev-parse HEAD)
+printf '%s\n' "$oid" >shallow-oid.txt
+(printf '001e# service=git-upload-pack\n0000'; git upload-pack --stateless-rpc --advertise-refs .) >shallow-advertisement.bin
+printf '003awant %s shallow\n000ddeepen 1\n00000009done\n' "$oid" >shallow-request.bin
+git upload-pack --stateless-rpc . <shallow-request.bin >shallow-response.bin
+```
+The shallow pack has three objects and the selected commit still contains its
+original parent ID, but the parent object is absent. The separate
+`shallow-root-response.bin` reuses the original single-commit `oid.txt` fixture,
+sending the same depth-one negotiation; Git still sends a shallow marker for
+the root commit. These are offline fixture checks, not a claim of GitHub
+connectivity or authenticated synchronization. The HTTPS function requests
+only the reviewed shallow tip when a fresh advertisement supports it and
+does not fall back to whole history, checkout or write to the remote.

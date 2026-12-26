@@ -5,6 +5,7 @@ pub mod git_fetch;
 #[cfg(feature = "remote-https")]
 pub mod git_fetch_transport;
 pub mod git_index;
+pub mod git_note_review;
 pub mod git_remote;
 pub mod git_tree;
 pub mod memory;

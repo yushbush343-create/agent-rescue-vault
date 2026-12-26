@@ -44,3 +44,39 @@ fn malformed_reviewed_tip_fails_before_public_network_fetch() {
     );
     assert!(matches!(result, Err(error) if error.to_string().contains("invalid reviewed")));
 }
+
+#[test]
+fn shallow_public_request_requires_fresh_capability_and_reviewed_tip() {
+    use rescue_core::git_fetch_transport::prepare_public_shallow_fetch_request;
+    let ad = include_bytes!("fixtures/upload-pack/shallow-advertisement.bin");
+    let oid = include_str!("fixtures/upload-pack/shallow-oid.txt").trim();
+    let prepared = prepare_public_shallow_fetch_request("owner", "repo", ad, "main", oid).unwrap();
+    assert_eq!(
+        prepared.endpoint(),
+        "https://github.com/owner/repo.git/git-upload-pack"
+    );
+    assert!(prepared.request().is_shallow());
+    assert_eq!(
+        prepared.request().as_bytes(),
+        include_bytes!("fixtures/upload-pack/shallow-request.bin")
+    );
+    let bad = String::from_utf8(ad.to_vec())
+        .unwrap()
+        .replace(" shallow ", " shallox ");
+    assert!(
+        prepare_public_shallow_fetch_request("owner", "repo", bad.as_bytes(), "main", oid).is_err()
+    );
+    assert!(prepare_public_shallow_fetch_request("owner", "repo", ad, "main", OID.trim()).is_err());
+    assert!(prepare_public_shallow_fetch_request("owner", "../repo", ad, "main", oid).is_err());
+}
+
+#[test]
+fn invalid_shallow_review_fails_before_public_network_fetch() {
+    let result = rescue_core::git_fetch_transport::fetch_public_shallow_pack(
+        "owner",
+        "repo",
+        "main",
+        "not-a-reviewed-oid",
+    );
+    assert!(matches!(result, Err(error) if error.to_string().contains("invalid reviewed")));
+}

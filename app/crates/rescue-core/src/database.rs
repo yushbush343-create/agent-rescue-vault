@@ -79,6 +79,15 @@ impl CatalogCandidates {
     }
 }
 
+/// Private context review identity, never serialized or logged.
+#[derive(PartialEq, Eq)]
+pub(crate) struct ContextDatabaseIdentity {
+    canonical_root: PathBuf,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
 pub struct DatabaseStore {
     root: PathBuf,
 }
@@ -87,6 +96,25 @@ impl DatabaseStore {
         Self {
             root: root.as_ref().into(),
         }
+    }
+    pub(crate) fn context_identity(&self) -> Result<ContextDatabaseIdentity> {
+        if !fs::symlink_metadata(&self.root)?.is_dir() {
+            return Err(RescueError::Invalid("database root must be a directory"));
+        }
+        let root = fs::canonicalize(&self.root)?;
+        let metadata = fs::symlink_metadata(root.join(DB_NAME))?;
+        if !metadata.is_file() {
+            return Err(RescueError::Invalid("nonregular database file"));
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(ContextDatabaseIdentity {
+            canonical_root: root,
+            #[cfg(unix)]
+            device: metadata.dev(),
+            #[cfg(unix)]
+            inode: metadata.ino(),
+        })
     }
     fn connect(&self) -> Result<Connection> {
         fs::create_dir_all(&self.root)?;

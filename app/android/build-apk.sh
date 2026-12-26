@@ -65,7 +65,7 @@ PACKAGED_NATIVE="$STAGE/payload/lib/arm64-v8a/librescue_android.so"
 cp "$NATIVE" "$PACKAGED_NATIVE"
 "$BIN/llvm-strip" --strip-debug "$PACKAGED_NATIVE"
 SYMBOLS="$("$BIN/llvm-nm" -D --defined-only "$PACKAGED_NATIVE")"
-for symbol in nativeCreate nativeAction nativeConfiguration nativeDestroy nativeBack nativeResume nativeApprovedMarkdown nativeExportResult nativeImportedMarkdown nativeImportedGitIndex nativeImportedVaultSource nativeFetchPublicRemote nativePublicRemoteResult; do
+for symbol in nativeCreate nativeAction nativeConfiguration nativeDestroy nativeBack nativeResume nativeApprovedMarkdown nativeExportResult nativeImportedMarkdown nativeImportedGitIndex nativeImportedVaultSource nativeFetchPublicRemote nativePublicRemoteResult nativeFetchPublicTree nativePublicTreeResult; do
     grep -F "Java_dev_agentrescue_mobile_RescueActivity_$symbol" <<<"$SYMBOLS" >/dev/null
 done
 # Every load segment must have at least 16 KiB p_align and be congruent.

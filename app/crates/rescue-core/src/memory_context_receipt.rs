@@ -149,8 +149,10 @@ struct Envelope {
     snapshot: Snapshot,
 }
 
-/// Both the authoritative database and Markdown library must occupy this same
-/// existing app-private directory. Never use a shared or Git-synced directory.
+/// The Markdown library and receipt history share this existing app-private
+/// directory. The legacy method uses a co-located database; split-state callers
+/// must supply a database bound to the explicit preview. Never use a shared or
+/// Git-synced directory.
 pub struct ContextReceiptStore {
     root: PathBuf,
 }
@@ -247,7 +249,7 @@ impl ContextReceiptStore {
     ) -> Result<(LocalContextPackage, ContextPreparationReceipt)> {
         let root = self.checked_root()?;
         let database = DatabaseStore::new(&root);
-        self.confirm_and_record_with_database(preview, approved_digest, &database)
+        self.confirm_and_record_inner(preview, approved_digest, &database, false)
     }
 
     /// Android keeps its authoritative project database under a separate
@@ -259,6 +261,16 @@ impl ContextReceiptStore {
         approved_digest: &str,
         database: &DatabaseStore,
     ) -> Result<(LocalContextPackage, ContextPreparationReceipt)> {
+        self.confirm_and_record_inner(preview, approved_digest, database, true)
+    }
+
+    fn confirm_and_record_inner(
+        &self,
+        preview: &ContextPreview,
+        approved_digest: &str,
+        database: &DatabaseStore,
+        require_database_binding: bool,
+    ) -> Result<(LocalContextPackage, ContextPreparationReceipt)> {
         if preview.digest() != approved_digest {
             return Err(RescueError::Invalid(
                 "context review does not match selection",
@@ -268,8 +280,10 @@ impl ContextReceiptStore {
         let _lock = Self::lock(&root)?;
         let mut snapshot = Self::load(&root)?;
         let (project_id, task_id, recipient_id, note_ids) = preview.receipt_scope();
+        preview.validate_database(database, require_database_binding)?;
         let project = database.load(project_id)?;
         let package = preview.confirm(&project, &MemoryLibrary::new(&root), approved_digest)?;
+        preview.validate_database(database, require_database_binding)?;
         if database.load(project_id)? != project {
             return Err(RescueError::Invalid(
                 "project changed during context preparation",

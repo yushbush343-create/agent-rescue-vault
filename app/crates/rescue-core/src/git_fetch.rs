@@ -4,20 +4,23 @@
 //! Even a decoded pack is not a trusted object database: object content is
 //! untrusted, graph completeness and paths remain unverified. Never extract
 //! or checkout bytes returned by this module directly.
-use crate::git_remote::RemoteRefs;
+use crate::git_remote::{RemoteRefs, parse_shallow_advertisement};
 use flate2::{Decompress, FlushDecompress, Status};
 use std::{collections::BTreeMap, fmt, io};
 
 /// Small Android-first envelope cap. Larger repositories are not supported by
-/// this initial, whole-history negotiation primitive.
+/// this bounded negotiation primitive (including shallow snapshots).
 pub const MAX_PACK_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DECLARED_OBJECTS: u32 = 4096;
 const NAK: &[u8] = b"0008NAK\n";
+/// Max supported shallow marker pkt-line including optional LF, flush and NAK.
+pub const MAX_SHALLOW_RESPONSE_OVERHEAD: usize = 65;
 
 #[derive(Debug)]
 pub struct BranchFetchRequest {
     oid: String,
     bytes: Vec<u8>,
+    shallow: bool,
 }
 
 impl BranchFetchRequest {
@@ -26,6 +29,9 @@ impl BranchFetchRequest {
     }
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
+    }
+    pub fn is_shallow(&self) -> bool {
+        self.shallow
     }
 }
 
@@ -63,7 +69,26 @@ pub fn prepare_branch_fetch(refs: &RemoteRefs, branch: &str) -> io::Result<Branc
     Ok(BranchFetchRequest {
         oid: oid.clone(),
         bytes,
+        shallow: false,
     })
+}
+
+/// Explicit depth-one SHA-1 retrieval of a selected branch. Require the
+/// complete, validated advertisement to carry the exact shallow capability.
+/// There is no fallback to a whole-history request or any other branch.
+pub fn prepare_shallow_branch_fetch(
+    advertisement: &[u8],
+    branch: &str,
+) -> io::Result<BranchFetchRequest> {
+    let refs = parse_shallow_advertisement(advertisement)?;
+    let mut request = prepare_branch_fetch(&refs, branch)?;
+    request.bytes = format!(
+        "003awant {} shallow\n000ddeepen 1\n00000009done\n",
+        request.oid
+    )
+    .into_bytes();
+    request.shallow = true;
+    Ok(request)
 }
 
 /// A borrowed, bounded, checksummed **envelope only**, not verified Git objects.
@@ -72,6 +97,7 @@ pub struct PackEnvelope<'a> {
     bytes: &'a [u8],
     declared_object_count: u32,
     version: u32,
+    shallow_tip: Option<&'a str>,
 }
 
 impl fmt::Debug for PackEnvelope<'_> {
@@ -80,6 +106,7 @@ impl fmt::Debug for PackEnvelope<'_> {
             .field("byte_len", &self.bytes.len())
             .field("declared_object_count", &self.declared_object_count)
             .field("version", &self.version)
+            .field("shallow_tip", &self.shallow_tip)
             .finish_non_exhaustive()
     }
 }
@@ -94,6 +121,10 @@ impl<'a> PackEnvelope<'a> {
     pub fn version(&self) -> u32 {
         self.version
     }
+    /// Explicit server-declared depth-one boundary; not proof of history closure.
+    pub fn shallow_tip(&self) -> Option<&str> {
+        self.shallow_tip
+    }
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -103,12 +134,45 @@ fn invalid(message: &'static str) -> io::Error {
 /// Check exact non-sideband NAK framing, PACK v2/v3 magic, declared count and
 /// SHA-1 trailer. `request` ensures callers use the supported request shape; the
 /// returned envelope does not establish that it actually contains its tip.
+/// For a depth-one request require exactly one shallow pkt-line naming the
+/// selected tip, with optional LF (Git emits no LF), then flush and NAK.
 /// Callers must limit bytes while reading transport, before calling this API.
 pub fn verify_fetch_envelope<'a>(
-    _request: &BranchFetchRequest,
+    request: &BranchFetchRequest,
     response: &'a [u8],
 ) -> io::Result<PackEnvelope<'a>> {
-    let packet = response
+    let (shallow_tip, payload) = if request.shallow {
+        let marker_len = if response.starts_with(b"0034") {
+            52
+        } else if response.starts_with(b"0035") {
+            53
+        } else {
+            return Err(invalid("missing or unsupported Git shallow boundary"));
+        };
+        let marker = response
+            .get(4..marker_len)
+            .and_then(|p| p.strip_prefix(b"shallow "))
+            .ok_or_else(|| invalid("invalid Git shallow boundary"))?;
+        let oid = if marker_len == 53 {
+            marker
+                .strip_suffix(b"\n")
+                .ok_or_else(|| invalid("invalid Git shallow boundary"))?
+        } else {
+            marker
+        };
+        if oid != request.oid.as_bytes() {
+            return Err(invalid("Git shallow boundary does not match selected tip"));
+        }
+        let oid = std::str::from_utf8(oid).map_err(|_| invalid("invalid Git shallow ID"))?;
+        // No other shallow/unshallow pkt-lines or continuation negotiation.
+        let payload = response[marker_len..]
+            .strip_prefix(b"0000")
+            .ok_or_else(|| invalid("invalid Git shallow flush"))?;
+        (Some(oid), payload)
+    } else {
+        (None, response)
+    };
+    let packet = payload
         .strip_prefix(NAK)
         .ok_or_else(|| invalid("unsupported Git upload-pack response framing"))?;
     let kind = gix_hash::Kind::Sha1;
@@ -148,6 +212,7 @@ pub fn verify_fetch_envelope<'a>(
         bytes: packet,
         declared_object_count,
         version,
+        shallow_tip,
     })
 }
 
@@ -205,6 +270,7 @@ impl PackObject {
 pub struct DecodedPack {
     objects: BTreeMap<String, PackObject>,
     wanted_commit: String,
+    shallow: bool,
 }
 
 impl fmt::Debug for DecodedPack {
@@ -212,6 +278,7 @@ impl fmt::Debug for DecodedPack {
         f.debug_struct("DecodedPack")
             .field("object_count", &self.objects.len())
             .field("wanted_commit", &self.wanted_commit)
+            .field("shallow", &self.shallow)
             .finish_non_exhaustive()
     }
 }
@@ -225,6 +292,10 @@ impl DecodedPack {
     }
     pub fn get(&self, oid: &str) -> Option<&PackObject> {
         self.objects.get(oid)
+    }
+    /// A shallow snapshot does not establish that parent commits are present.
+    pub fn shallow_tip(&self) -> Option<&str> {
+        self.shallow.then_some(&self.wanted_commit)
     }
 }
 
@@ -489,6 +560,9 @@ pub fn decode_fetch_pack(
     request: &BranchFetchRequest,
     envelope: &PackEnvelope<'_>,
 ) -> io::Result<DecodedPack> {
+    if envelope.shallow_tip != request.shallow.then_some(request.object_id()) {
+        return Err(invalid("Git shallow request and envelope do not match"));
+    }
     // The immutable envelope guarantees header/trailer bounds. Pending delta
     // programs and realized object bytes have separate 8 MiB aggregate quotas;
     // no base is cloned, and all offsets are actual checked entry boundaries.
@@ -590,8 +664,20 @@ pub fn decode_fetch_pack(
     {
         return Err(invalid("wanted Git commit missing"));
     }
+    if request.shallow
+        && objects
+            .values()
+            .filter(|obj| obj.kind == PackObjectKind::Commit)
+            .count()
+            != 1
+    {
+        return Err(invalid(
+            "depth-one Git pack contains additional commit history",
+        ));
+    }
     Ok(DecodedPack {
         objects,
         wanted_commit: request.object_id().to_owned(),
+        shallow: request.shallow,
     })
 }

@@ -490,3 +490,107 @@ fn invalid_ofs_distance_and_missing_ref_chains_fail_closed() {
         "Git delta base missing or cyclic"
     );
 }
+
+use rescue_core::git_fetch::prepare_shallow_branch_fetch;
+const SHALLOW_AD: &[u8] = include_bytes!("fixtures/upload-pack/shallow-advertisement.bin");
+const SHALLOW_RESPONSE: &[u8] = include_bytes!("fixtures/upload-pack/shallow-response.bin");
+
+#[test]
+fn real_git_depth_one_request_and_response() {
+    let request = prepare_shallow_branch_fetch(SHALLOW_AD, "main").unwrap();
+    assert!(request.is_shallow());
+    assert_eq!(
+        request.object_id(),
+        include_str!("fixtures/upload-pack/shallow-oid.txt").trim()
+    );
+    assert_eq!(
+        request.as_bytes(),
+        include_bytes!("fixtures/upload-pack/shallow-request.bin")
+    );
+    let envelope = verify_fetch_envelope(&request, SHALLOW_RESPONSE).unwrap();
+    assert_eq!(envelope.shallow_tip(), Some(request.object_id()));
+    let pack = decode_fetch_pack(&request, &envelope).unwrap();
+    assert_eq!(pack.shallow_tip(), Some(request.object_id()));
+    assert_eq!(pack.object_count(), 3);
+    let commit = pack.get(request.object_id()).unwrap().as_bytes();
+    let text = std::str::from_utf8(commit).unwrap();
+    let parent = text
+        .lines()
+        .find_map(|line| line.strip_prefix("parent "))
+        .unwrap();
+    assert!(pack.get(parent).is_none()); // history excluded, not complete clone
+    assert!(text.ends_with("\n\nupdate\n"));
+    let snapshot = rescue_core::git_tree::validate_wanted_tree(&pack).unwrap();
+    assert_eq!(snapshot.markdown().len(), 1);
+    let note = &snapshot.markdown()[0];
+    assert_eq!(note.path(), "Note.md");
+    assert_eq!(
+        pack.get(note.object_id()).unwrap().as_bytes(),
+        b"fixture current note\n"
+    );
+
+    let root_request = prepare_shallow_branch_fetch(AD, "main").unwrap();
+    let root_response = include_bytes!("fixtures/upload-pack/shallow-root-response.bin");
+    let root_envelope = verify_fetch_envelope(&root_request, root_response).unwrap();
+    assert_eq!(
+        decode_fetch_pack(&root_request, &root_envelope)
+            .unwrap()
+            .object_count(),
+        3
+    );
+}
+
+#[test]
+fn shallow_requires_exact_advertised_capability_and_branch() {
+    let ad = String::from_utf8(SHALLOW_AD.to_vec()).unwrap();
+    // Replace the seven-byte token without changing pkt-line lengths.
+    for replacement in ["shallox", "shallow=x"] {
+        let changed = ad.replace(" shallow ", &format!(" {replacement} "));
+        // The second mutation also changes the length; both must fail closed.
+        assert!(prepare_shallow_branch_fetch(changed.as_bytes(), "main").is_err());
+    }
+    assert!(prepare_shallow_branch_fetch(SHALLOW_AD, "unknown").is_err());
+}
+
+#[test]
+fn shallow_metadata_must_bind_exactly_one_tip_and_flush() {
+    let shallow = prepare_shallow_branch_fetch(SHALLOW_AD, "main").unwrap();
+    let whole = prepare_branch_fetch(&parse_advertisement(SHALLOW_AD).unwrap(), "main").unwrap();
+    assert!(verify_fetch_envelope(&whole, SHALLOW_RESPONSE).is_err());
+    // A checksummed pack lacks shallow framing in whole-history mode.
+    assert!(verify_fetch_envelope(&shallow, &SHALLOW_RESPONSE[56..]).is_err());
+    let mut bad_oid = SHALLOW_RESPONSE.to_vec();
+    bad_oid[12] ^= 1;
+    assert!(verify_fetch_envelope(&shallow, &bad_oid).is_err());
+    let mut bad_flush = SHALLOW_RESPONSE.to_vec();
+    bad_flush[55] = b'1';
+    assert!(verify_fetch_envelope(&shallow, &bad_flush).is_err());
+    let mut multiple = SHALLOW_RESPONSE[..52].to_vec();
+    multiple.extend_from_slice(SHALLOW_RESPONSE);
+    assert!(verify_fetch_envelope(&shallow, &multiple).is_err());
+    let mut unshallow = format!("0036unshallow {}", shallow.object_id()).into_bytes();
+    unshallow.extend_from_slice(&SHALLOW_RESPONSE[52..]);
+    assert!(verify_fetch_envelope(&shallow, &unshallow).is_err());
+    let mut newline = format!("0035shallow {}\n", shallow.object_id()).into_bytes();
+    newline.extend_from_slice(&SHALLOW_RESPONSE[52..]);
+    let envelope = verify_fetch_envelope(&shallow, &newline).unwrap();
+    assert_eq!(envelope.shallow_tip(), Some(shallow.object_id()));
+    assert!(decode_fetch_pack(&whole, &envelope).is_err()); // no mode confusion
+    for len in [0, 4, 51, 55, 63, SHALLOW_RESPONSE.len() - 1] {
+        assert!(verify_fetch_envelope(&shallow, &SHALLOW_RESPONSE[..len]).is_err());
+    }
+}
+
+#[test]
+fn depth_one_rejects_extra_commit_history_despite_valid_shallow_marker() {
+    let full_oid = include_str!("fixtures/upload-pack/delta-oid.txt").trim();
+    let old = include_str!("fixtures/upload-pack/shallow-oid.txt").trim();
+    let ad = String::from_utf8(SHALLOW_AD.to_vec())
+        .unwrap()
+        .replace(old, full_oid);
+    let shallow = prepare_shallow_branch_fetch(ad.as_bytes(), "main").unwrap();
+    let mut response = format!("0034shallow {full_oid}0000").into_bytes();
+    response.extend_from_slice(include_bytes!("fixtures/upload-pack/delta-response.bin"));
+    let envelope = verify_fetch_envelope(&shallow, &response).unwrap();
+    assert!(decode_fetch_pack(&shallow, &envelope).is_err());
+}

@@ -14,6 +14,9 @@ enum Screen {
     Notes,
     GitSnapshot,
     RemoteRefs,
+    RemoteTreeReview,
+    RemoteTreeWaiting,
+    RemoteTreeResult,
     ImportPath,
     VaultSourcePath,
     VaultSourceWaiting,
@@ -75,6 +78,10 @@ enum Command {
     CheckRemote,
     DiscardRead,
     RemotePage(usize),
+    ReviewRemoteTree(String),
+    BeginRemoteTree,
+    CancelRemoteTree,
+    RemoteTreePage(usize),
     ConfirmRemoveNote,
     RemoveSelectedNote,
 
@@ -223,6 +230,119 @@ impl Presentation {
 }
 
 // Session-only selection and exact JSON review. No package survives approval.
+// Worker bridge carries only bounded structural metadata. Neither downloaded
+// pack data nor any blob/commit bodies cross into Java or the presentation.
+const MAX_TREE_REPORT_JSON_BYTES: usize = 512 * 1024;
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicTreeRequest {
+    owner: String,
+    repo: String,
+    branch: String,
+    reviewed_oid: String,
+}
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicTreeCandidate {
+    path: String,
+    object_id: String,
+    byte_count: usize,
+}
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicTreeReport {
+    version: u8,
+    request: PublicTreeRequest,
+    commit_id: String,
+    root_tree_id: String,
+    entry_count: usize,
+    expanded_bytes: usize,
+    skipped_markdown_count: usize,
+    markdown: Vec<PublicTreeCandidate>,
+}
+fn valid_tree_oid(id: &str) -> bool {
+    id.len() == 40
+        && !id.bytes().all(|b| b == b'0')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+impl PublicTreeReport {
+    fn matches_request(&self, expected: &PublicTreeRequest) -> bool {
+        use rescue_core::git_tree::{
+            MAX_TREE_ENTRIES, MAX_TREE_EXPANDED_BYTES, MAX_TREE_TOTAL_PATH_BYTES,
+        };
+        if self.version != 1
+            || &self.request != expected
+            || self.commit_id != expected.reviewed_oid
+            || !valid_tree_oid(&self.commit_id)
+            || !valid_tree_oid(&self.root_tree_id)
+            || self.entry_count > MAX_TREE_ENTRIES
+            || self.expanded_bytes > MAX_TREE_EXPANDED_BYTES
+            || self.markdown.len() > MAX_TREE_ENTRIES
+            || self
+                .markdown
+                .len()
+                .checked_add(self.skipped_markdown_count)
+                .is_none_or(|n| n > self.entry_count)
+        {
+            return false;
+        }
+        let mut names = std::collections::HashSet::new();
+        let mut paths = 0usize;
+        let mut bodies = 0usize;
+        self.markdown.iter().all(|n| {
+            paths = paths.saturating_add(n.path.len());
+            bodies = bodies.saturating_add(n.byte_count);
+            rescue_core::memory_library::validate_source_path(&n.path).is_ok()
+                && names.insert(n.path.to_lowercase())
+                && valid_tree_oid(&n.object_id)
+                && n.byte_count > 0
+                && n.byte_count <= rescue_core::memory_library::MAX_NOTE_BYTES
+                && paths <= MAX_TREE_TOTAL_PATH_BYTES
+                && bodies <= self.expanded_bytes
+        })
+    }
+}
+#[cfg(target_os = "android")]
+fn fetch_public_tree_json(request: PublicTreeRequest) -> Option<String> {
+    let response = rescue_core::git_fetch_transport::fetch_public_pack(
+        &request.owner,
+        &request.repo,
+        &request.branch,
+        &request.reviewed_oid,
+    )
+    .ok()?;
+    let envelope = response.envelope().ok()?;
+    let pack = rescue_core::git_fetch::decode_fetch_pack(response.request(), &envelope).ok()?;
+    let tree = rescue_core::git_tree::validate_wanted_tree(&pack).ok()?;
+    let report = PublicTreeReport {
+        version: 1,
+        request: request.clone(),
+        commit_id: tree.commit_id().to_owned(),
+        root_tree_id: tree.root_tree_id().to_owned(),
+        entry_count: tree.entry_count(),
+        expanded_bytes: tree.expanded_bytes(),
+        skipped_markdown_count: tree.skipped_markdown_count(),
+        markdown: tree
+            .markdown()
+            .iter()
+            .map(|n| PublicTreeCandidate {
+                path: n.path().to_owned(),
+                object_id: n.object_id().to_owned(),
+                byte_count: n.byte_count(),
+            })
+            .collect(),
+    };
+    // Drop the pack and response before producing the metadata result.
+    drop(pack);
+    drop(response);
+    if !report.matches_request(&request) {
+        return None;
+    }
+    let json = serde_json::to_string(&report).ok()?;
+    (json.len() <= MAX_TREE_REPORT_JSON_BYTES).then_some(json)
+}
 struct LocalVaultReview {
     review: rescue_core::memory_library::ProviderImportReview,
     ranges: Vec<std::ops::Range<usize>>,
@@ -351,6 +471,11 @@ struct Controller {
     remote_abandoned: bool,
     remote_target: Option<String>,
     remote_report: Option<rescue_core::git_remote::RemoteRefs>,
+    tree_request: Option<PublicTreeRequest>,
+    tree_pending: bool,
+    tree_report: Option<PublicTreeReport>,
+    tree_notice: String,
+    tree_page: usize,
     remote_notice: String,
     remote_page: usize,
     notes_notice: String,
@@ -428,6 +553,11 @@ impl Controller {
             remote_abandoned: false,
             remote_target: None,
             remote_report: None,
+            tree_request: None,
+            tree_pending: false,
+            tree_report: None,
+            tree_notice: String::new(),
+            tree_page: 0,
             remote_notice: String::new(),
             remote_page: 0,
             notes_notice: String::new(),
@@ -470,6 +600,9 @@ impl Controller {
                 } else {
                     Command::Screen(Screen::Memory)
                 }
+            }
+            Screen::RemoteTreeReview | Screen::RemoteTreeWaiting | Screen::RemoteTreeResult => {
+                Command::CancelRemoteTree
             }
             Screen::GitSnapshot => {
                 if self.git_pending.is_some() {
@@ -589,7 +722,25 @@ impl Controller {
             self.git_notice.clear();
             self.git_page = 0;
         }
-        if screen != Screen::RemoteRefs {
+        if !matches!(
+            screen,
+            Screen::RemoteTreeReview | Screen::RemoteTreeWaiting | Screen::RemoteTreeResult
+        ) {
+            self.tree_request = None;
+            self.tree_report = None;
+            self.tree_notice.clear();
+            self.tree_page = 0;
+        }
+        if screen != Screen::RemoteTreeWaiting {
+            self.tree_pending = false;
+        }
+        if !matches!(
+            screen,
+            Screen::RemoteRefs
+                | Screen::RemoteTreeReview
+                | Screen::RemoteTreeWaiting
+                | Screen::RemoteTreeResult
+        ) {
             self.remote_report = None;
             self.remote_target = None;
             self.remote_notice.clear();
@@ -631,6 +782,9 @@ impl Controller {
             self.refresh_catalog();
         }
         self.draft.clear();
+        if screen == Screen::RemoteRefs {
+            self.draft = self.remote_target.clone().unwrap_or_default();
+        }
         self.edit_revision = self.ui.project.as_ref().map(Project::revision);
         if screen == Screen::RenameTask {
             self.ui
@@ -654,6 +808,7 @@ impl Controller {
     fn execute(&mut self, cmd: Command, input: String) {
         if self.export_stage != 0
             || self.import_pending
+            || (self.tree_pending && !matches!(cmd, Command::CancelRemoteTree))
             || (self.vault_pending.is_some() && !matches!(cmd, Command::CancelVaultSource))
             || (!matches!(cmd, Command::DiscardRead)
                 && ((self.git_pending.is_some() && !self.git_abandoned)
@@ -820,6 +975,36 @@ impl Controller {
             Err(_) => "Unable to verify anonymous remote refs. Check repository name, connectivity or TLS; no credentials sent.".into(),
         };
     }
+    fn finish_remote_tree(&mut self, json: &str, status: i32) {
+        if self.screen != Screen::RemoteTreeWaiting || !self.tree_pending {
+            return;
+        }
+        self.tree_pending = false;
+        self.tree_report = None;
+        self.tree_page = 0;
+        let report = if status == 1 && !json.is_empty() && json.len() <= MAX_TREE_REPORT_JSON_BYTES
+        {
+            serde_json::from_str::<PublicTreeReport>(json)
+                .ok()
+                .filter(|r| {
+                    self.tree_request
+                        .as_ref()
+                        .is_some_and(|req| r.matches_request(req))
+                })
+        } else {
+            None
+        };
+        self.tree_notice = if report.is_some() {
+            "Selected commit snapshot validated. Metadata only; no import.".into()
+        } else if status == 0 {
+            "Tree inspection cancelled; no result retained.".into()
+        } else {
+            "Unable to validate the selected snapshot. The branch may have changed, an earlier request may still be finishing, or a Git format/size limit may apply. Recheck refs before another attempt.".into()
+        };
+        self.tree_report = report;
+        self.choose_screen(Screen::RemoteTreeResult);
+    }
+
     fn finish_git_index(&mut self, bytes: &[u8], status: i32) {
         let Some(format) = self.git_pending.take() else {
             return;
@@ -1060,7 +1245,8 @@ impl Controller {
                         "selected task changed; cancel and reopen",
                     ));
                 }
-                let preview = rescue_core::memory_context::ContextPreview::prepare(
+                let preview = rescue_core::memory_context::ContextPreview::prepare_with_database(
+                    self.store()?,
                     &project,
                     &self.memory_library(),
                     &review.task_id,
@@ -1421,6 +1607,85 @@ impl Controller {
                 self.remote_report = None;
                 self.remote_notice.clear();
                 self.remote_page = 0;
+            }
+            Command::ReviewRemoteTree(branch) => {
+                if self.screen != Screen::RemoteRefs || self.remote_pending.is_some() {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "review discovered public refs first",
+                    ));
+                }
+                let report =
+                    self.remote_report
+                        .as_ref()
+                        .ok_or(rescue_core::RescueError::Invalid(
+                            "no verified ref advertisement",
+                        ))?;
+                let target = self
+                    .remote_target
+                    .as_ref()
+                    .ok_or(rescue_core::RescueError::Invalid("missing remote target"))?;
+                let (owner, repo) = target
+                    .split_once('/')
+                    .ok_or(rescue_core::RescueError::Invalid("invalid remote target"))?;
+                rescue_core::git_remote::public_github_endpoint(owner, repo)
+                    .map_err(|_| rescue_core::RescueError::Invalid("invalid remote target"))?;
+                let prepared = rescue_core::git_fetch::prepare_branch_fetch(report, &branch)
+                    .map_err(|_| {
+                        rescue_core::RescueError::Invalid("select an advertised SHA-1 branch")
+                    })?;
+                self.tree_request = Some(PublicTreeRequest {
+                    owner: owner.to_owned(),
+                    repo: repo.to_owned(),
+                    branch,
+                    reviewed_oid: prepared.object_id().to_owned(),
+                });
+                self.tree_report = None;
+                self.tree_notice.clear();
+                self.tree_page = 0;
+                self.choose_screen(Screen::RemoteTreeReview);
+            }
+            Command::BeginRemoteTree => {
+                if self.screen != Screen::RemoteTreeReview || self.tree_pending {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "tree inspection review closed",
+                    ));
+                }
+                let req = self
+                    .tree_request
+                    .as_ref()
+                    .ok_or(rescue_core::RescueError::Invalid("missing reviewed branch"))?;
+                if self
+                    .remote_report
+                    .as_ref()
+                    .and_then(|report| report.branches.get(&req.branch))
+                    != Some(&req.reviewed_oid)
+                    || self.remote_target.as_deref()
+                        != Some(format!("{}/{}", req.owner, req.repo).as_str())
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "remote refs changed; review again",
+                    ));
+                }
+                self.tree_pending = true;
+                self.choose_screen(Screen::RemoteTreeWaiting);
+            }
+            Command::CancelRemoteTree => {
+                if !matches!(
+                    self.screen,
+                    Screen::RemoteTreeReview | Screen::RemoteTreeWaiting | Screen::RemoteTreeResult
+                ) {
+                    return Err(rescue_core::RescueError::Invalid("tree inspection closed"));
+                }
+                self.choose_screen(Screen::RemoteRefs);
+            }
+            Command::RemoteTreePage(page) => {
+                if self.screen == Screen::RemoteTreeResult {
+                    self.tree_page = page.min(
+                        self.tree_report
+                            .as_ref()
+                            .map_or(0, |r| r.markdown.len().div_ceil(6).saturating_sub(1)),
+                    );
+                }
             }
             Command::RemotePage(page) => {
                 if self.screen == Screen::RemoteRefs {
@@ -1918,6 +2183,9 @@ impl Controller {
                         | Screen::ContextHistory
                         | Screen::VaultSourceWaiting
                         | Screen::VaultSourceReview
+                        | Screen::RemoteTreeReview
+                        | Screen::RemoteTreeWaiting
+                        | Screen::RemoteTreeResult
                 ) {
                     return Err(rescue_core::RescueError::Invalid(
                         "use the explicit context workflow",
@@ -2103,6 +2371,7 @@ impl Controller {
             Screen::Notes => self.notes_page,
             Screen::GitSnapshot => self.git_page,
             Screen::RemoteRefs => self.remote_page,
+            Screen::RemoteTreeResult => self.tree_page,
             Screen::ContextSelect => self.context_review.as_ref().map_or(0, |r| r.selection_page),
             Screen::ContextReview => self.context_review.as_ref().map_or(0, |r| r.review_page),
             Screen::VaultSourceReview => self.vault_review.as_ref().map_or(0, |r| r.page),
@@ -2135,6 +2404,9 @@ impl Controller {
             Screen::Notes => "Imported notes",
             Screen::GitSnapshot => "Git conflict snapshot",
             Screen::RemoteRefs => "Public Git remote",
+            Screen::RemoteTreeReview => "Review Git tree inspection",
+            Screen::RemoteTreeWaiting => "Git tree inspection",
+            Screen::RemoteTreeResult => "Git tree result",
             Screen::ImportPath => "Import with path label",
             Screen::VaultSourcePath => "Vault source path",
             Screen::VaultSourceWaiting => "Vault source selection",
@@ -2324,7 +2596,7 @@ impl Controller {
             }
             Screen::RemoteRefs => {
                 p.heading("Check a public GitHub repository");
-                p.secondary("Anonymous read-only HTTPS request for Git refs only. No credentials, fetch, push, or local repository modifications. The remote can change after the check.");
+                p.secondary("This anonymous read-only check requests Git refs only. Tree inspection requires a separate confirmation. No credentials, push or local repository changes. The remote can change after the check.");
                 if self.remote_pending.is_some() {
                     if self.remote_abandoned {
                         p.text("Previous request is finishing. Its result will be discarded. Retry when it finishes.");
@@ -2365,6 +2637,16 @@ impl Controller {
                     for (name, oid) in report.branches.iter().skip(page * 6).take(6) {
                         p.text(format!("{name:?}"));
                         p.secondary(oid);
+                        if valid_tree_oid(oid) {
+                            p.button(
+                                format!("Review tree for {name:?}"),
+                                Command::ReviewRemoteTree(name.clone()),
+                            );
+                        } else {
+                            p.secondary(
+                                "Tree inspection currently supports SHA-1 branch tips only.",
+                            );
+                        }
                     }
                     if page > 0 {
                         p.button("Previous branches", Command::RemotePage(page - 1));
@@ -2374,6 +2656,81 @@ impl Controller {
                     }
                 }
                 p.button("Back to Memory", Command::Screen(Screen::Memory));
+            }
+            Screen::RemoteTreeReview | Screen::RemoteTreeWaiting | Screen::RemoteTreeResult => {
+                if let Some(req) = &self.tree_request {
+                    p.heading("Selected public repository");
+                    p.text(format!("Repository: {}/{}", req.owner, req.repo));
+                    p.text(format!("Branch: {:?}", safe_context_text(&req.branch)));
+                    p.secondary(format!("Reviewed tip: {}", req.reviewed_oid));
+                }
+                match self.screen {
+                    Screen::RemoteTreeReview => {
+                        p.text("Confirm an anonymous, read-only Git upload-pack request for this reviewed SHA-1 branch tip. We recheck the branch before fetching, then validate the selected commit's tree.");
+                        p.secondary("Bounded 2 MiB pack, 8 MiB expanded data and 512 KiB result metadata limits. The protocol may transfer additional Git objects; only the selected tree's metadata is displayed. No checkout, file import, push, source changes, or history verification.");
+                        p.button(
+                            "Confirm read-only tree inspection",
+                            Command::BeginRemoteTree,
+                        );
+                    }
+                    Screen::RemoteTreeWaiting => {
+                        p.text("Checking the reviewed branch again and validating its selected tree. Two bounded HTTPS requests may take up to 30 seconds, plus local validation. You may leave and discard the result.");
+                    }
+                    Screen::RemoteTreeResult => {
+                        p.text(&self.tree_notice);
+                        if let Some(report) = &self.tree_report {
+                            p.secondary(format!("Root tree: {}", report.root_tree_id));
+                            p.text(format!(
+                                "{} tree entries · {} expanded bytes",
+                                report.entry_count, report.expanded_bytes
+                            ));
+                            p.heading(format!("{} Markdown candidates", report.markdown.len()));
+                            p.secondary(format!(
+                                "{} Markdown paths excluded by local note constraints.",
+                                report.skipped_markdown_count
+                            ));
+                            p.secondary("Candidate paths and blob IDs are inert metadata, not verified note provenance or import permission. This snapshot may no longer be current.");
+                            if report.markdown.is_empty() {
+                                p.text("No eligible Markdown candidates in this selected tree.");
+                            } else {
+                                let pages = report.markdown.len().div_ceil(6);
+                                p.secondary(format!(
+                                    "Candidates page {} of {pages}",
+                                    self.tree_page + 1
+                                ));
+                                for item in report.markdown.iter().skip(self.tree_page * 6).take(6)
+                                {
+                                    p.text(format!("{:?}", safe_context_text(&item.path)));
+                                    p.secondary(format!(
+                                        "{} bytes · blob {}",
+                                        item.byte_count, item.object_id
+                                    ));
+                                }
+                                if self.tree_page > 0 {
+                                    p.button(
+                                        "Previous candidates",
+                                        Command::RemoteTreePage(self.tree_page - 1),
+                                    );
+                                }
+                                if self.tree_page + 1 < pages {
+                                    p.button(
+                                        "Next candidates",
+                                        Command::RemoteTreePage(self.tree_page + 1),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                p.button(
+                    if self.screen == Screen::RemoteTreeWaiting {
+                        "Back to refs (discard result)"
+                    } else {
+                        "Back to refs"
+                    },
+                    Command::CancelRemoteTree,
+                );
             }
             Screen::VaultSourcePath => {
                 p.heading("Select a vault-relative note");
@@ -3586,6 +3943,7 @@ fn primary_action(cmd: &Command) -> bool {
             | Command::PrepareContext
             | Command::ApproveContext
             | Command::CheckRemote
+            | Command::BeginRemoteTree
             | Command::BeginGitIndex(_)
             | Command::BeginImportPath
             | Command::BeginVaultSource
@@ -4013,8 +4371,21 @@ mod jni_bridge {
                         let vault = matches!(command, Command::BeginVaultSource)
                             && s.controller.vault_pending.is_none();
                         let vault_was_pending = s.controller.vault_pending.is_some();
+                        let tree = matches!(command, Command::BeginRemoteTree) && !s.controller.tree_pending;
+                        let tree_was_pending = s.controller.tree_pending;
                         s.controller.execute(command, value);
                         render(env, &activity, s)?;
+                        if tree_was_pending && !s.controller.tree_pending {
+                            env.call_method(&activity, jni_str!("discardPublicTreeFetch"), jni_sig!("()V"), &[])?.v()?;
+                        }
+                        if tree && s.controller.tree_pending && let Some(req) = &s.controller.tree_request {
+                            let repo_owner = env.new_string(&req.owner)?;
+                            let repo = env.new_string(&req.repo)?;
+                            let branch = env.new_string(&req.branch)?;
+                            let tip = env.new_string(&req.reviewed_oid)?;
+                            env.call_method(&activity, jni_str!("beginPublicTreeFetch"), jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
+                                &[JValue::Object(repo_owner.as_ref()), JValue::Object(repo.as_ref()), JValue::Object(branch.as_ref()), JValue::Object(tip.as_ref())])?.v()?;
+                        }
                         if vault_was_pending && s.controller.vault_pending.is_none() {
                             env.call_method(
                                 &activity,
@@ -4106,6 +4477,57 @@ mod jni_bridge {
                 env.byte_array_from_slice(&bytes)
             })
             .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_agentrescue_mobile_RescueActivity_nativeFetchPublicTree<'a>(
+        mut owner: EnvUnowned<'a>,
+        _activity: JObject<'a>,
+        repo_owner: JString<'a>,
+        repo: JString<'a>,
+        branch: JString<'a>,
+        reviewed_oid: JString<'a>,
+    ) -> JString<'a> {
+        owner
+            .with_env(|env| -> jni::errors::Result<JString<'a>> {
+                let request = PublicTreeRequest {
+                    owner: repo_owner.try_to_string(env)?,
+                    repo: repo.try_to_string(env)?,
+                    branch: branch.try_to_string(env)?,
+                    reviewed_oid: reviewed_oid.try_to_string(env)?,
+                };
+                let json = fetch_public_tree_json(request).unwrap_or_default();
+                env.new_string(json)
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_agentrescue_mobile_RescueActivity_nativePublicTreeResult<'a>(
+        mut owner: EnvUnowned<'a>,
+        activity: JObject<'a>,
+        session: jlong,
+        json: JString<'a>,
+        status: jint,
+    ) {
+        owner
+            .with_env(|env| -> jni::errors::Result<()> {
+                SESSION.with(|slot| {
+                    if let Some(s) = slot.borrow_mut().as_mut().filter(|s| {
+                        s.id == session
+                            && s.controller.tree_pending
+                            && s.controller.screen == Screen::RemoteTreeWaiting
+                    }) {
+                        let json = if status == 1 {
+                            json.try_to_string(env)?
+                        } else {
+                            String::new()
+                        };
+                        s.controller.finish_remote_tree(&json, status);
+                        render(env, &activity, s)?;
+                    }
+                    Ok(())
+                })
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
     }
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_dev_agentrescue_mobile_RescueActivity_nativePublicRemoteResult<
@@ -4321,8 +4743,18 @@ mod jni_bridge {
                     let mut current = slot.borrow_mut();
                     if let Some(s) = current.as_mut().filter(|s| s.id == session) {
                         let vault_was_pending = s.controller.vault_pending.is_some();
+                        let tree_was_pending = s.controller.tree_pending;
                         if s.controller.back() {
                             render(env, &activity, s)?;
+                            if tree_was_pending && !s.controller.tree_pending {
+                                env.call_method(
+                                    &activity,
+                                    jni_str!("discardPublicTreeFetch"),
+                                    jni_sig!("()V"),
+                                    &[],
+                                )?
+                                .v()?;
+                            }
                             if vault_was_pending && s.controller.vault_pending.is_none() {
                                 env.call_method(
                                     &activity,
@@ -4765,6 +5197,150 @@ mod tests {
         assert_eq!(c.git_pending, Some(ObjectFormat::Sha256));
     }
 
+    fn public_tree_fixture(c: &mut Controller) {
+        command(c, Command::Screen(Screen::RemoteRefs), "");
+        command(c, Command::CheckRemote, "owner/repo");
+        let oid = "a".repeat(40);
+        let line = format!("{oid} HEAD\0symref=HEAD:refs/heads/main object-format=sha1\n");
+        let branch = format!("{oid} refs/heads/main\n");
+        let advertisement = format!(
+            "001e# service=git-upload-pack\n0000{:04x}{line}{:04x}{branch}0000",
+            line.len() + 4,
+            branch.len() + 4,
+        );
+        c.finish_remote(advertisement.as_bytes());
+    }
+
+    fn sample_tree_report(request: &PublicTreeRequest) -> PublicTreeReport {
+        PublicTreeReport {
+            version: 1,
+            request: request.clone(),
+            commit_id: request.reviewed_oid.clone(),
+            root_tree_id: "b".repeat(40),
+            entry_count: 9,
+            expanded_bytes: 600,
+            skipped_markdown_count: 1,
+            markdown: (0..7)
+                .map(|i| PublicTreeCandidate {
+                    path: format!("Notes/note-{i}.md"),
+                    object_id: "c".repeat(40),
+                    byte_count: 32,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn tree_inspection_requires_explicit_review_and_displays_bounded_candidates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        public_tree_fixture(&mut c);
+        c.execute(Command::BeginRemoteTree, String::new());
+        assert!(!c.error.is_empty());
+        assert!(!c.tree_pending);
+        c.execute(Command::ReviewRemoteTree("unknown".into()), String::new());
+        assert!(!c.error.is_empty());
+        command(&mut c, Command::ReviewRemoteTree("main".into()), "");
+        assert_eq!(c.screen, Screen::RemoteTreeReview);
+        assert!(!c.tree_pending);
+        let request = c.tree_request.as_ref().unwrap().clone();
+        assert_eq!(request.reviewed_oid, "a".repeat(40));
+        let review = format!("{:?}", c.presentation().widgets);
+        assert!(review.contains("owner/repo"));
+        assert!(review.contains("Reviewed tip:"));
+        assert!(review.contains("Confirm read-only tree inspection"));
+        command(&mut c, Command::BeginRemoteTree, "");
+        assert!(c.tree_pending);
+        let json = serde_json::to_string(&sample_tree_report(&request)).unwrap();
+        c.finish_remote_tree(&json, 1);
+        assert_eq!(c.screen, Screen::RemoteTreeResult);
+        assert!(!c.tree_pending);
+        let first = format!("{:?}", c.presentation().widgets);
+        assert!(first.contains("Candidates page 1 of 2"));
+        assert!(first.contains("Notes/note-0.md"));
+        assert!(!first.contains("Notes/note-6.md"));
+        command(&mut c, Command::RemoteTreePage(usize::MAX), "");
+        let last = format!("{:?}", c.presentation().widgets);
+        assert!(last.contains("Candidates page 2 of 2"));
+        assert!(last.contains("Notes/note-6.md"));
+        assert!(!last.contains("Next candidates"));
+        assert!(c.back());
+        assert_eq!(c.screen, Screen::RemoteRefs);
+        assert!(c.tree_report.is_none());
+        assert!(c.tree_request.is_none());
+        assert!(c.remote_report.is_some());
+        assert_eq!(c.draft, "owner/repo");
+    }
+
+    #[test]
+    fn tree_result_rejects_stale_unknown_oversize_and_cancelled_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        public_tree_fixture(&mut c);
+        for scenario in 0..6 {
+            command(&mut c, Command::ReviewRemoteTree("main".into()), "");
+            command(&mut c, Command::BeginRemoteTree, "");
+            let mut report = sample_tree_report(c.tree_request.as_ref().unwrap());
+            let mut status = 1;
+            match scenario {
+                0 => report.request.repo = "different".into(),
+                1 => report.commit_id = "d".repeat(40),
+                2 => report.markdown[0].path = "../private.md".into(),
+                3 => report.markdown[1].path = report.markdown[0].path.to_owned(),
+                4 => status = 2,
+                _ => {}
+            }
+            let mut json = serde_json::to_string(&report).unwrap();
+            if scenario == 5 {
+                json = " ".repeat(MAX_TREE_REPORT_JSON_BYTES + 1);
+            }
+            c.finish_remote_tree(&json, status);
+            assert_eq!(c.screen, Screen::RemoteTreeResult);
+            assert!(c.tree_report.is_none());
+            assert!(!c.tree_pending);
+            assert!(c.back());
+        }
+        command(&mut c, Command::ReviewRemoteTree("main".into()), "");
+        command(&mut c, Command::BeginRemoteTree, "");
+        let json =
+            serde_json::to_string(&sample_tree_report(c.tree_request.as_ref().unwrap())).unwrap();
+        assert!(c.back());
+        assert_eq!(c.screen, Screen::RemoteRefs);
+        c.finish_remote_tree(&json, 1);
+        assert!(c.tree_report.is_none());
+        assert!(c.tree_request.is_none());
+        assert_eq!(c.screen, Screen::RemoteRefs);
+        command(&mut c, Command::ReviewRemoteTree("main".into()), "");
+        // Simulate a changed discovery before launch.
+        c.remote_report
+            .as_mut()
+            .unwrap()
+            .branches
+            .insert("main".into(), "d".repeat(40));
+        c.execute(Command::BeginRemoteTree, String::new());
+        assert!(!c.error.is_empty());
+        assert!(!c.tree_pending);
+    }
+
+    #[test]
+    fn tree_metadata_schema_rejects_body_and_bounds_candidate_counts() {
+        let request = PublicTreeRequest {
+            owner: "owner".into(),
+            repo: "repo".into(),
+            branch: "main".into(),
+            reviewed_oid: "a".repeat(40),
+        };
+        let mut report = sample_tree_report(&request);
+        report.markdown[0].path = "Notes/zero\u{200b}width.md".into();
+        assert!(safe_context_text(&report.markdown[0].path).contains("⟦U+200B⟧"));
+        assert!(report.matches_request(&request));
+        let mut json = serde_json::to_value(&report).unwrap();
+        json["markdown"][0]["body"] = serde_json::json!("unexpected blob contents");
+        assert!(serde_json::from_value::<PublicTreeReport>(json).is_err());
+        report.entry_count = 1;
+        assert!(!report.matches_request(&request));
+    }
+
     #[test]
     fn remote_pages_are_bounded_and_report_position() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5064,6 +5640,21 @@ mod tests {
         );
         c.finish_remote(advertisement.as_bytes());
         dump(c.presentation(), "Public Git / observed", &mut out);
+        command(&mut c, Command::ReviewRemoteTree("main".into()), "");
+        dump(c.presentation(), "Public Git / tree review", &mut out);
+        command(&mut c, Command::BeginRemoteTree, "");
+        dump(c.presentation(), "Public Git / tree waiting", &mut out);
+        let json =
+            serde_json::to_string(&sample_tree_report(c.tree_request.as_ref().unwrap())).unwrap();
+        c.finish_remote_tree(&json, 1);
+        dump(c.presentation(), "Public Git / tree candidates", &mut out);
+        command(&mut c, Command::RemoteTreePage(1), "");
+        dump(
+            c.presentation(),
+            "Public Git / tree candidates page 2",
+            &mut out,
+        );
+        assert!(c.back());
         command(&mut c, Command::Screen(Screen::GitSnapshot), "");
         dump(c.presentation(), "Git snapshot / ready", &mut out);
         command(

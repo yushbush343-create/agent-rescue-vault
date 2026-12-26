@@ -2,7 +2,7 @@ use rescue_core::memory_export::{render_task_history, write_new_markdown};
 use rescue_core::{Project, TaskState, database::DatabaseStore as Store};
 use std::path::{Path, PathBuf};
 fn usage() -> &'static str {
-    "usage: rescue-cli <store-dir> <projects | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | check-public-remote OWNER REPO | inspect-public-pack OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-response RESPONSE_FILE REVIEWED_SHA1 | reconcile-note VAULT_ID NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE> (each reconciliation SOURCE: absent or file:PATH; Unix only)"
+    "usage: rescue-cli <store-dir> <projects | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | check-public-remote OWNER REPO | inspect-public-pack OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-tree-response RESPONSE_FILE REVIEWED_SHA1 | reconcile-note VAULT_ID NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE> (each reconciliation SOURCE: absent or file:PATH; Unix only)"
 }
 /// Read only a caller-selected regular snapshot. Missing or inaccessible
 /// files are errors, never evidence of a deleted note. The input is not
@@ -89,6 +89,41 @@ fn print_pack_summary(
     Ok(())
 }
 
+/// Validate the complete selected root tree before exposing any bounded path
+/// metadata. This intentionally does not traverse ancestors or claim a trusted
+/// origin/checkout path; note contents remain in ephemeral decoder memory.
+fn print_tree_summary(
+    request: &rescue_core::git_fetch::BranchFetchRequest,
+    envelope: &rescue_core::git_fetch::PackEnvelope<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const MAX_PREVIEW_PATHS: usize = 20;
+    let pack = rescue_core::git_fetch::decode_fetch_pack(request, envelope)?;
+    let tree = rescue_core::git_tree::validate_wanted_tree(&pack)?;
+    println!("Read-only selected Git tree (not verified parent history or checkout authorization)");
+    println!("Selected commit: {}", tree.commit_id());
+    println!("Root tree: {}", tree.root_tree_id());
+    println!(
+        "Tree entries (including directories): {}",
+        tree.entry_count()
+    );
+    println!("Expanded snapshot bytes: {}", tree.expanded_bytes());
+    println!("Eligible Markdown paths: {}", tree.markdown().len());
+    println!("Skipped Markdown paths: {}", tree.skipped_markdown_count());
+    for note in tree.markdown().iter().take(MAX_PREVIEW_PATHS) {
+        println!(
+            "{:?}: {} bytes; blob {}",
+            note.path(),
+            note.byte_count(),
+            note.object_id()
+        );
+    }
+    let remaining = tree.markdown().len().saturating_sub(MAX_PREVIEW_PATHS);
+    if remaining > 0 {
+        println!("{remaining} additional Markdown paths not displayed");
+    }
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let [root, command, rest @ ..] = args else {
         return Err(usage().into());
@@ -139,17 +174,28 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             println!("{:?}", result.kind());
             return Ok(());
         }
-        ("inspect-public-pack", [owner, repo, branch, reviewed_oid]) => {
+        (
+            kind @ ("inspect-public-pack" | "inspect-public-tree"),
+            [owner, repo, branch, reviewed_oid],
+        ) => {
             let response = rescue_core::git_fetch_transport::fetch_public_pack(
                 owner,
                 repo,
                 branch,
                 reviewed_oid,
             )?;
-            print_pack_summary(response.request(), &response.envelope()?)?;
+            let envelope = response.envelope()?;
+            if kind == "inspect-public-tree" {
+                print_tree_summary(response.request(), &envelope)?;
+            } else {
+                print_pack_summary(response.request(), &envelope)?;
+            }
             return Ok(());
         }
-        ("inspect-pack-response", [response_file, reviewed_oid]) => {
+        (
+            kind @ ("inspect-pack-response" | "inspect-pack-tree-response"),
+            [response_file, reviewed_oid],
+        ) => {
             use rescue_core::{
                 git_fetch::{MAX_PACK_BYTES, prepare_branch_fetch, verify_fetch_envelope},
                 git_remote::RemoteRefs,
@@ -164,7 +210,11 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let request = prepare_branch_fetch(&refs, "selected")?;
             let bytes = read_regular_snapshot(response_file, MAX_PACK_BYTES + 8)?;
             let envelope = verify_fetch_envelope(&request, &bytes)?;
-            print_pack_summary(&request, &envelope)?;
+            if kind == "inspect-pack-tree-response" {
+                print_tree_summary(&request, &envelope)?;
+            } else {
+                print_pack_summary(&request, &envelope)?;
+            }
             return Ok(());
         }
         ("check-public-remote", [owner, repo]) => {

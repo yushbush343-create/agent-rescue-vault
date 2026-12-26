@@ -4,8 +4,8 @@
 //! objects, verify ancestry/completeness, write files, checkout or synchronize.
 use crate::{
     git_fetch::{
-        BranchFetchRequest, MAX_PACK_BYTES, PackEnvelope, prepare_branch_fetch,
-        verify_fetch_envelope,
+        BranchFetchRequest, MAX_PACK_BYTES, MAX_SHALLOW_RESPONSE_OVERHEAD, PackEnvelope,
+        prepare_branch_fetch, prepare_shallow_branch_fetch, verify_fetch_envelope,
     },
     git_remote::{
         RemoteRefs, fetch_public_advertisement, parse_advertisement, public_github_endpoint,
@@ -34,11 +34,33 @@ pub fn prepare_public_fetch_request(
     branch: &str,
     reviewed_oid: &str,
 ) -> io::Result<PublicFetchRequest> {
+    let request = prepare_branch_fetch(refs, branch)?;
+    bind_public_fetch_request(owner, repo, request, reviewed_oid)
+}
+
+/// Prepare a reviewed depth-one request from the server's validated, fresh
+/// advertisement. This cannot silently fall back to full history.
+pub fn prepare_public_shallow_fetch_request(
+    owner: &str,
+    repo: &str,
+    advertisement: &[u8],
+    branch: &str,
+    reviewed_oid: &str,
+) -> io::Result<PublicFetchRequest> {
+    let request = prepare_shallow_branch_fetch(advertisement, branch)?;
+    bind_public_fetch_request(owner, repo, request, reviewed_oid)
+}
+
+fn bind_public_fetch_request(
+    owner: &str,
+    repo: &str,
+    request: BranchFetchRequest,
+    reviewed_oid: &str,
+) -> io::Result<PublicFetchRequest> {
     let discovery = public_github_endpoint(owner, repo)?;
     let prefix = discovery
         .strip_suffix("/info/refs?service=git-upload-pack")
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid Git endpoint"))?;
-    let request = prepare_branch_fetch(refs, branch)?;
     if request.object_id() != reviewed_oid {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -73,6 +95,28 @@ pub fn fetch_public_pack(
     branch: &str,
     reviewed_oid: &str,
 ) -> Result<PublicFetchResponse, Box<dyn std::error::Error>> {
+    fetch_public_pack_mode(owner, repo, branch, reviewed_oid, false)
+}
+
+/// Explicit depth-one fetch. Requires a fresh shallow-capable advertisement
+/// and the exact reviewed tip; no alternate mode or history is fetched on
+/// error. Success is only a validated transport envelope, not history closure.
+pub fn fetch_public_shallow_pack(
+    owner: &str,
+    repo: &str,
+    branch: &str,
+    reviewed_oid: &str,
+) -> Result<PublicFetchResponse, Box<dyn std::error::Error>> {
+    fetch_public_pack_mode(owner, repo, branch, reviewed_oid, true)
+}
+
+fn fetch_public_pack_mode(
+    owner: &str,
+    repo: &str,
+    branch: &str,
+    reviewed_oid: &str,
+    shallow: bool,
+) -> Result<PublicFetchResponse, Box<dyn std::error::Error>> {
     // Validate destination before initiating any request.
     public_github_endpoint(owner, repo)?;
     if branch.is_empty()
@@ -88,8 +132,13 @@ pub fn fetch_public_pack(
     {
         return Err("invalid reviewed Git branch or SHA-1 tip".into());
     }
-    let refs = parse_advertisement(&fetch_public_advertisement(owner, repo)?)?;
-    let prepared = prepare_public_fetch_request(owner, repo, &refs, branch, reviewed_oid)?;
+    let advertisement = fetch_public_advertisement(owner, repo)?;
+    let prepared = if shallow {
+        prepare_public_shallow_fetch_request(owner, repo, &advertisement, branch, reviewed_oid)?
+    } else {
+        let refs = parse_advertisement(&advertisement)?;
+        prepare_public_fetch_request(owner, repo, &refs, branch, reviewed_oid)?
+    };
     let config = ureq::Agent::config_builder();
     #[cfg(not(target_os = "android"))]
     let config = config.tls_config(
@@ -120,11 +169,17 @@ pub fn fetch_public_pack(
     {
         return Err("unsupported Git upload-pack response".into());
     }
-    // The supported protocol shape has exactly an eight-byte NAK pkt-line.
+    // Bound the body before decoding. Whole history has only the NAK;
+    // depth-one adds exactly one shallow pkt-line plus a flush.
+    let overhead = if prepared.request.is_shallow() {
+        MAX_SHALLOW_RESPONSE_OVERHEAD
+    } else {
+        8
+    };
     let bytes = response
         .body_mut()
         .with_config()
-        .limit((MAX_PACK_BYTES + 8) as u64)
+        .limit((MAX_PACK_BYTES + overhead) as u64)
         .read_to_vec()
         .map_err(|_| "Git upload-pack response unavailable or exceeds bound")?;
     verify_fetch_envelope(&prepared.request, &bytes)?;
