@@ -15,9 +15,10 @@
 
 use crate::{
     git_fetch::{
-        MAX_PACK_BYTES, MAX_SHALLOW_RESPONSE_OVERHEAD, decode_fetch_pack,
-        prepare_shallow_branch_fetch, verify_fetch_envelope,
+        DecodedPack, MAX_PACK_BYTES, MAX_SHALLOW_RESPONSE_OVERHEAD, PackObjectKind,
+        decode_fetch_pack, prepare_shallow_branch_fetch, verify_fetch_envelope,
     },
+    git_note_review::{GitNoteSelection, display_note_body, validate_note_body},
     git_remote::{
         MAX_ADVERTISEMENT_BYTES, RemoteRefs, is_credential_shaped_git_label,
         parse_guarded_advertisement, parse_guarded_sha1_advertisement, public_github_endpoint,
@@ -58,6 +59,10 @@ pub enum GitAuthError {
     StaleReviewedTip,
     #[error("authenticated Git pack failed integrity or scope validation")]
     InvalidPack,
+    #[error("authenticated Git note selection or content failed validation")]
+    InvalidNote,
+    #[error("authenticated Git note approval does not match reviewed digest")]
+    ReviewMismatch,
     #[error("authenticated Git root tree failed validation")]
     InvalidTree,
     #[error("authenticated Git HTTPS transport failed")]
@@ -456,6 +461,149 @@ pub(crate) fn journal_fixture_reconciliation(
     }
 }
 
+/// Separate exact selected-note grant, not interchangeable with metadata-only
+/// snapshot authorization or any write grant.
+pub struct AuthorizedGitNoteFetch {
+    snapshot: AuthorizedGitShallowFetch,
+    path: String,
+    blob_id: String,
+}
+
+/// Caller-selected immutable identity, not a public or local-origin artifact.
+#[derive(serde::Serialize)]
+struct AuthenticatedNoteSource {
+    owner: String,
+    repo: String,
+    branch: String,
+    commit_id: String,
+    root_tree_id: String,
+    path: String,
+    blob_id: String,
+}
+
+struct AuthenticatedNoteContent {
+    source: AuthenticatedNoteSource,
+    body: String,
+    digest: String,
+}
+
+/// Ephemeral, exact authenticated read review. No public/local-origin
+/// conversion, Debug or Serialize, persistence, or write authorization.
+///
+/// ```compile_fail
+/// use rescue_core::git_authenticated_transport::AuthenticatedGitNoteReview;
+/// fn log_private_note(review: &AuthenticatedGitNoteReview) {
+///     let _ = format!("{review:?}");
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use rescue_core::{git_authenticated_transport::ApprovedAuthenticatedGitNote, git_note_review::ApprovedGitNote};
+/// fn relabel(note: ApprovedAuthenticatedGitNote) -> ApprovedGitNote {
+///     note.into()
+/// }
+/// ```
+pub struct AuthenticatedGitNoteReview(AuthenticatedNoteContent);
+/// Approval only confirms review of these exact immutable bytes; no import.
+pub struct ApprovedAuthenticatedGitNote(AuthenticatedNoteContent);
+
+macro_rules! authenticated_note_accessors {
+    () => {
+        pub fn owner(&self) -> &str {
+            &self.0.source.owner
+        }
+        pub fn repo(&self) -> &str {
+            &self.0.source.repo
+        }
+        pub fn branch(&self) -> &str {
+            &self.0.source.branch
+        }
+        pub fn commit_id(&self) -> &str {
+            &self.0.source.commit_id
+        }
+        pub fn root_tree_id(&self) -> &str {
+            &self.0.source.root_tree_id
+        }
+        pub fn path(&self) -> &str {
+            &self.0.source.path
+        }
+        pub fn blob_id(&self) -> &str {
+            &self.0.source.blob_id
+        }
+        pub fn body(&self) -> &str {
+            &self.0.body
+        }
+        pub fn digest(&self) -> &str {
+            &self.0.digest
+        }
+        pub fn byte_count(&self) -> usize {
+            self.0.body.len()
+        }
+    };
+}
+impl AuthenticatedGitNoteReview {
+    authenticated_note_accessors!();
+    /// Reversible plain-text rendering; paginate the whole untrusted body.
+    pub fn display_body(&self) -> String {
+        display_note_body(&self.0.body)
+    }
+    /// Pass separately retained approval digest only after reviewing full body.
+    pub fn confirm(
+        self,
+        approved_digest: &str,
+    ) -> Result<ApprovedAuthenticatedGitNote, GitAuthError> {
+        if self.0.digest != approved_digest {
+            return Err(GitAuthError::ReviewMismatch);
+        }
+        Ok(ApprovedAuthenticatedGitNote(self.0))
+    }
+}
+impl ApprovedAuthenticatedGitNote {
+    authenticated_note_accessors!();
+}
+
+/// Bind exact selected path and blob ID to fresh shallow retrieval. The
+/// provider-issued read credential is consumed, not exposed or persisted.
+pub fn authorize_github_note_fetch(
+    selection: GitNoteSelection<'_>,
+    credentials: GitReadCredentials,
+) -> Result<AuthorizedGitNoteFetch, GitAuthError> {
+    if crate::memory_library::validate_source_path(selection.path).is_err()
+        || !valid_oid(selection.blob_id)
+        || [
+            selection.owner,
+            selection.repo,
+            selection.branch,
+            selection.commit_id,
+            selection.path,
+            selection.blob_id,
+        ]
+        .iter()
+        .any(|label| sensitive_metadata(label, &credentials))
+    {
+        return Err(GitAuthError::InvalidScope);
+    }
+    let snapshot = authorize_github_shallow_fetch(
+        selection.owner,
+        selection.repo,
+        selection.branch,
+        selection.commit_id,
+        credentials,
+    )?;
+    if echoed_secret(
+        snapshot.scope.discovery_url.as_bytes(),
+        &snapshot.credentials,
+    ) || echoed_secret(snapshot.scope.upload_url.as_bytes(), &snapshot.credentials)
+    {
+        return Err(GitAuthError::InvalidScope);
+    }
+    Ok(AuthorizedGitNoteFetch {
+        snapshot,
+        path: selection.path.into(),
+        blob_id: selection.blob_id.into(),
+    })
+}
+
 /// Repository-labelled observation from an explicit credentialed request.
 /// Neither private-repo status nor actual server enforcement of the token is
 /// inferred merely because a credential was supplied.
@@ -620,10 +768,10 @@ fn discover_with_transport(
     })
 }
 
-fn fetch_with_transport(
-    grant: AuthorizedGitShallowFetch,
+fn fetch_verified_pack(
+    grant: &AuthorizedGitShallowFetch,
     transport: &mut impl Transport,
-) -> Result<AuthenticatedGitSnapshot, GitAuthError> {
+) -> Result<(DecodedPack, VerifiedTreeSnapshot), GitAuthError> {
     let authorization = grant.credentials.authorization();
     let ad = get_advertisement(&grant.scope, &authorization, transport)?;
     let refs = parse_credentialed_advertisement(&ad, &grant.credentials)?;
@@ -671,7 +819,14 @@ fn fetch_with_transport(
     {
         return Err(GitAuthError::UnsafeResponse);
     }
-    drop(grant.credentials);
+    Ok((pack, snapshot))
+}
+
+fn fetch_with_transport(
+    grant: AuthorizedGitShallowFetch,
+    transport: &mut impl Transport,
+) -> Result<AuthenticatedGitSnapshot, GitAuthError> {
+    let (pack, snapshot) = fetch_verified_pack(&grant, transport)?;
     Ok(AuthenticatedGitSnapshot {
         scope: grant.scope,
         branch: grant.branch,
@@ -679,6 +834,60 @@ fn fetch_with_transport(
         object_count: pack.object_count(),
         snapshot,
     })
+}
+
+fn fetch_note_with_transport(
+    grant: AuthorizedGitNoteFetch,
+    transport: &mut impl Transport,
+) -> Result<AuthenticatedGitNoteReview, GitAuthError> {
+    let (pack, snapshot) = fetch_verified_pack(&grant.snapshot, transport)?;
+    let entry = snapshot
+        .markdown()
+        .binary_search_by(|entry| entry.path().cmp(&grant.path))
+        .ok()
+        .map(|index| &snapshot.markdown()[index])
+        .filter(|entry| entry.object_id() == grant.blob_id)
+        .ok_or(GitAuthError::InvalidNote)?;
+    let object = pack
+        .get(&grant.blob_id)
+        .filter(|obj| obj.kind() == PackObjectKind::Blob)
+        .ok_or(GitAuthError::InvalidNote)?;
+    let bytes = object.as_bytes();
+    if bytes.len() != entry.byte_count() {
+        return Err(GitAuthError::InvalidNote);
+    }
+    // Check decompressed exact selected body, including short tokens; the
+    // compressed wire scan alone cannot detect a compressed credential echo.
+    if contains_secret(bytes, grant.snapshot.credentials.token.as_bytes()) {
+        return Err(GitAuthError::UnsafeResponse);
+    }
+    let body = validate_note_body(bytes).map_err(|_| GitAuthError::InvalidNote)?;
+    let source = AuthenticatedNoteSource {
+        owner: grant.snapshot.scope.owner,
+        repo: grant.snapshot.scope.repo,
+        branch: grant.snapshot.branch,
+        commit_id: grant.snapshot.reviewed_oid,
+        root_tree_id: snapshot.root_tree_id().into(),
+        path: grant.path,
+        blob_id: grant.blob_id,
+    };
+    let material = Zeroizing::new(
+        serde_json::to_vec(&("agent-rescue/authenticated-note-review/v1", &source, body))
+            .map_err(|_| GitAuthError::InvalidNote)?,
+    );
+    let digest = blake3::hash(&material).to_hex().to_string();
+    Ok(AuthenticatedGitNoteReview(AuthenticatedNoteContent {
+        source,
+        body: body.into(),
+        digest,
+    }))
+}
+
+/// Fresh exact selected Markdown read. No checkout, local import, or write.
+pub fn fetch_authenticated_git_note(
+    grant: AuthorizedGitNoteFetch,
+) -> Result<AuthenticatedGitNoteReview, GitAuthError> {
+    fetch_note_with_transport(grant, &mut HardenedHttps)
 }
 
 /// Ureq-proto's raw wire tracing can expose headers. Refuse even a wrongly
@@ -835,12 +1044,14 @@ mod tests {
     struct Fake {
         replies: VecDeque<Result<HttpReply, GitAuthError>>,
         calls: Vec<RequestKind>,
+        token: &'static str,
     }
     impl Fake {
         fn new(replies: impl IntoIterator<Item = Result<HttpReply, GitAuthError>>) -> Self {
             Self {
                 replies: replies.into_iter().collect(),
                 calls: vec![],
+                token: TOKEN,
             }
         }
     }
@@ -859,7 +1070,7 @@ mod tests {
             let raw = base64::engine::general_purpose::STANDARD
                 .decode(request.authorization.strip_prefix("Basic ").unwrap())
                 .unwrap();
-            assert!(raw == format!("{USER}:{TOKEN}").as_bytes());
+            assert!(raw == format!("{USER}:{}", self.token).as_bytes());
             assert!(!request.url().contains(TOKEN));
             match request.kind {
                 RequestKind::Advertisement => assert!(request.body.is_empty()),
@@ -1214,6 +1425,138 @@ mod tests {
             assert!(fetch_with_transport(fetch_grant(), &mut fake).is_err());
             assert_eq!(fake.calls, [RequestKind::Advertisement]);
         }
+    }
+
+    fn selected_note() -> (String, String) {
+        let request = prepare_shallow_branch_fetch(AD, "main").unwrap();
+        let envelope = verify_fetch_envelope(&request, RESPONSE).unwrap();
+        let pack = decode_fetch_pack(&request, &envelope).unwrap();
+        let snapshot = validate_wanted_tree(&pack).unwrap();
+        (
+            snapshot.markdown()[0].object_id().into(),
+            snapshot.root_tree_id().into(),
+        )
+    }
+    fn note_selection(blob: &str) -> GitNoteSelection<'_> {
+        GitNoteSelection {
+            owner: OWNER,
+            repo: REPO,
+            branch: "main",
+            commit_id: tip(),
+            path: "Note.md",
+            blob_id: blob,
+        }
+    }
+    fn note_fake() -> Fake {
+        Fake::new([
+            Ok(reply(RequestKind::Advertisement, AD)),
+            Ok(reply(RequestKind::ShallowPack, RESPONSE)),
+        ])
+    }
+    #[test]
+    fn exact_authenticated_note_review_is_immutable_and_domain_separated() {
+        let (blob, root) = selected_note();
+        let selection = note_selection(&blob);
+        let grant = authorize_github_note_fetch(selection, credentials()).unwrap();
+        let mut fake = note_fake();
+        let review = fetch_note_with_transport(grant, &mut fake).unwrap();
+        assert_eq!(review.owner(), OWNER);
+        assert_eq!(review.repo(), REPO);
+        assert_eq!(review.branch(), "main");
+        assert_eq!(review.commit_id(), tip());
+        assert_eq!(review.path(), "Note.md");
+        assert_eq!(review.blob_id(), blob);
+        assert_eq!(review.root_tree_id(), root);
+        assert_eq!(review.body(), "fixture current note\n");
+        assert_eq!(review.display_body(), review.body());
+        assert_eq!(review.byte_count(), review.body().len());
+        let digest = review.digest().to_owned();
+        let request = prepare_shallow_branch_fetch(AD, "main").unwrap();
+        let envelope = verify_fetch_envelope(&request, RESPONSE).unwrap();
+        let pack = decode_fetch_pack(&request, &envelope).unwrap();
+        let local = crate::git_note_review::GitNoteReview::prepare(&pack, selection).unwrap();
+        assert_ne!(local.digest(), digest);
+        assert_eq!(review.confirm(&digest).unwrap().digest(), digest);
+        assert_eq!(
+            fake.calls,
+            [RequestKind::Advertisement, RequestKind::ShallowPack]
+        );
+        let grant = authorize_github_note_fetch(selection, credentials()).unwrap();
+        let review = fetch_note_with_transport(grant, &mut note_fake()).unwrap();
+        assert_eq!(
+            review.confirm("wrong").err(),
+            Some(GitAuthError::ReviewMismatch)
+        );
+    }
+    #[test]
+    fn authenticated_note_wrong_blob_path_and_stale_tip_fail_closed() {
+        let (blob, _) = selected_note();
+        for selection in [
+            GitNoteSelection {
+                blob_id: OTHER,
+                ..note_selection(&blob)
+            },
+            GitNoteSelection {
+                path: "note.md",
+                ..note_selection(&blob)
+            },
+        ] {
+            let grant = authorize_github_note_fetch(selection, credentials()).unwrap();
+            let mut fake = note_fake();
+            assert_eq!(
+                fetch_note_with_transport(grant, &mut fake).err(),
+                Some(GitAuthError::InvalidNote)
+            );
+            assert_eq!(
+                fake.calls,
+                [RequestKind::Advertisement, RequestKind::ShallowPack]
+            );
+        }
+        let grant = authorize_github_note_fetch(
+            GitNoteSelection {
+                commit_id: OTHER,
+                ..note_selection(&blob)
+            },
+            credentials(),
+        )
+        .unwrap();
+        let mut fake = Fake::new([Ok(reply(RequestKind::Advertisement, AD))]);
+        assert_eq!(
+            fetch_note_with_transport(grant, &mut fake).err(),
+            Some(GitAuthError::StaleReviewedTip)
+        );
+        assert_eq!(fake.calls, [RequestKind::Advertisement]);
+        for path in ["../Note.md", "ghp_fixture.md"] {
+            assert!(
+                authorize_github_note_fetch(
+                    GitNoteSelection {
+                        path,
+                        ..note_selection(&blob)
+                    },
+                    credentials()
+                )
+                .is_err()
+            );
+        }
+    }
+    #[test]
+    fn decoded_selected_body_credential_echo_is_rejected_even_when_wire_is_clean() {
+        let (blob, _) = selected_note();
+        let token = "current";
+        assert!(!contains_secret(RESPONSE, token.as_bytes()));
+        assert!(!contains_secret(AD, token.as_bytes()));
+        let credentials = GitReadCredentials::new(USER, token.into()).unwrap();
+        let grant = authorize_github_note_fetch(note_selection(&blob), credentials).unwrap();
+        let mut fake = note_fake();
+        fake.token = token;
+        assert_eq!(
+            fetch_note_with_transport(grant, &mut fake).err(),
+            Some(GitAuthError::UnsafeResponse)
+        );
+        assert_eq!(
+            fake.calls,
+            [RequestKind::Advertisement, RequestKind::ShallowPack]
+        );
     }
 
     #[test]

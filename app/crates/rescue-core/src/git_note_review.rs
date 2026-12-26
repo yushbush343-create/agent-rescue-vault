@@ -103,6 +103,42 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
+pub(crate) fn validate_note_body(bytes: &[u8]) -> io::Result<&str> {
+    if bytes.is_empty() || bytes.len() > MAX_NOTE_BYTES {
+        return Err(invalid("selected Git Markdown body exceeds allowed size"));
+    }
+    let body = std::str::from_utf8(bytes)
+        .map_err(|_| invalid("selected Git Markdown body is not UTF-8"))?;
+    if body.trim_start_matches('\u{feff}').trim().is_empty()
+        || body
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+    {
+        return Err(invalid("selected Git Markdown body is invalid"));
+    }
+    Ok(body)
+}
+
+pub(crate) fn display_note_body(body: &str) -> String {
+    let mut display = String::with_capacity(body.len());
+    for c in body.chars() {
+        if c == '\\' {
+            display.push_str("\\\\");
+        } else if c != '\n'
+            && (c.is_control()
+                || matches!(c,
+                '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' |
+                '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' |
+                '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}'))
+        {
+            write!(&mut display, "\\u{{{:x}}}", c as u32).expect("writing to String cannot fail");
+        } else {
+            display.push(c);
+        }
+    }
+    display
+}
+
 impl GitNoteReview {
     /// Construct a local snapshot review. Caller-provided repository labels
     /// are not verified remote origin, even for a valid Git pack.
@@ -177,15 +213,7 @@ impl GitNoteReview {
                 "selected Git Markdown body size does not match candidate",
             ));
         }
-        let body = std::str::from_utf8(bytes)
-            .map_err(|_| invalid("selected Git Markdown body is not UTF-8"))?;
-        if body.trim_start_matches('\u{feff}').trim().is_empty()
-            || body
-                .chars()
-                .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
-        {
-            return Err(invalid("selected Git Markdown body is invalid"));
-        }
+        let body = validate_note_body(bytes)?;
         let source = GitNoteSource {
             origin,
             owner: selection.owner.to_owned(),
@@ -226,24 +254,7 @@ impl GitNoteReview {
     /// characters as \u{hex}. Keep the raw body unchanged in the digest and
     /// any approved artifact. Paginate this entire view without truncation.
     pub fn display_body(&self) -> String {
-        let mut display = String::with_capacity(self.0.body.len());
-        for c in self.0.body.chars() {
-            if c == '\\' {
-                display.push_str("\\\\");
-            } else if c != '\n'
-                && (c.is_control()
-                    || matches!(c,
-                '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' |
-                '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' |
-                '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}'))
-            {
-                write!(&mut display, "\\u{{{:x}}}", c as u32)
-                    .expect("writing to String cannot fail");
-            } else {
-                display.push(c);
-            }
-        }
-        display
+        display_note_body(&self.0.body)
     }
 
     /// Consume the ephemeral review and revalidate against the current,

@@ -93,3 +93,20 @@ framing, unsupported object format and network failure are all unavailable.
 A matching new tip is not evidence of who updated it, and an old or missing
 tip does not authorize another write. No real credential or remote request was
 used in the mock tests.
+
+### Exact authenticated selected-note read (no import)
+
+`authorize_github_note_fetch` binds caller-reviewed repository, branch, SHA-1
+tip, Markdown path and blob ID to ephemeral read credentials. The consuming
+`fetch_authenticated_git_note` operation checks the fresh exact tip through
+upload-pack discovery and bounded depth-one retrieval, confirms the path/blob
+in its verified wanted tree and extracts only the selected blob. It rejects
+invalid UTF-8, unsupported body controls, blank/oversized content, and even a
+short current-token echo in decompressed selected bytes. The separate sealed
+`AuthenticatedGitNoteReview` retains exact immutable body/identity and a
+domain-separated digest. Display the whole escaped plain-text preview; only an
+explicit exact digest confirmation creates an `ApprovedAuthenticatedGitNote`.
+Neither type converts to public/local origin or authorizes import, persistence,
+write or automatic network action. The review is not proof of private-repo
+status or provider permission enforcement. Tests use genuine local Git bytes
+with a fake HTTP adapter and no live credential/network usage.
