@@ -533,3 +533,12 @@ guards. Historical exact-note comparisons and local review receipts do not
 claim live vault identity. Scoped credentials remain unwired to actual account
 requests. Offline exact one-note replacement drafts generate canonical Git
 objects verified by real temporary Git; no transport or write takes place.
+
+### QA27 wave 3
+416 integrated Rust tests and 499 JVM policy checks, no failures. Actual
+temporary Git bare-repository rehearsal applied exactly one note update and
+rejected a stale lease. Native scoped comparison review produces only local
+receipts; separate offline write plan and pack encoding have no network
+authority. Scoped replacement draft, native credential registry and guarded
+Java inputs are prepared. Real authenticated reads/writes, physical device
+verification, live original vault status and cross-agent delivery remain open.

@@ -236,3 +236,20 @@ manifest identity passed. Debug preview only; no device/runtime claim.
   plan is inert: no actual receive-pack, remote update, or source write.
 - Intermediate QA27 preview built and signed using its isolated package and
   fresh preview key, preserving QA26. Device testing remains open.
+
+## QA27 integrated wave 3
+- 416 locked workspace Rust tests passed, zero failures/ignored; formatting
+  and strict host Clippy passed. Android auth-feature ARM64 Clippy passed
+  for the standalone credential-read registry; 499 JVM cases and API35
+  bridge compile passed for the integrated Java widget preparation.
+- Exact local per-note comparison plan review and durable metadata-only
+  receipt are available in the native controller. Separately, reviewed
+  one-note replacement draft is bound to persisted project/vault scope
+  and exact Git snapshot plus selected bytes; no persistent payload.
+- Real temporary Git receive-pack accepted the exact one-ref, one-note
+  update generated from bounded SHA-1 PACK v2; an independently advanced
+  sibling branch then refused a stale old-OID update. No actual user repo
+  write, network mutation or credentials. Report status alone is not
+  independent proof of a real remote ref.
+- Native one-shot auth registry and guarded credential fields are prepared
+  but not yet connected to UI/network at this checkpoint. No live auth.
