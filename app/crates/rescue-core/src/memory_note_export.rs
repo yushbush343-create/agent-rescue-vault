@@ -1,4 +1,5 @@
-//! Local, one-shot review of a single private note's exact Markdown body.
+//! Local, one-shot review of a single private copy's exact Markdown body.
+//! This is a new user-selected copy, never an edit to the original source.
 //! No source access, destination selection, transmission, or file writing.
 //! Platform code needs separate explicit authorization to write or share bytes.
 use crate::{
@@ -48,6 +49,12 @@ pub fn review_private_note_export(
 impl PrivateNoteExportReview {
     pub fn note_id(&self) -> u64 {
         self.note.id
+    }
+    /// Safe generic filename suggestion, never the original source label,
+    /// title, provider path, or destination. The picker remains authoritative
+    /// and the user can choose another name.
+    pub fn suggested_filename(&self) -> String {
+        copy_filename(self.note.id)
     }
     pub fn body(&self) -> &str {
         &self.note.body
@@ -114,6 +121,11 @@ impl ApprovedPrivateNoteExport {
     pub fn note_id(&self) -> u64 {
         self.note_id
     }
+    /// Same generic user-copy filename suggestion as the preview; no original
+    /// source document is opened or modified by this artifact.
+    pub fn suggested_filename(&self) -> String {
+        copy_filename(self.note_id)
+    }
     pub fn body(&self) -> &str {
         &self.body
     }
@@ -123,4 +135,8 @@ impl ApprovedPrivateNoteExport {
     pub fn digest(&self) -> &str {
         &self.digest
     }
+}
+
+fn copy_filename(note_id: u64) -> String {
+    format!("note-{note_id}.md")
 }

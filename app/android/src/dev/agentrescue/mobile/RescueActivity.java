@@ -69,8 +69,7 @@ public final class RescueActivity extends Activity {
     private native void nativeResume(long session);
     private native String nativeApprovedMarkdown(long session);
     private native void nativeExportResult(long session,int status);
-    private static final int MARKDOWN_REQUEST=17306;
-    private static final int MAX_MARKDOWN_BYTES=8192;
+    private final MarkdownExportPolicy markdownExport=new MarkdownExportPolicy();
     private boolean exportPicking,exportWriting;
     private void reportExport(long owner,int status) {
         if(owner!=0 && session==owner && !isDestroyed()) nativeExportResult(owner,status);
@@ -78,11 +77,12 @@ public final class RescueActivity extends Activity {
     private void beginMarkdownExport(String filename) {
         if(exportPicking||exportWriting||importPicking||importReading||session==0)return;
         final long owner=session;
-        if(networkWorkPending()){
+        if(networkWorkPending()||MarkdownExportPolicy.writeBusy()){
             new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){reportExport(owner,2);}});
             return;
         }
-        if(!"agent-rescue-history.md".equals(filename)){
+        MarkdownExportPolicy.Ticket ticket=markdownExport.begin(owner,filename);
+        if(ticket==null){
             new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){reportExport(owner,2);}});
             return;
         }
@@ -90,46 +90,83 @@ public final class RescueActivity extends Activity {
         save.addCategory(Intent.CATEGORY_OPENABLE);
         save.setType("text/markdown");
         save.putExtra(Intent.EXTRA_TITLE,filename);
+        save.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
         exportPicking=true;
-        try { startActivityForResult(save,MARKDOWN_REQUEST); }
+        try { startActivityForResult(save,ticket.request); }
         catch(RuntimeException unavailable) {
-            exportPicking=false;
-            new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){reportExport(owner,2);}});
+            new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){finishMarkdownExport(ticket,2);}});
         }
     }
     @Override protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data);
+        if(MarkdownExportPolicy.isExportRequest(request)){writeMarkdownResult(request,result,data);return;}
         if(VaultImportGate.isVaultRequest(request)){readVaultSourceResult(request,result,data);return;}
         if(request==IMPORT_MARKDOWN_REQUEST){if(!importGit&&!vaultImport.busy())readMarkdownResult(result,data);return;}
         if(request==IMPORT_GIT_INDEX_REQUEST){if(importGit&&!vaultImport.busy())readGitIndexResult(result,data);return;}
-        if(request!=MARKDOWN_REQUEST||!exportPicking)return;
+    }
+    private void writeMarkdownResult(int request,int status,Intent data){
+        MarkdownExportPolicy.Ticket ticket=markdownExport.claimPicker(session,request);
+        if(ticket==null)return;
         exportPicking=false;
-        final long owner=session;
-        if(owner==0||isDestroyed())return;
-        if(result!=RESULT_OK){reportExport(owner,0);return;}
+        if(status!=RESULT_OK){finishMarkdownExport(ticket,status==RESULT_CANCELED?0:2);return;}
         final Uri uri=data==null?null:data.getData();
-        if(uri==null||!"content".equals(uri.getScheme())){reportExport(owner,2);return;}
-        final String approved;
-        try { approved=nativeApprovedMarkdown(owner); }
-        catch(RuntimeException invalid) { reportExport(owner,2);return; }
-        if(approved==null){reportExport(owner,3);return;}
-        if(approved.length()>MAX_MARKDOWN_BYTES){reportExport(owner,2);return;}
-        final byte[] bytes=approved.getBytes(StandardCharsets.UTF_8);
-        if(bytes.length==0||bytes.length>MAX_MARKDOWN_BYTES){reportExport(owner,2);return;}
+        try{
+            if(uri==null||!"content".equals(uri.getScheme())||uri.getAuthority()==null||uri.getAuthority().isEmpty()
+                    ||(data.getFlags()&Intent.FLAG_GRANT_WRITE_URI_PERMISSION)==0
+                    ||checkUriPermission(uri,android.os.Process.myPid(),android.os.Process.myUid(),
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION)!=android.content.pm.PackageManager.PERMISSION_GRANTED
+                    ||(data.getClipData()!=null&&(data.getClipData().getItemCount()!=1
+                    ||!uri.equals(data.getClipData().getItemAt(0).getUri())))){
+                finishMarkdownExport(ticket,2);return;
+            }
+        }catch(RuntimeException invalid){finishMarkdownExport(ticket,2);return;}
+        if(!MarkdownExportPolicy.reserveWrite(ticket)){finishMarkdownExport(ticket,2);return;}
+        final byte[] bytes;
+        try {
+            // Rust revalidates the explicit review and current source before
+            // releasing the exact approved copy. Nothing is written otherwise.
+            String approved=nativeApprovedMarkdown(ticket.owner);
+            if(approved==null){
+                MarkdownExportPolicy.releaseWrite(ticket);finishMarkdownExport(ticket,3);return;
+            }
+            bytes=MarkdownExportPolicy.exactBytes(approved,ticket.cap);
+        } catch(java.io.IOException|RuntimeException invalid) {
+            MarkdownExportPolicy.releaseWrite(ticket);finishMarkdownExport(ticket,2);return;
+        }
         exportWriting=true;
-        final android.content.ContentResolver resolver=getApplicationContext().getContentResolver();
-        try { new Thread(new Runnable(){public void run(){
-            try(OutputStream out=resolver.openOutputStream(uri,"wt")) {
+        try{
+            launchMarkdownWriter(new WeakReference<>(this),getApplicationContext().getContentResolver(),ticket,uri,bytes);
+        }catch(RuntimeException unavailable){
+            MarkdownExportPolicy.releaseWrite(ticket);finishMarkdownExport(ticket,2);
+        }
+    }
+    private static void launchMarkdownWriter(WeakReference<RescueActivity> activity,
+            android.content.ContentResolver resolver,MarkdownExportPolicy.Ticket ticket,Uri uri,byte[] bytes){
+        new Thread(new Runnable(){public void run(){
+            boolean success=false;
+            try(OutputStream out=resolver.openOutputStream(uri,"wt")){
                 if(out==null)throw new java.io.IOException("Document unavailable");
                 out.write(bytes);
                 out.flush();
-            } catch(java.io.IOException|RuntimeException failed) {
-                new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){exportWriting=false;reportExport(owner,2);}});
-                return;
+                success=true;
+            }catch(java.io.IOException|RuntimeException failed){
+                // Failure, including close failure, may leave an empty or partial file.
+                success=false;
+            }finally{
+                MarkdownExportPolicy.releaseWrite(ticket);
             }
-            new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){exportWriting=false;reportExport(owner,1);}});
-        }},"agent-rescue-export").start(); }
-        catch(RuntimeException unavailable) { exportWriting=false; reportExport(owner,2); }
+            final int checked=success?1:2;
+            new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
+                RescueActivity live=activity.get();
+                if(live!=null)live.finishMarkdownExport(ticket,checked);
+            }});
+        }},"agent-rescue-export").start();
+    }
+    private void finishMarkdownExport(MarkdownExportPolicy.Ticket ticket,int status){
+        if(!markdownExport.isCurrent(ticket))return;
+        boolean deliver=markdownExport.complete(ticket,session);
+        exportPicking=false;exportWriting=false;
+        if(deliver)reportExport(ticket.owner,status);
     }
     private native void nativeImportedMarkdown(long session,String text,int status);
     private static final int IMPORT_MARKDOWN_REQUEST=17307;
@@ -144,7 +181,7 @@ public final class RescueActivity extends Activity {
     private void beginGitIndexImport(){
         if(session==0)return;
         final long owner=session;
-        if(importPicking||importReading||exportPicking||exportWriting||networkWorkPending()){
+        if(importPicking||importReading||exportPicking||exportWriting||networkWorkPending()||MarkdownExportPolicy.writeBusy()){
             new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){reportGitIndex(owner,new byte[0],2);}});
             return;
         }
@@ -200,7 +237,7 @@ public final class RescueActivity extends Activity {
     private void beginMarkdownImport(){
         if(session==0)return;
         final long owner=session;
-        if(importPicking||importReading||exportPicking||exportWriting||networkWorkPending()){
+        if(importPicking||importReading||exportPicking||exportWriting||networkWorkPending()||MarkdownExportPolicy.writeBusy()){
             new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){reportImport(owner,"",2);}});
             return;
         }
@@ -272,7 +309,7 @@ public final class RescueActivity extends Activity {
         if(owner==0||isDestroyed())return;
         final Object attempt=vaultImport.newAttempt();
         if(importPicking||importReading||exportPicking||exportWriting||vaultImport.busy()
-                ||vaultWorkerBusy.get()||networkWorkPending()) {
+                ||vaultWorkerBusy.get()||networkWorkPending()||MarkdownExportPolicy.writeBusy()) {
             postVaultLaunchFailure(owner,attempt);
             return;
         }
@@ -424,7 +461,7 @@ public final class RescueActivity extends Activity {
     }
     private boolean storageWorkPending(){
         return importPicking||importReading||exportPicking||exportWriting
-                ||vaultImport.busy()||vaultWorkerBusy.get();
+                ||vaultImport.busy()||vaultWorkerBusy.get()||MarkdownExportPolicy.writeBusy();
     }
     private void reportRemote(long owner,byte[] data){
         if(owner!=0&&session==owner&&!isDestroyed())nativePublicRemoteResult(owner,data);
@@ -613,7 +650,10 @@ public final class RescueActivity extends Activity {
         super.onCreate(state);
         if(Build.VERSION.SDK_INT>=30)getWindow().setDecorFitsSystemWindows(false);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-        if(state!=null)vaultImport.restoreNextRequest(state.getInt("vault_next_request",vaultImport.nextRequest()));
+        if(state!=null){
+            vaultImport.restoreNextRequest(state.getInt("vault_next_request",vaultImport.nextRequest()));
+            markdownExport.restoreNextRequest(state.getInt("markdown_export_next_request",markdownExport.nextRequest()));
+        }
         session = nativeCreate(getFilesDir().getAbsolutePath(), systemDark());
         if(state!=null&&state.getBoolean("vault_source_pending"))Toast.makeText(this,"Previous vault source selection interrupted. No result retained.",Toast.LENGTH_LONG).show();
         if(state!=null&&state.getBoolean("git_read_pending"))Toast.makeText(this,"Previous Git snapshot inspection interrupted. No result retained.",Toast.LENGTH_LONG).show();
@@ -646,7 +686,8 @@ public final class RescueActivity extends Activity {
     @Override public void onPause(){resetMotion(content);resetMotion(feedbackTarget);super.onPause();}
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
-        state.putBoolean("markdown_export_pending",exportPicking||exportWriting);
+        state.putBoolean("markdown_export_pending",markdownExport.busy());
+        state.putInt("markdown_export_next_request",markdownExport.nextRequest());
         state.putBoolean("markdown_import_pending",!vaultImport.busy()&&((importPicking&&!importGit)||(importReading&&!gitReading)));
         state.putBoolean("git_read_pending",(importPicking&&importGit)||gitReading);
         state.putBoolean("remote_check_pending",remoteChecking);
@@ -656,6 +697,7 @@ public final class RescueActivity extends Activity {
         state.putInt("vault_next_request",vaultImport.nextRequest());
     }
     @Override public void onDestroy() {
+        markdownExport.destroy();
         discardPublicNoteFetch();
         discardPublicTreeFetch();
         cancelVaultSourceImport();

@@ -478,3 +478,38 @@ Six specialists integrated after QA24 remote main 913835a.
   host fmt/Clippy passed. Wave5 ARM64 Clippy passed. Actual Android runtime
   still not observed. Native authenticated push/sync and real agent providers
   remain out of scope of this verified preview.
+
+## QA26 — seven-wave swarm completed
+Six specialists worked in seven sequential integrated waves (42 specialist-
+wave assignments), plus integration and verification. All seven checkpoints
+were tested before local commit. This is progress within Phase 4, not phase
+completion.
+
+- Deterministic comparison summary, case/eligibility transitions, concealed
+  historical/skipped object checks, offline paired-shallow-snapshot CLI.
+- Explicit private-note export UI: exact paged review, full page visit gate,
+  generic note-ID filename, fresh byte/identity/metadata revalidation at write
+  approval, transient user-selected new SAF document only. Hardened export
+  request tickets, stale callback suppression, single content URI and write
+  grant, strict UTF-8, 64 KiB private-note/8 KiB history limits. No automatic
+  source or vault write, and physical provider output parity is unverified.
+- Native project-linked private reconciliation: three distinct explicit
+  Base/Local/Remote-labelled copies of the same path, caller-selected vault
+  label, read-only classification and fresh recheck; no inferred absence,
+  source ancestry, merge or synchronization.
+- Final independent review includes real Git fixtures, scope/eligibility
+  boundaries, exact UTF-8 export, stale root/DB/provenance, forged origin,
+  cancellation, and no private body or credentials in metadata receipts.
+- Integrated 345 Rust test entries (including three compile-fail doc tests),
+  zero failures/skips; 305 JVM policy cases across six repeatable harnesses,
+  Android Java API35 compilation, host Clippy and formatting passed.
+- Live public GitHub proofs in this batch: full 729 and shallow 97 decoded
+  objects, identical verified selected tree (95 entries, 20 Markdown paths),
+  exact reviewed Roadmap.md 6940-byte blob. No authenticated Git push from the
+  app, no native checkout/automatic merge, no actual provider delivery or
+  physical Tecno Android runtime verified.
+- QA26 signed ARM64 preview package dev.agentrescue.mobile.qa25, 26/0.1.25.
+  Same certificate as the QA25 wave3 APK; install over QA25, no uninstall.
+  SHA256 a6e8505607cbde837a48376589e9d969865ab3697491e6b65200692083ad1086.
+  ARM64 Clippy, JNI symbol inventory, ELF 16 KiB alignment, ZIP alignment and
+  CRC checks, and v2/v3 APK signatures passed. Debuggable preview only.

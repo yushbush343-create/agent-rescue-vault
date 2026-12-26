@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Host-only Android bridge compile and JVM policy regression tests.
+# Requires a caller-provided API 35 android.jar and a JDK; no signing key,
+# device, emulator, network request or APK generation.
+set -euo pipefail
+umask 077
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ $# != 1 || ! -f "$1" || ! -r "$1" ]]; then
+    echo "Usage: $0 /path/to/android-35/android.jar" >&2
+    exit 64
+fi
+ANDROID_JAR="$(realpath "$1")"
+SDK_PROPERTIES="$(dirname "$ANDROID_JAR")/source.properties"
+if [[ -f "$SDK_PROPERTIES" ]] && ! grep -Eq '^AndroidVersion.ApiLevel=35[[:space:]]*$' "$SDK_PROPERTIES"; then
+    echo "Expected Android API 35 platform." >&2
+    exit 65
+fi
+command -v java >/dev/null
+if command -v javac >/dev/null; then
+    JAVAC=(javac)
+else
+    JAVAC=(java -m jdk.compiler/com.sun.tools.javac.Main)
+fi
+STAGE="$(mktemp -d "${TMPDIR:-/tmp}/agent-rescue-policy.XXXXXX")"
+trap 'rm -rf -- "$STAGE"' EXIT
+mkdir -p "$STAGE/bridge" "$STAGE/tests"
+
+mapfile -d '' JAVA_SOURCES < <(find "$HERE/src" -type f -name '*.java' -print0 | sort -z)
+(("${#JAVA_SOURCES[@]}" > 0))
+# Compile the actual Android Activity and supporting classes against SDK stubs,
+# using the same Java source/target level as build-apk.sh.
+"${JAVAC[@]}" -encoding UTF-8 -source 8 -target 8 -bootclasspath "$ANDROID_JAR" \
+    -d "$STAGE/bridge" "${JAVA_SOURCES[@]}"
+test -f "$STAGE/bridge/dev/agentrescue/mobile/RescueActivity.class"
+echo "Android Java bridge compiled against supplied SDK jar (API 35 expected)."
+
+# Explicit inventory keeps omitted or renamed tests from silently disappearing.
+# Minimum case counts are an additional regression guard; adding cases is fine.
+HARNESS=(LayoutPolicyTest MotionPolicyTest PublicTreeGateTest VaultImportGateTest VaultTreePolicyTest MarkdownExportPolicyTest)
+MINIMUM=(90 36 46 39 44 47)
+SOURCES=()
+for name in "${HARNESS[@]}"; do
+    test -f "$HERE/tests/$name.java"
+    SOURCES+=("$HERE/tests/$name.java")
+done
+mapfile -d '' DISCOVERED < <(find "$HERE/tests" -type f -name '*Test.java' -print0)
+if (("${#DISCOVERED[@]}" != "${#HARNESS[@]}")); then
+    echo "Android policy harness inventory changed; update the runner." >&2
+    exit 65
+fi
+# Use the host JVM's real java.* APIs; android.jar is only a classpath
+# dependency for the nested, Android-independent bridge policy tests.
+"${JAVAC[@]}" -encoding UTF-8 -cp "$STAGE/bridge:$ANDROID_JAR" \
+    -d "$STAGE/tests" "${SOURCES[@]}"
+
+total=0
+for i in "${!HARNESS[@]}"; do
+    name="${HARNESS[$i]}"
+    output="$(java -cp "$STAGE/tests:$STAGE/bridge:$ANDROID_JAR" "dev.agentrescue.mobile.$name")"
+    printf '%s\n' "$output"
+    # Each harness reports one positive count, and failures propagate from Java.
+    if [[ ! "$output" =~ ^[^$'\n']*:[[:space:]]([1-9][0-9]*)[[:space:]]cases[[:space:]]passed$ ]]; then
+        echo "Missing or invalid case count: $name" >&2
+        exit 65
+    fi
+    count="${BASH_REMATCH[1]}"
+    if ((count < MINIMUM[i])); then
+        echo "Unexpected case count: $name" >&2
+        exit 65
+    fi
+    total=$((total+count))
+done
+printf 'Android host policy total: %d cases across %d harnesses; device verification pending.\n' "$total" "${#HARNESS[@]}"

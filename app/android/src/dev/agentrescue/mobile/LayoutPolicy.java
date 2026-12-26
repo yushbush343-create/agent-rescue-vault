@@ -31,7 +31,8 @@ final class LayoutPolicy {
             case "Review downloaded Git note": case "Git note review approved": case "Git note import result":
             case "Import with path label": case "Imported notes": case "Read note":
             case "Note relationships": case "Compare copies": case "Choose comparison":
-            case "Remove copy": case "Review Markdown":
+            case "Remove copy": case "Review Markdown": case "Review private note export":
+            case "Reconciliation label": case "Choose reconciliation copies": case "Local reconciliation result":
                 return true;
             default:return false;
         }
@@ -40,7 +41,7 @@ final class LayoutPolicy {
         return sameMountedRoot&&attached&&drawn&&!secureWindow(title);
     }
     static boolean exactPrivateInput(String title) {
-        return "Vault source path".equals(title)||"Import with path label".equals(title);
+        return "Vault source path".equals(title)||"Import with path label".equals(title)||"Reconciliation label".equals(title);
     }
     static boolean preserveInputDraft(boolean lifecycleRefresh,boolean sameDestination,String title) {
         // Preserve only an in-memory draft across a configuration/resume redraw;
@@ -50,7 +51,7 @@ final class LayoutPolicy {
     static boolean pagedReview(String title) {
         return "Review exact context".equals(title)||"Review vault source".equals(title)
                 ||"Review downloaded Git note".equals(title)||"Read note".equals(title)
-                ||"Context preparation history".equals(title);
+                ||"Context preparation history".equals(title)||"Review private note export".equals(title);
     }
     static boolean reviewPageButton(String screen,String button) {
         if("Review exact context".equals(screen)||"Review vault source".equals(screen))
@@ -61,6 +62,8 @@ final class LayoutPolicy {
             return "Next text page".equals(button)||"Previous text page".equals(button);
         if("Context preparation history".equals(screen))
             return "Next receipts".equals(button)||"Previous receipts".equals(button);
+        if("Review private note export".equals(screen))
+            return "Next export page".equals(button)||"Previous export page".equals(button);
         return false;
     }
     static boolean reviewPageAnchor(String screen,String text,int role) {
@@ -73,6 +76,8 @@ final class LayoutPolicy {
             return role==1&&text.matches("Copy [1-9][0-9]* · Page [1-9][0-9]* of [1-9][0-9]*");
         if("Context preparation history".equals(screen))
             return role==1&&text.matches("Page [1-9][0-9]* of [1-9][0-9]*");
+        if("Review private note export".equals(screen))
+            return role==2&&text.matches("Review page [1-9][0-9]* of [1-9][0-9]*");
         return false;
     }
     static boolean jumpReviewPage(boolean pageAction,boolean sameDestination,String oldScreen,String newScreen) {

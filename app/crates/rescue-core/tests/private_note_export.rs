@@ -78,3 +78,44 @@ fn export_preview_honors_body_byte_limit_and_missing_notes() {
     );
     assert!(review_private_note_export(&lib, 999).is_err());
 }
+
+#[test]
+fn suggested_filename_is_generic_safe_and_stable_not_original_source_path_or_title() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = MemoryLibrary::new(dir.path());
+    let id = lib
+        .import_at_path(
+            b"# Title with / and .. and sensitive data",
+            Some("Private/Original file.md"),
+        )
+        .unwrap()
+        .0;
+    let preview = review_private_note_export(&lib, id).unwrap();
+    assert_eq!(preview.suggested_filename(), format!("note-{id}.md"));
+    let digest = preview.digest().to_owned();
+    let approved = preview.confirm(&lib, id, &digest).unwrap();
+    assert_eq!(approved.suggested_filename(), format!("note-{id}.md"));
+    assert_eq!(approved.body(), "# Title with / and .. and sensitive data");
+}
+
+#[cfg(unix)]
+#[test]
+fn same_path_replaced_library_directory_cannot_reuse_old_review() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("library");
+    let previous = parent.path().join("previous");
+    fs::create_dir(&root).unwrap();
+    let lib = MemoryLibrary::new(&root);
+    let id = lib.import(b"same exact note").unwrap().0;
+    let preview = review_private_note_export(&lib, id).unwrap();
+    let digest = preview.digest().to_owned();
+    fs::rename(&root, &previous).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::copy(
+        previous.join(".memory-library.json"),
+        root.join(".memory-library.json"),
+    )
+    .unwrap();
+    assert_eq!(lib.get(id).unwrap().body, "same exact note");
+    assert!(preview.confirm(&lib, id, &digest).is_err());
+}

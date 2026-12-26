@@ -2,7 +2,7 @@ use rescue_core::memory_export::{render_task_history, write_new_markdown};
 use rescue_core::{Project, TaskState, database::DatabaseStore as Store};
 use std::path::{Path, PathBuf};
 fn usage() -> &'static str {
-    "usage: rescue-cli <store-dir> <projects | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | check-public-remote OWNER REPO | inspect-public-pack OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-tree-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-shallow-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-shallow-tree-response ADVERTISEMENT_FILE RESPONSE_FILE BRANCH REVIEWED_SHA1 | inspect-public-note OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | inspect-pack-shallow-note-response ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | reconcile-note VAULT_ID NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE> (each reconciliation SOURCE: absent or file:PATH; Unix only)"
+    "usage: rescue-cli <store-dir> <projects | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | check-public-remote OWNER REPO | inspect-public-pack OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-tree-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-shallow-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-shallow-tree-response ADVERTISEMENT_FILE RESPONSE_FILE BRANCH REVIEWED_SHA1 | inspect-public-note OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | inspect-pack-shallow-note-response ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | compare-pack-shallow-snapshots OWNER REPO BRANCH BEFORE_AD BEFORE_RESPONSE BEFORE_SHA1 AFTER_AD AFTER_RESPONSE AFTER_SHA1 | reconcile-note VAULT_ID NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE> (each reconciliation SOURCE: absent or file:PATH; Unix only)"
 }
 /// Read only a caller-selected regular snapshot. Missing or inaccessible
 /// files are errors, never evidence of a deleted note. The input is not
@@ -149,6 +149,89 @@ fn print_note_metadata(candidate: &rescue_core::git_public_snapshot::PublicGitNo
     println!("Review digest: {}", review.digest());
 }
 
+/// Read one explicitly selected offline depth-one pair and bind it as local
+/// snapshot evidence only. Labels are never converted to remote attestation.
+fn local_shallow_snapshot(
+    ad_file: &str,
+    response_file: &str,
+    owner: &str,
+    repo: &str,
+    branch: &str,
+    reviewed_oid: &str,
+) -> Result<rescue_core::git_public_snapshot::VerifiedPublicGitSnapshot, Box<dyn std::error::Error>>
+{
+    use rescue_core::{
+        git_fetch::{
+            MAX_PACK_BYTES, MAX_SHALLOW_RESPONSE_OVERHEAD, decode_fetch_pack,
+            prepare_shallow_branch_fetch, verify_fetch_envelope,
+        },
+        git_public_snapshot::VerifiedPublicGitSnapshot,
+        git_remote::MAX_ADVERTISEMENT_BYTES,
+    };
+    let ad = read_regular_snapshot(ad_file, MAX_ADVERTISEMENT_BYTES)?;
+    let request = prepare_shallow_branch_fetch(&ad, branch)?;
+    if request.object_id() != reviewed_oid {
+        return Err("selected branch tip changed; review the advertisement again".into());
+    }
+    let bytes = read_regular_snapshot(
+        response_file,
+        MAX_PACK_BYTES + MAX_SHALLOW_RESPONSE_OVERHEAD,
+    )?;
+    let pack = decode_fetch_pack(&request, &verify_fetch_envelope(&request, &bytes)?)?;
+    Ok(VerifiedPublicGitSnapshot::from_local_snapshot(
+        pack,
+        owner,
+        repo,
+        branch,
+        reviewed_oid,
+    )?)
+}
+
+fn print_snapshot_comparison(report: &rescue_core::git_snapshot_compare::GitSnapshotComparison) {
+    use rescue_core::git_snapshot_compare::GitNoteChangeKind::*;
+    const MAX_PREVIEW_PATHS: usize = 20;
+    println!(
+        "Read-only local Git snapshot comparison (caller labels, not remote attestation; no ancestry proof)"
+    );
+    println!("Origin: {:?}", report.origin());
+    println!("Source: {:?}/{:?}", report.owner(), report.repo());
+    println!("Branch: {:?}", report.branch());
+    println!("Before commit: {}", report.before_commit());
+    println!("After commit: {}", report.after_commit());
+    for kind in [
+        Added,
+        Modified,
+        Deleted,
+        Unchanged,
+        BecameEligible,
+        BecameIneligible,
+    ] {
+        println!("{kind:?}: {}", report.count(kind));
+    }
+    println!(
+        "Before skipped Markdown paths: {}",
+        report.before_skipped_count()
+    );
+    println!(
+        "After skipped Markdown paths: {}",
+        report.after_skipped_count()
+    );
+    println!("Comparison paths: {}", report.changes().len());
+    for change in report.changes().iter().take(MAX_PREVIEW_PATHS) {
+        println!(
+            "{:?}: {:?}; before eligible blob {}; after eligible blob {}",
+            change.path(),
+            change.kind(),
+            change.before_blob_id().unwrap_or("none"),
+            change.after_blob_id().unwrap_or("none"),
+        );
+    }
+    let remaining = report.changes().len().saturating_sub(MAX_PREVIEW_PATHS);
+    if remaining > 0 {
+        println!("{remaining} additional comparison paths not displayed");
+    }
+}
+
 fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let [root, command, rest @ ..] = args else {
         return Err(usage().into());
@@ -197,6 +280,36 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 "Read-only selected note snapshots (not live Git status or verified ancestry)"
             );
             println!("{:?}", result.kind());
+            return Ok(());
+        }
+        (
+            "compare-pack-shallow-snapshots",
+            [
+                owner,
+                repo,
+                branch,
+                before_ad,
+                before_response,
+                before_oid,
+                after_ad,
+                after_response,
+                after_oid,
+            ],
+        ) => {
+            let before = local_shallow_snapshot(
+                before_ad,
+                before_response,
+                owner,
+                repo,
+                branch,
+                before_oid,
+            )?;
+            let after =
+                local_shallow_snapshot(after_ad, after_response, owner, repo, branch, after_oid)?;
+            let report = rescue_core::git_snapshot_compare::compare_git_snapshots(
+                &before, &after, before_oid, after_oid,
+            )?;
+            print_snapshot_comparison(&report);
             return Ok(());
         }
         ("inspect-public-note", [owner, repo, branch, reviewed_oid, path, blob]) => {

@@ -99,3 +99,39 @@ packfiles, commits, local checkout or push. A failed request is not a status
 observation. Desktop uses system TLS verification, Android bundled WebPKI
 roots; Android network runtime still needs a device check. Ref parser
 supports smart HTTP v0 advertisement with SHA-1/SHA-256 and ASCII ref names.
+
+## QA25/26 Phase 4 preview workflows
+- Memory → Public Git remote: enter a public GitHub owner/repository, review
+  the advertised branch and exact SHA-1 tip, explicitly inspect its depth-one
+  verified selected tree, and choose one eligible Markdown path. Review the
+  entire exact note (inert escaped view) before saving a private copy. Source
+  provenance distinguishes a sealed anonymous shallow fetch from a locally
+  labelled Git snapshot. No automatic remote write, checkout, project link,
+  credential storage, history fetch fallback or synchronization.
+- Memory → imported notes: explicitly associate a private copy with a project.
+  Provider-relative folder selection is read-only and reviews an exact
+  point-in-time copy, not a live vault identity. Manual labels remain
+  distinguishable. Note bodies remain private on the device.
+- Project-linked three-copy native reconciliation explicitly selects Base/Local/Remote copies of the same relative path label and rechecks a read-only classification. Caller labels are not verified ancestry or live vault state.
+- A private note can be reviewed in full and exported as exact Markdown to an explicitly selected new SAF document using a generic suggested filename. The app revalidates the note before handing the approved bytes to the write worker; no automatic overwrite or source-vault write is intended. Device behavior remains unverified.
+- A selected unfinished assigned simulated task can review explicit project
+  notes and prepare a local context artifact. Only metadata preparation
+  history persists; no real agent receives the body.
+- CLI read-only smoke tests and tools:
+  `inspect-public-pack OWNER REPO BRANCH REVIEWED_SHA1`,
+  `inspect-public-shallow-tree OWNER REPO BRANCH REVIEWED_SHA1`,
+  `inspect-public-note OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1`.
+  Ref/pack/tree/note observations are bounded and do not prove live status
+  after the request. The note CLI emits reviewed metadata only.
+- `reconcile-note VAULT_LABEL NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE`
+  accepts explicit `absent` or `file:PATH` observations, compares exact bytes
+  without automatically resolving or writing. Caller labels are not verified
+  vault identity or common ancestry.
+- `compare-pack-shallow-snapshots OWNER REPO BRANCH BEFORE_AD BEFORE_RESPONSE BEFORE_SHA1 AFTER_AD AFTER_RESPONSE AFTER_SHA1`
+  compares two bounded, caller-labelled local pack snapshots; reports safe
+  path changes, including eligibility changes, without note body or writes.
+
+
+Native Android runtime on the target Tecno and actual authenticated GitSync
+push/pull with the user's vault remain unverified. See
+[device acceptance checklist](docs/PHASE4-DEVICE-ACCEPTANCE.md).

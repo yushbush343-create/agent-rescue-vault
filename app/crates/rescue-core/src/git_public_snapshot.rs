@@ -264,3 +264,47 @@ pub fn fetch_public_git_note(
     validate_note_identity(path, blob_id)?;
     Ok(fetch_public_git_snapshot(owner, repo, branch, oid)?.select_note(path, blob_id)?)
 }
+
+#[cfg(test)]
+mod comparison_origin_tests {
+    use super::*;
+    use crate::{
+        git_fetch::{decode_fetch_pack, prepare_shallow_branch_fetch, verify_fetch_envelope},
+        git_snapshot_compare::compare_git_snapshots,
+    };
+
+    #[test]
+    fn identical_local_labels_and_commit_do_not_override_origin_mismatch() {
+        fn fixture() -> DecodedPack {
+            let ad = include_bytes!("../tests/fixtures/upload-pack/shallow-advertisement.bin");
+            let response = include_bytes!("../tests/fixtures/upload-pack/shallow-response.bin");
+            let request = prepare_shallow_branch_fetch(ad, "main").unwrap();
+            let envelope = verify_fetch_envelope(&request, response).unwrap();
+            decode_fetch_pack(&request, &envelope).unwrap()
+        }
+        let pack = fixture();
+        let oid = pack.wanted_commit().to_owned();
+        let local = VerifiedPublicGitSnapshot::from_local_snapshot(
+            pack,
+            "fixture-owner",
+            "fixture-repo",
+            "main",
+            &oid,
+        )
+        .unwrap();
+        // An ephemeral test-only synthetic origin verifies the comparison
+        // guard. This does not assert a real transport happened, grant source
+        // identity to caller labels, or expose a remote-origin constructor.
+        let synthetic = VerifiedPublicGitSnapshot::bind(
+            fixture(),
+            "fixture-owner",
+            "fixture-repo",
+            "main",
+            &oid,
+            GitNoteOrigin::PublicGitHubShallowFetch,
+        )
+        .unwrap();
+        assert!(compare_git_snapshots(&local, &synthetic, &oid, &oid).is_err());
+        assert!(compare_git_snapshots(&synthetic, &local, &oid, &oid).is_err());
+    }
+}

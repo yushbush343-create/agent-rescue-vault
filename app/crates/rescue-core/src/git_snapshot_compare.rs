@@ -55,6 +55,22 @@ impl GitNoteChange {
     }
 }
 
+/// Deterministic summary of the immutable report. The six change counts sum
+/// to total; skipped values count ineligible regular-file candidates in each
+/// input snapshot and are not extra change rows or deletion counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GitSnapshotComparisonSummary {
+    pub added: usize,
+    pub modified: usize,
+    pub deleted: usize,
+    pub unchanged: usize,
+    pub became_eligible: usize,
+    pub became_ineligible: usize,
+    pub before_skipped: usize,
+    pub after_skipped: usize,
+    pub total: usize,
+}
+
 /// Bounded metadata only. LocalSnapshot origin describes matching caller
 /// labels on two content-verified packs, not independently attested repository
 /// identity. PublicGitHubShallowFetch means both snapshots came through the
@@ -100,11 +116,39 @@ impl GitSnapshotComparison {
         self.after_skipped_count
     }
     /// Stable ascending path order; exact path identity, no rename inference.
+    /// Case-only changes remain distinct Git paths, never a local delete action.
     pub fn changes(&self) -> &[GitNoteChange] {
         &self.changes
     }
     pub fn count(&self, kind: GitNoteChangeKind) -> usize {
         self.changes.iter().filter(|row| row.kind == kind).count()
+    }
+
+    /// Count all categories in one pass over the same bounded report rows.
+    /// No skipped object IDs, names, or content are included.
+    pub fn summary(&self) -> GitSnapshotComparisonSummary {
+        let mut summary = GitSnapshotComparisonSummary {
+            added: 0,
+            modified: 0,
+            deleted: 0,
+            unchanged: 0,
+            became_eligible: 0,
+            became_ineligible: 0,
+            before_skipped: self.before_skipped_count,
+            after_skipped: self.after_skipped_count,
+            total: self.changes.len(),
+        };
+        for row in &self.changes {
+            match row.kind {
+                GitNoteChangeKind::Added => summary.added += 1,
+                GitNoteChangeKind::Modified => summary.modified += 1,
+                GitNoteChangeKind::Deleted => summary.deleted += 1,
+                GitNoteChangeKind::Unchanged => summary.unchanged += 1,
+                GitNoteChangeKind::BecameEligible => summary.became_eligible += 1,
+                GitNoteChangeKind::BecameIneligible => summary.became_ineligible += 1,
+            }
+        }
+        summary
     }
 }
 

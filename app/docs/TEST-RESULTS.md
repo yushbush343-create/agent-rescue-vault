@@ -180,3 +180,31 @@
   symbols, ZIP/ELF alignment, signatures v2/v3 verified. SHA256
   530d1065307c8aace308287f2ddb3010f65f3a0f68f66a9d539bb4235a889474.
   No actual Android network/picker runtime verified; no object sync.
+
+## QA25/26 seven-wave integrated verification
+
+| Wave | Rust passing entries | JVM policy cases |
+|---|---:|---:|
+| 1 | 201 | 134 |
+| 2 | 238 | 134 (unchanged JVM policies) |
+| 3 | 263 | 173 |
+| 4 | 287 | 193 |
+| 5 | 310 | 219 |
+| 6 | 327 | 253 |
+| 7 | 345 | 305 |
+
+Each integrated wave ran the locked workspace tests, zero failed/skipped on
+the final run, and formatting/host strict Clippy. Earlier interim failures
+were reproduced/fixed before checkpoint commits. Agent-specific regression
+runs were independent, not substitutes for the integrated totals. Actual
+public read-only HTTPS GitHub full/shallow fetch, selected tree and note
+identity verified; Android native UI controller tests and API35 Java
+compilation, not a physical phone or actual GitSync login check.
+Run repeatable Android host policy gate with
+`bash app/android/test-policies.sh /path/to/api35/android.jar`.
+
+QA26 final APK: dev.agentrescue.mobile.qa25, 26/0.1.25, same certificate
+as QA25 wave3, SHA256
+a6e8505607cbde837a48376589e9d969865ab3697491e6b65200692083ad1086.
+ARM64 Clippy, JNI, 16 KiB ELF and ZIP alignment, CRC, v2/v3 signatures and
+manifest identity passed. Debug preview only; no device/runtime claim.

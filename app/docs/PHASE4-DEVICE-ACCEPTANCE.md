@@ -52,3 +52,28 @@ runtime are actually exercised.
 
 Reference: [Android Storage Access Framework](https://developer.android.com/training/data-storage/shared/documents-files)
 and [Android accessibility testing for Views](https://developer.android.com/guide/topics/ui/accessibility/views/testing-views).
+
+## Final QA26 preview checks
+
+- Inspect a public shallow selected tree, compare its current reviewed tip
+  and root, and choose an exact Markdown path/blob. Test wrong/stale selection
+  and cancel/recreate during the bounded worker. A depth-one failure must not
+  silently fetch full history.
+- Review all note pages and save one exact private copy. Verify reopen keeps
+  public-shallow origin distinct from local-snapshot, manual and provider
+  copies; duplicate import does not create another note. Removing/reimporting
+  should invalidate prior selected-copy reviews. No automatic project link.
+- Review an exact note before export to a disposable SAF-created document.
+  Include BOM, decomposed accents, emoji, CRLF, tabs and no final newline;
+  compare destination byte-for-byte. Try cancellation, stale note selection,
+  loss/recreation of the Activity and conflicting filename. Do not retry an
+  interrupted write until checking the chosen destination; never assume a
+  remote or original vault change succeeded.
+- If using the three-way planner, explicitly distinguish an observed absence
+  from an unavailable file and an ineligible path from a deleted Markdown
+  note. Results are review-only and must not mutate the selected copies.
+- Check screenshot/recents protection and autofill/content-capture opt-out on
+  private screens on real Android. At 200% text with TalkBack, read every
+  page boundary including escaped directional controls and ensure the picker,
+  focus, scroll and cancellation remain usable. Host policy checks cannot
+  establish these Android runtime outcomes.

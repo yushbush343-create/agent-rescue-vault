@@ -35,7 +35,8 @@ public class LayoutPolicyTest {
                 "Vault source path","Vault source selection","Review vault source","Review Git note request",
                 "Public Git note retrieval","Review downloaded Git note","Git note review approved","Git note import result",
                 "Import with path label","Imported notes","Read note","Note relationships","Compare copies",
-                "Choose comparison","Remove copy","Review Markdown"};
+                "Choose comparison","Remove copy","Review Markdown","Review private note export",
+                "Reconciliation label","Choose reconciliation copies","Local reconciliation result"};
         for(String title:privateScreens){
             if(!LayoutPolicy.secureWindow(title))throw new AssertionError("private screen unprotected: "+title);
             checked++;
@@ -52,7 +53,7 @@ public class LayoutPolicyTest {
             throw new AssertionError("private frame clearing guard");
         checked++;
         if(!LayoutPolicy.exactPrivateInput("Vault source path")||!LayoutPolicy.exactPrivateInput("Import with path label")
-                ||LayoutPolicy.exactPrivateInput("New task")||LayoutPolicy.exactPrivateInput(null))
+                ||!LayoutPolicy.exactPrivateInput("Reconciliation label")||LayoutPolicy.exactPrivateInput("New task")||LayoutPolicy.exactPrivateInput(null))
             throw new AssertionError("exact path inputs");
         checked++;
         if(!LayoutPolicy.preserveInputDraft(true,true,"Vault source path")
@@ -65,7 +66,8 @@ public class LayoutPolicyTest {
                 {"Review vault source","Next review page","Previous review page","Page 3 of 4","2"},
                 {"Review downloaded Git note","Next note page","Previous note page","Note page 4 of 5","2"},
                 {"Read note","Next text page","Previous text page","Copy 2 · Page 2 of 4","1"},
-                {"Context preparation history","Next receipts","Previous receipts","Page 2 of 4","1"}};
+                {"Context preparation history","Next receipts","Previous receipts","Page 2 of 4","1"},
+                {"Review private note export","Next export page","Previous export page","Review page 2 of 4","2"}};
         for(String[] page:pages){
             int role=Integer.parseInt(page[4]);
             if(!LayoutPolicy.pagedReview(page[0])

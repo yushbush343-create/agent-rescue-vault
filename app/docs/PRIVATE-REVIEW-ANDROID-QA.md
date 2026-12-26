@@ -5,6 +5,7 @@ screen, TalkBack, IME service, screenshot protection or provider behavior.
 Run on the Tecno Spark 10 Pro at normal and 200% font size, dark/light,
 portrait/landscape; repeat with TalkBack and system animations disabled.
 Use only disposable public/example notes and locally created dummy notes.
+Run the host gate first: bash app/android/test-policies.sh /path/to/android-35/android.jar.
 
 1. Open **Imported notes**, **Read note**, **Note relationships**, **Choose
    comparison**, **Compare copies**, and **Remove copy**. Screenshot and recent
@@ -41,3 +42,12 @@ Use only disposable public/example notes and locally created dummy notes.
 Record device model, Android version, font/display size, theme, orientation,
 TalkBack state and actual pass/fail for each item. This document is a checklist,
 not evidence of a completed physical acceptance run.
+
+6. Review a disposable imported private note export through every page, then
+   choose a new document only after explicit approval. The generated filename
+   must be note-{id}.md, never the private source title/path. Reopen the selected
+   copy and compare exact UTF-8 bytes, including BOM and line endings where
+   present. Cancel before approval or in the system picker and verify no bytes
+   were written. Rotate or recreate Activity during picker/write and verify
+   stale results cannot select a fresh export; an interrupted provider write
+   may leave an empty or partial file, so check the selected destination.

@@ -72,6 +72,9 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [x] Bounded Git upload-pack, REF/OFS delta verification, canonical object IDs, wanted tree validation and public GitHub live full/depth-one snapshot checks (QA25)
 - [x] Explicit local three-way reconciliation planning and bounded CLI file observations, no automatic writes (QA25)
 - [x] Explicit native public selected-tree inspection and metadata-only paging (QA25 host/ARM build checks)
+- [x] Selected Git Markdown retrieval, exact reviewed private copy, durable origin-bound provenance and local snapshot/plain/provider distinctions (QA25 host/CLI live evidence, Android runtime pending)
+- [x] Read-only verified snapshot path comparison, explicit three-copy native private reconciliation review and bounded CLI observations (QA26; no apply/merge)
+- [x] Exact private-note review and explicit SAF document export with stale copy, size and cancellation guards (QA26 host/build; physical destination parity pending)
 - [ ] Native checkout, authenticated synchronization/commit/push, live local status and actual shared agent memory; Android runtime verification
 - [ ] UI accessibility/large-text and lifecycle acceptance on Android
 

@@ -31,6 +31,10 @@ enum Screen {
     CompareResult,
     RemoveNote,
     ExportReview,
+    PrivateNoteExport,
+    ReconcileLabel,
+    ReconcileSelect,
+    ReconcileResult,
     ContextSelect,
     ContextReview,
     ContextApproved,
@@ -99,6 +103,15 @@ enum Command {
     ClearHistorySearch,
     HistoryPage(usize),
     ReviewExport,
+    ReviewPrivateNoteExport,
+    PrivateNoteExportPage(usize),
+    OpenReconciliation,
+    ChooseReconciliationLabel,
+    SelectReconciliationCopy(u64),
+    ReconciliationPage(usize),
+    ResetReconciliationCopies,
+    ReviewReconciliation,
+    RecheckReconciliation,
     OpenContext,
     SelectContextNote(u64),
     ContextSelectPage(usize),
@@ -516,6 +529,23 @@ struct LocalGitNoteReview {
     page: usize,
 }
 
+struct LocalReconciliation {
+    project_id: String,
+    path: String,
+    vault_label: String,
+    candidates: Vec<rescue_core::memory_library::NoteSummary>,
+    selected: Vec<u64>,
+    page: usize,
+    review: Option<rescue_core::memory_reconciliation::PrivateReconciliationReview>,
+    verified_again: bool,
+}
+struct LocalPrivateNoteExport {
+    review: rescue_core::memory_note_export::PrivateNoteExportReview,
+    digest: String,
+    ranges: Vec<std::ops::Range<usize>>,
+    viewed: Vec<bool>,
+    page: usize,
+}
 struct LocalVaultReview {
     review: rescue_core::memory_library::ProviderImportReview,
     ranges: Vec<std::ops::Range<usize>>,
@@ -658,6 +688,9 @@ struct Controller {
     notes_notice: String,
     history_page: usize,
     export_preview: Option<rescue_core::memory_export::HistoryExportPreview>,
+    private_note_export: Option<LocalPrivateNoteExport>,
+    reconciliation: Option<LocalReconciliation>,
+    private_export_notice: Option<(u64, String)>,
     context_review: Option<LocalContextReview>,
     context_approval_sequence: Option<u64>,
     context_receipts: Vec<rescue_core::memory_context_receipt::ContextPreparationReceipt>,
@@ -744,6 +777,9 @@ impl Controller {
             notes_notice: String::new(),
             history_page: 0,
             export_preview: None,
+            private_note_export: None,
+            reconciliation: None,
+            private_export_notice: None,
             context_review: None,
             context_approval_sequence: None,
             context_receipts: vec![],
@@ -813,6 +849,15 @@ impl Controller {
             Screen::Relationships | Screen::ComparePicker => Command::Screen(Screen::Note),
             Screen::CompareResult => Command::OpenCompare,
             Screen::RemoveNote => Command::Screen(Screen::Note),
+            Screen::ReconcileLabel | Screen::ReconcileSelect | Screen::ReconcileResult => {
+                Command::Screen(Screen::Note)
+            }
+            Screen::PrivateNoteExport => {
+                if self.export_stage != 0 {
+                    return true;
+                }
+                Command::Screen(Screen::Note)
+            }
             Screen::ExportReview => {
                 if self.export_stage != 0 {
                     return true;
@@ -899,6 +944,18 @@ impl Controller {
         if !matches!(screen, Screen::ContextSelect | Screen::ContextReview) {
             self.context_review = None;
         }
+        if screen != Screen::PrivateNoteExport {
+            self.private_note_export = None;
+        }
+        if !matches!(
+            screen,
+            Screen::ReconcileLabel | Screen::ReconcileSelect | Screen::ReconcileResult
+        ) {
+            self.reconciliation = None;
+        }
+        if !matches!(screen, Screen::Note | Screen::PrivateNoteExport) {
+            self.private_export_notice = None;
+        }
         if self.screen == Screen::ExportReview && screen != Screen::ExportReview {
             self.export_preview = None;
         }
@@ -969,6 +1026,10 @@ impl Controller {
         if !matches!(
             screen,
             Screen::Note
+                | Screen::PrivateNoteExport
+                | Screen::ReconcileLabel
+                | Screen::ReconcileSelect
+                | Screen::ReconcileResult
                 | Screen::RemoveNote
                 | Screen::Relationships
                 | Screen::ComparePicker
@@ -1065,6 +1126,7 @@ impl Controller {
             Screen::RemoteRefs
                 | Screen::ImportPath
                 | Screen::VaultSourcePath
+                | Screen::ReconcileLabel
                 | Screen::NewProject
                 | Screen::NewTask
                 | Screen::NewAgent
@@ -1388,11 +1450,42 @@ impl Controller {
         preview.verify_current(&current)?;
         Ok(preview)
     }
+    fn export_filename(&self) -> Option<String> {
+        match self.screen {
+            Screen::ExportReview => self
+                .export_preview
+                .as_ref()
+                .map(|p| p.filename().to_owned()),
+            Screen::PrivateNoteExport => self
+                .private_note_export
+                .as_ref()
+                .map(|p| p.review.suggested_filename()),
+            _ => None,
+        }
+    }
     fn approved_markdown(&mut self) -> Option<String> {
-        if self.screen != Screen::ExportReview || self.export_stage != 1 {
+        if self.export_stage != 1 {
             return None;
         }
-        let markdown = self.current_export().ok()?.markdown().to_owned();
+        let markdown = match self.screen {
+            Screen::ExportReview => self.current_export().ok()?.markdown().to_owned(),
+            Screen::PrivateNoteExport => {
+                // Consume one-shot review only when actual selected-document
+                // approval is requested by the platform. Never export label,
+                // source metadata, digest, project history or other copies.
+                let r = self.private_note_export.take()?;
+                if !r.viewed.iter().all(|v| *v) || r.viewed.is_empty() {
+                    return None;
+                }
+                let id = self.selected_note.as_ref()?.id;
+                let approved = r
+                    .review
+                    .confirm(&self.memory_library(), id, &r.digest)
+                    .ok()?;
+                approved.body().to_owned()
+            }
+            _ => return None,
+        };
         self.export_stage = 2;
         Some(markdown)
     }
@@ -1403,6 +1496,29 @@ impl Controller {
         let stage = self.export_stage;
         let succeeded = status == 1 && stage == 2;
         self.export_stage = 0;
+        if self.screen == Screen::PrivateNoteExport {
+            self.private_note_export = None;
+            let notice: String = if succeeded {
+                "Reviewed Markdown body saved to chosen document. Verify the destination; GitSync and Obsidian sync are separate.".into()
+            } else {
+                match status {
+                    0 if stage == 1 => "Private note export cancelled. No Markdown written.".into(),
+                    3 if stage == 1 => "Private note changed or unavailable; review again. An empty file may remain.".into(),
+                    _ => "Private note export not confirmed. An empty or partial destination file may remain.".into(),
+                }
+            };
+            if let Some(id) = self.selected_note.as_ref().map(|n| n.id)
+                && let Ok(note) = self.memory_library().get(id)
+            {
+                self.selected_note = Some(note);
+                self.choose_screen(Screen::Note);
+                self.private_export_notice = Some((id, notice));
+            } else {
+                self.choose_screen(Screen::Notes);
+                self.notes_notice = notice;
+            }
+            return;
+        }
         self.export_preview = None;
         self.screen = Screen::Memory;
         self.ui.refresh();
@@ -2277,11 +2393,243 @@ impl Controller {
                 self.export_notice.clear();
                 self.screen = Screen::ExportReview;
             }
-            Command::BeginExport => {
-                if self.screen != Screen::ExportReview {
-                    return Err(rescue_core::RescueError::Invalid("review the export first"));
+            Command::OpenReconciliation => {
+                if self.screen != Screen::Note {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "open an associated note first",
+                    ));
                 }
-                self.current_export()?;
+                let project = self.store()?.load(self.project()?.id())?;
+                let id = self
+                    .selected_note
+                    .as_ref()
+                    .ok_or(rescue_core::RescueError::Invalid("note unavailable"))?
+                    .id;
+                let source = self.memory_library().get(id)?;
+                let path = source
+                    .source_path
+                    .as_ref()
+                    .ok_or(rescue_core::RescueError::Invalid(
+                        "note requires a relative path label",
+                    ))?;
+                if !source.project_ids.iter().any(|p| p == project.id()) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "note must be associated with current project",
+                    ));
+                }
+                let candidates = self
+                    .memory_library()
+                    .list()?
+                    .into_iter()
+                    .filter(|n| {
+                        n.source_path.as_deref() == Some(path.as_str())
+                            && n.project_ids.iter().any(|p| p == project.id())
+                    })
+                    .collect();
+                self.reconciliation = Some(LocalReconciliation {
+                    project_id: project.id().to_owned(),
+                    path: path.clone(),
+                    vault_label: String::new(),
+                    candidates,
+                    selected: vec![],
+                    page: 0,
+                    review: None,
+                    verified_again: false,
+                });
+                self.choose_screen(Screen::ReconcileLabel);
+            }
+            Command::ChooseReconciliationLabel => {
+                if self.screen != Screen::ReconcileLabel {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "reconciliation label closed",
+                    ));
+                }
+                let label = self.draft.as_str();
+                if label.is_empty()
+                    || label.len() > 64
+                    || !label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "enter 1–64 letters, digits, hyphens or underscores",
+                    ));
+                }
+                let r = self
+                    .reconciliation
+                    .as_mut()
+                    .ok_or(rescue_core::RescueError::Invalid(
+                        "reconciliation unavailable",
+                    ))?;
+                r.vault_label = label.to_owned();
+                self.choose_screen(Screen::ReconcileSelect);
+            }
+            Command::SelectReconciliationCopy(id) => {
+                if self.screen != Screen::ReconcileSelect {
+                    return Err(rescue_core::RescueError::Invalid("copy selection closed"));
+                }
+                let r = self
+                    .reconciliation
+                    .as_mut()
+                    .ok_or(rescue_core::RescueError::Invalid(
+                        "reconciliation unavailable",
+                    ))?;
+                if r.selected.len() >= 3
+                    || r.selected.contains(&id)
+                    || !r.candidates.iter().any(|n| n.id == id)
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "select three distinct matching project copies",
+                    ));
+                }
+                r.selected.push(id);
+                r.page = 0;
+            }
+            Command::ReconciliationPage(page) => {
+                if self.screen == Screen::ReconcileSelect
+                    && let Some(r) = self.reconciliation.as_mut()
+                {
+                    r.page = page.min(r.candidates.len().div_ceil(6).max(1) - 1);
+                }
+            }
+            Command::ResetReconciliationCopies => {
+                if self.screen == Screen::ReconcileSelect
+                    && let Some(r) = self.reconciliation.as_mut()
+                {
+                    r.selected.clear();
+                    r.page = 0;
+                }
+            }
+            Command::ReviewReconciliation => {
+                if self.screen != Screen::ReconcileSelect {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "reconciliation selection closed",
+                    ));
+                }
+                let r = self
+                    .reconciliation
+                    .as_ref()
+                    .ok_or(rescue_core::RescueError::Invalid(
+                        "reconciliation unavailable",
+                    ))?;
+                let [base, local, remote] = r.selected.as_slice() else {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "select base, local and remote copies",
+                    ));
+                };
+                let project = self.store()?.load(self.project()?.id())?;
+                if project.id() != r.project_id {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "project changed; restart review",
+                    ));
+                }
+                use rescue_core::memory_reconciliation::{
+                    PrivateObservation, PrivateReconciliationReview,
+                };
+                let review = PrivateReconciliationReview::prepare(
+                    &self.memory_library(),
+                    project.id(),
+                    &r.vault_label,
+                    &r.path,
+                    [
+                        PrivateObservation::Copy(*base),
+                        PrivateObservation::Copy(*local),
+                        PrivateObservation::Copy(*remote),
+                    ],
+                )?;
+                let r = self.reconciliation.as_mut().unwrap();
+                r.review = Some(review);
+                r.verified_again = false;
+                self.choose_screen(Screen::ReconcileResult);
+            }
+            Command::RecheckReconciliation => {
+                if self.screen != Screen::ReconcileResult {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "reconciliation review closed",
+                    ));
+                }
+                let r = self
+                    .reconciliation
+                    .as_ref()
+                    .ok_or(rescue_core::RescueError::Invalid(
+                        "reconciliation unavailable",
+                    ))?;
+                let valid = self.store()?.load(self.project()?.id())?.id() == r.project_id
+                    && r.review.as_ref().is_some_and(|review| {
+                        review.verify_current(&self.memory_library()).is_ok()
+                    });
+                if !valid {
+                    self.choose_screen(Screen::Note);
+                    return Err(rescue_core::RescueError::Invalid(
+                        "selected observations changed; restart reconciliation",
+                    ));
+                }
+                self.reconciliation.as_mut().unwrap().verified_again = true;
+            }
+            Command::ReviewPrivateNoteExport => {
+                if self.screen != Screen::Note {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "open a private note first",
+                    ));
+                }
+                let id = self
+                    .selected_note
+                    .as_ref()
+                    .ok_or(rescue_core::RescueError::Invalid("note unavailable"))?
+                    .id;
+                let review = rescue_core::memory_note_export::review_private_note_export(
+                    &self.memory_library(),
+                    id,
+                )?;
+                let ranges = context_page_ranges(review.body());
+                if ranges.is_empty() {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "empty export unavailable",
+                    ));
+                }
+                let digest = review.digest().to_owned();
+                let mut viewed = vec![false; ranges.len()];
+                viewed[0] = true;
+                self.private_note_export = Some(LocalPrivateNoteExport {
+                    review,
+                    digest,
+                    ranges,
+                    viewed,
+                    page: 0,
+                });
+                self.private_export_notice = None;
+                self.choose_screen(Screen::PrivateNoteExport);
+            }
+            Command::PrivateNoteExportPage(page) => {
+                if self.screen == Screen::PrivateNoteExport
+                    && let Some(r) = self.private_note_export.as_mut()
+                    && page < r.ranges.len()
+                    && page.abs_diff(r.page) == 1
+                {
+                    r.page = page;
+                    r.viewed[page] = true;
+                }
+            }
+            Command::BeginExport => {
+                match self.screen {
+                    Screen::ExportReview => {
+                        self.current_export()?;
+                    }
+                    Screen::PrivateNoteExport => {
+                        let r = self.private_note_export.as_ref().ok_or(
+                            rescue_core::RescueError::Invalid("review private note first"),
+                        )?;
+                        if self.selected_note.as_ref().map(|n| n.id) != Some(r.review.note_id())
+                            || r.viewed.is_empty()
+                            || !r.viewed.iter().all(|v| *v)
+                        {
+                            return Err(rescue_core::RescueError::Invalid(
+                                "view every page of the selected note before saving",
+                            ));
+                        }
+                    }
+                    _ => return Err(rescue_core::RescueError::Invalid("review the export first")),
+                }
                 self.export_stage = 1;
             }
             Command::OpenProject(id) => {
@@ -2603,7 +2951,11 @@ impl Controller {
             Command::Screen(screen) => {
                 if matches!(
                     screen,
-                    Screen::ContextSelect
+                    Screen::PrivateNoteExport
+                        | Screen::ReconcileLabel
+                        | Screen::ReconcileSelect
+                        | Screen::ReconcileResult
+                        | Screen::ContextSelect
                         | Screen::ContextReview
                         | Screen::ContextApproved
                         | Screen::ContextHistory
@@ -2807,6 +3159,11 @@ impl Controller {
             Screen::ContextReview => self.context_review.as_ref().map_or(0, |r| r.review_page),
             Screen::VaultSourceReview => self.vault_review.as_ref().map_or(0, |r| r.page),
             Screen::ContextHistory => self.context_history_page,
+            Screen::PrivateNoteExport => self.private_note_export.as_ref().map_or(0, |r| r.page),
+            Screen::ReconcileSelect => self
+                .reconciliation
+                .as_ref()
+                .map_or(0, |r| r.selected.len() * 100 + r.page),
             Screen::Note => self.note_page,
             Screen::Relationships => self.relationship_page,
             _ => 0,
@@ -2852,6 +3209,10 @@ impl Controller {
             Screen::CompareResult => "Compare copies",
             Screen::RemoveNote => "Remove copy",
             Screen::ExportReview => "Review Markdown",
+            Screen::PrivateNoteExport => "Review private note export",
+            Screen::ReconcileLabel => "Reconciliation label",
+            Screen::ReconcileSelect => "Choose reconciliation copies",
+            Screen::ReconcileResult => "Local reconciliation result",
             Screen::ContextSelect => "Select context notes",
             Screen::ContextReview => "Review exact context",
             Screen::ContextApproved => "Local review approved",
@@ -3665,6 +4026,22 @@ impl Controller {
                 if let Some(n) = &self.selected_note {
                     p.empty(safe_context_text(&n.summary().title));
                     p.secondary("Read-only local copy · Not synced. Raw markup remains inert.");
+                    if let Some((id, notice)) = &self.private_export_notice
+                        && *id == n.id
+                    {
+                        p.text(notice);
+                    }
+                    p.button(
+                        "Review exact private note export",
+                        Command::ReviewPrivateNoteExport,
+                    );
+                    if n.source_path.is_some()
+                        && self.ui.project.as_ref().is_some_and(|project| {
+                            n.project_ids.iter().any(|id| id == project.id())
+                        })
+                    {
+                        p.button("Plan three-copy comparison", Command::OpenReconciliation);
+                    }
                     if let Some(source) = n.git_source() {
                         p.heading("Reviewed Git snapshot source");
                         p.text(format!(
@@ -3885,6 +4262,157 @@ impl Controller {
                 }
                 p.nav("Memory", Command::Screen(Screen::Memory), true);
                 p.nav("Projects", Command::Screen(Screen::Projects), false);
+            }
+            Screen::ReconcileLabel | Screen::ReconcileSelect | Screen::ReconcileResult => {
+                p.heading("Read-only local reconciliation");
+                p.secondary("Three manually selected saved copies only. Base, local, remote and vault labels are your observations, not verified Git ancestry, actual vault identity or live remote state. No absence inferred, merge, overwrite or synchronization.");
+                if let Some(r) = &self.reconciliation {
+                    p.text(format!("Project: {}", r.project_id));
+                    p.text(format!(
+                        "Exact relative label: {}",
+                        safe_context_text(&r.path)
+                    ));
+                    if self.screen == Screen::ReconcileLabel {
+                        p.input("Caller-chosen vault label", self.draft.clone(), false);
+                        p.secondary(
+                            "Choose a label using 1–64 letters, digits, hyphens or underscores.",
+                        );
+                        p.button(
+                            "Continue to three-copy selection",
+                            Command::ChooseReconciliationLabel,
+                        );
+                    } else {
+                        p.text(format!("Caller-chosen vault label: {}", r.vault_label));
+                        let roles = ["Base", "Local", "Remote-labelled"];
+                        for (i, id) in r.selected.iter().enumerate() {
+                            p.text(format!("{}: copy {}", roles[i], id));
+                        }
+                        if self.screen == Screen::ReconcileSelect {
+                            if r.candidates.len() < 3 {
+                                p.text("At least three distinct copies associated with this project and exact path label are required.");
+                            } else if r.selected.len() < 3 {
+                                p.heading(format!("Choose {} copy", roles[r.selected.len()]));
+                                let pages = r.candidates.len().div_ceil(6).max(1);
+                                p.secondary(format!("Copies page {} of {pages}", r.page + 1));
+                                for n in r.candidates.iter().skip(r.page * 6).take(6) {
+                                    if !r.selected.contains(&n.id) {
+                                        p.button(
+                                            format!(
+                                                "Copy {} · {} · {} bytes",
+                                                n.id,
+                                                safe_context_text(&n.title),
+                                                n.byte_count
+                                            ),
+                                            Command::SelectReconciliationCopy(n.id),
+                                        );
+                                    }
+                                }
+                                if r.page > 0 {
+                                    p.button(
+                                        "Previous copies",
+                                        Command::ReconciliationPage(r.page - 1),
+                                    );
+                                }
+                                if r.page + 1 < pages {
+                                    p.button(
+                                        "Next copies",
+                                        Command::ReconciliationPage(r.page + 1),
+                                    );
+                                }
+                            } else {
+                                p.button(
+                                    "Review read-only classification",
+                                    Command::ReviewReconciliation,
+                                );
+                            }
+                            if !r.selected.is_empty() {
+                                p.button("Clear selections", Command::ResetReconciliationCopies);
+                            }
+                        } else if let Some(review) = &r.review {
+                            use rescue_core::note_reconciliation::ReconciliationKind;
+                            p.heading("Point-in-time classification");
+                            let label = match review.kind() {
+                                ReconciliationKind::Unchanged => {
+                                    "All three exact bodies agree".to_owned()
+                                }
+                                ReconciliationKind::LocalOnly(change) => {
+                                    format!("Only local differs from base: {change:?}")
+                                }
+                                ReconciliationKind::RemoteOnly(change) => {
+                                    format!("Only remote-labelled differs from base: {change:?}")
+                                }
+                                ReconciliationKind::Converged(change) => {
+                                    format!("Both copies agree on the same change: {change:?}")
+                                }
+                                ReconciliationKind::Conflict { local, remote } => format!(
+                                    "Conflict: local {local:?}, remote-labelled {remote:?}; no content chosen"
+                                ),
+                            };
+                            p.text(label);
+                            p.secondary(if r.verified_again {"Selected copy state was rechecked; later changes remain possible."}else{"Classification is from reviewed local copies; recheck if relying on it later."});
+                            p.button("Recheck selected copies", Command::RecheckReconciliation);
+                        }
+                    }
+                }
+                p.button(
+                    "Return to note (discard plan)",
+                    Command::Screen(Screen::Note),
+                );
+            }
+            Screen::PrivateNoteExport => {
+                p.heading("Export original note body only");
+                p.secondary("This private note may contain credentials or personal information. The selected destination could be shared or synced by another app. No source paths, provenance fields, project links or other metadata are added. Text inside the note is exported exactly as written.");
+                if let Some(r) = &self.private_note_export {
+                    p.text(format!(
+                        "Private copy {} · {} bytes",
+                        r.review.note_id(),
+                        r.review.byte_count()
+                    ));
+                    p.secondary(format!(
+                        "Suggested filename: {}",
+                        r.review.suggested_filename()
+                    ));
+                    p.heading(format!("Review page {} of {}", r.page + 1, r.ranges.len()));
+                    p.secondary(format!(
+                        "{} of {} pages viewed",
+                        r.viewed.iter().filter(|v| **v).count(),
+                        r.ranges.len()
+                    ));
+                    p.secondary("Invisible and directional characters and literal marker brackets are shown as ⟦U+XXXX⟧. The exported Markdown retains the original bytes; it is never executed here.");
+                    p.widgets.push(Widget::Text(
+                        safe_context_text(&r.review.body()[r.ranges[r.page].clone()]),
+                        6,
+                    ));
+                    if self.export_stage == 0 {
+                        if r.page > 0 {
+                            p.button(
+                                "Previous export page",
+                                Command::PrivateNoteExportPage(r.page - 1),
+                            );
+                        }
+                        if r.page + 1 < r.ranges.len() {
+                            p.button(
+                                "Next export page",
+                                Command::PrivateNoteExportPage(r.page + 1),
+                            );
+                        }
+                        if r.viewed.iter().all(|v| *v) {
+                            p.button(
+                                "Approve reviewed body and choose a new document",
+                                Command::BeginExport,
+                            );
+                        } else {
+                            p.secondary("View every page before choosing a document.");
+                        }
+                        p.button("Cancel and return to note", Command::Screen(Screen::Note));
+                    } else {
+                        p.secondary("Waiting for Android document selection. Cancel using Android Back in the picker.");
+                    }
+                } else if self.export_stage == 2 {
+                    p.text("Writing the revalidated reviewed Markdown body. Completion is not yet confirmed.");
+                } else {
+                    p.text("Waiting for export confirmation.");
+                }
             }
             Screen::ExportReview => {
                 p.empty("Share only what you review");
@@ -4553,6 +5081,7 @@ fn primary_action(cmd: &Command) -> bool {
             | Command::ApproveVaultSource
             | Command::BeginImport
             | Command::ReviewExport
+            | Command::ReviewPrivateNoteExport
             | Command::BeginExport
             | Command::CheckpointContinue
             | Command::CheckpointSave
@@ -5079,13 +5608,12 @@ mod jni_bridge {
                             .v()?;
                         }
                         if launch && s.controller.export_stage == 1 {
-                            let filename = env.new_string(
-                                s.controller
-                                    .export_preview
-                                    .as_ref()
-                                    .expect("reviewed export")
-                                    .filename(),
-                            )?;
+                            let Some(filename) = s.controller.export_filename() else {
+                                s.controller.finish_export(2);
+                                render(env, &activity, s)?;
+                                return Ok(());
+                            };
+                            let filename = env.new_string(filename)?;
                             env.call_method(
                                 &activity,
                                 jni_str!("beginMarkdownExport"),
@@ -5440,6 +5968,7 @@ mod jni_bridge {
                             Screen::RemoteRefs
                                 | Screen::ImportPath
                                 | Screen::VaultSourcePath
+                                | Screen::ReconcileLabel
                                 | Screen::NewProject
                                 | Screen::NewTask
                                 | Screen::NewAgent
@@ -6181,6 +6710,214 @@ mod tests {
     }
 
     #[test]
+    fn reconciliation_explicit_matching_copies_classifies_and_rejects_changed_state() {
+        let root = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(root.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Comparison workspace");
+        let project = c.project().unwrap().id().to_owned();
+        let mut ids = vec![];
+        for body in ["# Base", "# Local", "# Remote"] {
+            let id = c
+                .memory_library()
+                .import_at_path(body.as_bytes(), Some("Plans/Note.md"))
+                .unwrap()
+                .0;
+            c.memory_library()
+                .set_project_link(id, &project, false, true)
+                .unwrap();
+            ids.push(id);
+        }
+        let excluded = c
+            .memory_library()
+            .import_at_path(b"# Other", Some("Plans/Other.md"))
+            .unwrap()
+            .0;
+        c.memory_library()
+            .set_project_link(excluded, &project, false, true)
+            .unwrap();
+        command(&mut c, Command::Screen(Screen::Notes), "");
+        command(&mut c, Command::OpenNote(ids[0]), "");
+        command(&mut c, Command::OpenReconciliation, "");
+        command(&mut c, Command::ChooseReconciliationLabel, "caller-vault");
+        c.execute(Command::SelectReconciliationCopy(excluded), String::new());
+        assert!(!c.error.is_empty());
+        command(&mut c, Command::SelectReconciliationCopy(ids[0]), "");
+        c.execute(Command::SelectReconciliationCopy(ids[0]), String::new());
+        assert!(!c.error.is_empty());
+        command(&mut c, Command::SelectReconciliationCopy(ids[1]), "");
+        command(&mut c, Command::SelectReconciliationCopy(ids[2]), "");
+        command(&mut c, Command::ReviewReconciliation, "");
+        assert_eq!(c.screen, Screen::ReconcileResult);
+        assert!(format!("{:?}", c.presentation().widgets).contains("Conflict:"));
+        command(&mut c, Command::RecheckReconciliation, "");
+        c.memory_library()
+            .set_project_link(ids[2], &project, true, false)
+            .unwrap();
+        c.execute(Command::RecheckReconciliation, String::new());
+        assert_eq!(c.screen, Screen::Note);
+        assert!(c.reconciliation.is_none());
+        assert!(!c.error.is_empty());
+        assert_eq!(c.memory_library().get(ids[1]).unwrap().body, "# Local");
+    }
+
+    fn open_private_export(c: &mut Controller, id: u64) {
+        command(c, Command::Screen(Screen::Notes), "");
+        command(c, Command::OpenNote(id), "");
+        command(c, Command::ReviewPrivateNoteExport, "");
+    }
+
+    fn view_all_private_export_pages(c: &mut Controller) {
+        let count = c.private_note_export.as_ref().unwrap().ranges.len();
+        for page in 1..count {
+            command(c, Command::PrivateNoteExportPage(page), "");
+        }
+    }
+
+    #[test]
+    fn private_note_export_reviews_all_exact_bytes_and_one_shot_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        let body = format!(
+            "# Private title\r\n{}\nCANARY \u{202e} ⟦\t\n",
+            "漢字🙂".repeat(180)
+        );
+        let id = c
+            .memory_library()
+            .import_at_path(body.as_bytes(), Some("Sensitive/Private.md"))
+            .unwrap()
+            .0;
+        open_private_export(&mut c, id);
+        assert_eq!(c.screen, Screen::PrivateNoteExport);
+        assert_eq!(c.export_filename(), Some(format!("note-{id}.md")));
+        assert!(c.approved_markdown().is_none());
+        let count = c.private_note_export.as_ref().unwrap().ranges.len();
+        assert!(count > 2);
+        c.execute(Command::BeginExport, String::new());
+        assert!(!c.error.is_empty());
+        assert_eq!(c.export_stage, 0);
+        command(&mut c, Command::PrivateNoteExportPage(count - 1), "");
+        assert_eq!(c.private_note_export.as_ref().unwrap().page, 0);
+        let mut rendered = String::new();
+        for page in 0..count {
+            if page > 0 {
+                command(&mut c, Command::PrivateNoteExportPage(page), "");
+            }
+            for w in c.presentation().widgets {
+                if let Widget::Text(text, 6) = w {
+                    rendered.push_str(&text);
+                }
+            }
+        }
+        assert_eq!(rendered, safe_context_text(&body));
+        assert!(!rendered.contains('\u{202e}'));
+        assert!(rendered.contains("⟦U+202E⟧"));
+        assert!(rendered.contains("⟦U+000D⟧"));
+        command(&mut c, Command::BeginExport, "");
+        assert_eq!(c.export_stage, 1);
+        let bytes = c.approved_markdown().unwrap();
+        assert_eq!(bytes.as_bytes(), body.as_bytes());
+        assert!(!bytes.contains("Sensitive/Private.md"));
+        assert_eq!(c.export_stage, 2);
+        assert!(c.approved_markdown().is_none());
+        assert!(c.private_note_export.is_none());
+        c.finish_export(1);
+        assert_eq!(c.screen, Screen::Note);
+        assert_eq!(c.export_stage, 0);
+        assert!(
+            c.private_export_notice
+                .as_ref()
+                .unwrap()
+                .1
+                .contains("saved to chosen")
+        );
+        assert_eq!(c.memory_library().get(id).unwrap().body, body);
+    }
+
+    #[test]
+    fn private_note_export_cancel_and_stale_selection_never_authorize_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Existing workspace");
+        let project = c.project().unwrap().id().to_owned();
+        let id = c.memory_library().import(b"# Private note").unwrap().0;
+        open_private_export(&mut c, id);
+        assert!(c.back());
+        assert_eq!(c.screen, Screen::Note);
+        assert!(c.private_note_export.is_none());
+        assert!(c.approved_markdown().is_none());
+
+        command(&mut c, Command::ReviewPrivateNoteExport, "");
+        view_all_private_export_pages(&mut c);
+        command(&mut c, Command::BeginExport, "");
+        c.finish_export(0);
+        assert!(c.approved_markdown().is_none());
+        assert!(
+            c.private_export_notice
+                .as_ref()
+                .unwrap()
+                .1
+                .contains("cancelled")
+        );
+
+        command(&mut c, Command::ReviewPrivateNoteExport, "");
+        view_all_private_export_pages(&mut c);
+        command(&mut c, Command::BeginExport, "");
+        c.memory_library()
+            .set_project_link(id, &project, false, true)
+            .unwrap();
+        assert!(c.approved_markdown().is_none());
+        assert!(c.private_note_export.is_none());
+        c.finish_export(3);
+        assert_eq!(c.screen, Screen::Note);
+        assert!(
+            c.private_export_notice
+                .as_ref()
+                .unwrap()
+                .1
+                .contains("changed")
+        );
+        assert!(
+            c.selected_note
+                .as_ref()
+                .unwrap()
+                .project_ids
+                .contains(&project)
+        );
+
+        command(&mut c, Command::ReviewPrivateNoteExport, "");
+        view_all_private_export_pages(&mut c);
+        command(&mut c, Command::BeginExport, "");
+        c.memory_library().remove(id).unwrap();
+        assert!(c.approved_markdown().is_none());
+        c.finish_export(3);
+        assert_eq!(c.screen, Screen::Notes);
+        assert!(c.notes_notice.contains("unavailable"));
+        assert!(c.private_note_export.is_none());
+    }
+
+    #[test]
+    fn private_note_export_bogus_success_never_claims_saved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        let id = c.memory_library().import(b"# Note").unwrap().0;
+        open_private_export(&mut c, id);
+        view_all_private_export_pages(&mut c);
+        command(&mut c, Command::BeginExport, "");
+        c.finish_export(1);
+        assert_eq!(c.screen, Screen::Note);
+        assert!(
+            c.private_export_notice
+                .as_ref()
+                .unwrap()
+                .1
+                .contains("not confirmed")
+        );
+        assert!(c.approved_markdown().is_none());
+    }
+
+    #[test]
     fn git_note_requires_exact_request_all_pages_and_saves_exact_private_copy() {
         let tmp = tempfile::tempdir().unwrap();
         let mut c = Controller::new(tmp.path(), true);
@@ -6835,6 +7572,26 @@ mod tests {
         dump(
             git_fixture.presentation(),
             "Local Git fixture / saved provenance",
+            &mut out,
+        );
+        command(&mut git_fixture, Command::ReviewPrivateNoteExport, "");
+        dump(
+            git_fixture.presentation(),
+            "Private export / exact review",
+            &mut out,
+        );
+        view_all_private_export_pages(&mut git_fixture);
+        command(&mut git_fixture, Command::BeginExport, "");
+        dump(
+            git_fixture.presentation(),
+            "Private export / waiting picker",
+            &mut out,
+        );
+        assert!(git_fixture.approved_markdown().is_some());
+        git_fixture.finish_export(1);
+        dump(
+            git_fixture.presentation(),
+            "Private export / confirmed host result",
             &mut out,
         );
         assert!(git_fixture.back());

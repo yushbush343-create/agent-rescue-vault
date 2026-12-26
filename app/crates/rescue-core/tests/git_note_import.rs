@@ -348,3 +348,77 @@ fn real_legacy_v1_mac_reopens_as_local_only_and_cannot_be_relabelled_remote() {
     fs::write(&file, serde_json::to_vec(&json).unwrap()).unwrap();
     assert!(lib.list().is_err());
 }
+
+#[test]
+fn evidence_downgrade_with_same_exact_body_invalidates_export_and_reconciliation_reviews() {
+    use rescue_core::{
+        memory_note_export::review_private_note_export,
+        memory_reconciliation::{PrivateObservation, PrivateReconciliationReview},
+    };
+    let root = tempfile::tempdir().unwrap();
+    let lib = MemoryLibrary::new(root.path());
+    let pack = fixture();
+    let base = lib.import_at_path(b"prior body", Some(PATH)).unwrap().0;
+    let git = lib
+        .import_approved_git_note(approved(&pack, "one", "repo", "main"))
+        .unwrap()
+        .0;
+    let other = lib.import_at_path(BODY, Some(PATH)).unwrap().0;
+    for id in [base, git, other] {
+        lib.set_project_link(id, "proj", false, true).unwrap();
+    }
+    let export = review_private_note_export(&lib, git).unwrap();
+    let digest = export.digest().to_owned();
+    let reconciliation = PrivateReconciliationReview::prepare(
+        &lib,
+        "proj",
+        "user_label",
+        PATH,
+        [
+            PrivateObservation::Copy(base),
+            PrivateObservation::Copy(git),
+            PrivateObservation::Copy(other),
+        ],
+    )
+    .unwrap();
+    reconciliation.verify_current(&lib).unwrap();
+    let path = root.path().join(".memory-library.json");
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let note = json["notes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|note| note["id"].as_u64() == Some(git))
+        .unwrap();
+    note.as_object_mut().unwrap().remove("git_evidence");
+    fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+    let changed = lib.get(git).unwrap();
+    assert_eq!(changed.body.as_bytes(), BODY);
+    assert_eq!(changed.source_path.as_deref(), Some(PATH));
+    assert!(changed.git_source().is_none());
+    assert!(export.confirm(&lib, git, &digest).is_err());
+    assert!(reconciliation.verify_current(&lib).is_err());
+}
+
+#[test]
+fn malformed_or_downgraded_v2_mac_version_never_reverifies() {
+    for version in [0, 1, 3] {
+        let root = tempfile::tempdir().unwrap();
+        let lib = MemoryLibrary::new(root.path());
+        let pack = fixture();
+        lib.import_approved_git_note(approved(&pack, "one", "repo", "main"))
+            .unwrap();
+        let path = root.path().join(".memory-library.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        json["notes"][0]["git_evidence"]["version"] = version.into();
+        let modified = serde_json::to_vec(&json).unwrap();
+        fs::write(&path, &modified).unwrap();
+        assert!(lib.list().is_err(), "{version}");
+        assert!(
+            lib.import_approved_git_note(approved(&pack, "one", "repo", "main"))
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), modified);
+    }
+}
