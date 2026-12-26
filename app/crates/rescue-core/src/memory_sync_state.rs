@@ -8,6 +8,10 @@ use crate::{
     git_note_review::GitNoteOrigin,
     git_public_snapshot::VerifiedPublicGitSnapshot,
     git_remote::public_github_endpoint,
+    git_write_plan::{
+        ApprovedGitWriteIntent, GitCommitReview, GitNoteWritePlan, GitWriteLease,
+        GitWriteObjectKind,
+    },
     memory_library::{LibraryNote, MemoryLibrary},
     open_regular, validate_id,
 };
@@ -15,6 +19,7 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashSet},
+    fmt::Write as _,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -472,6 +477,31 @@ impl SyncPlanReview {
     }
 }
 
+/// One-shot, in-memory replacement draft tied to an explicit historical
+/// association, exact selected private copy and eligible existing remote blob.
+/// Display the complete metadata and escaped body before explicit approval.
+/// There is no execution, persistence, transport or credential access.
+pub struct SyncReplacementDraft {
+    scope: SyncPlanReview,
+    plan: GitNoteWritePlan,
+    preview: String,
+    digest: String,
+}
+impl SyncReplacementDraft {
+    pub fn as_str(&self) -> &str {
+        &self.preview
+    }
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+    pub fn write_plan(&self) -> &GitNoteWritePlan {
+        &self.plan
+    }
+    pub fn display_body(&self) -> String {
+        escaped_review(self.plan.replacement_body())
+    }
+}
+
 pub struct SyncStateStore {
     root: PathBuf,
 }
@@ -660,6 +690,133 @@ impl SyncStateStore {
             selections,
         )
     }
+    /// Review exactly one replacement of an existing, eligible same-path
+    /// remote snapshot note with a selected different private provider copy.
+    /// The immutable Git object intent stays in memory and is not a write grant.
+    pub fn prepare_replacement_draft(
+        &self,
+        db: &DatabaseStore,
+        project_id: &str,
+        association_revision: u64,
+        remote: &VerifiedPublicGitSnapshot,
+        note_id: u64,
+        commit_review: &GitCommitReview<'_>,
+    ) -> Result<SyncReplacementDraft> {
+        let root = self.root()?;
+        let _lock = Self::lock(&root)?;
+        let (state, key) = Self::load(&root)?;
+        let scope = plan_review(
+            &root,
+            &state,
+            &key,
+            db,
+            project_id,
+            association_revision,
+            remote,
+            &[SyncPlanSelection::LocalCopy(note_id)],
+        )?;
+        let row = replacement_row(&scope)?;
+        let copy = replacement_copy(&root, &key, db, &scope)?;
+        let plan = remote.prepare_replacement(
+            row.path(),
+            row.remote_blob_id()
+                .ok_or(invalid("old eligible blob missing"))?,
+            &copy.body,
+            commit_review,
+        )?;
+        if Some(plan.new_blob_id()) != row.local_blob_id()
+            || plan.root_before() != scope.association.remote.tree_id()
+            || plan.replacement_body() != copy.body
+        {
+            return Err(RescueError::Integrity);
+        }
+        let commit = plan
+            .objects()
+            .iter()
+            .find(|o| o.kind() == GitWriteObjectKind::Commit)
+            .ok_or(invalid("replacement commit object missing"))?;
+        let commit_text = std::str::from_utf8(commit.as_bytes())
+            .map_err(|_| invalid("invalid commit review bytes"))?;
+        let preview = serde_json::to_string_pretty(&serde_json::json!({
+            "kind":"inert_single_note_replacement_draft_only",
+            "project_id":project_id,"association_revision":association_revision,
+            "project_revision":scope.project_revision,"selected_copy_id":note_id,
+            "historical_source":scope.association.remote,
+            "path_display":escaped_review(plan.path()),"old_blob":plan.old_blob_id(),
+            "new_blob":plan.new_blob_id(),"old_tree":plan.root_before(),"new_tree":plan.root_after(),
+            "old_commit":plan.intent().old_oid(),"new_commit":plan.intent().new_oid(),
+            "commit_object_display":escaped_review(commit_text),
+            "replacement_bytes":copy.body.len(),
+            "warning":"Review every page of exact replacement bytes and commit metadata. Historical tree and user-asserted vault linkage are not live server freshness or authenticated write authority. No deletion, addition, force update, or transport."
+        }))?;
+        let digest = draft_binding(&root, &key, &scope, &plan, &preview)?;
+        Ok(SyncReplacementDraft {
+            scope,
+            plan,
+            preview,
+            digest,
+        })
+    }
+
+    /// Consume explicit approval only after a fresh scoped local read and
+    /// exact historical snapshot match. The returned Git intent is inert:
+    /// no live ref lease is claimed and a future execution decision is separate.
+    pub fn confirm_replacement_draft(
+        &self,
+        db: &DatabaseStore,
+        draft: SyncReplacementDraft,
+        remote: &VerifiedPublicGitSnapshot,
+        approved_digest: &str,
+    ) -> Result<ApprovedGitWriteIntent> {
+        if approved_digest != draft.digest {
+            return Err(invalid("replacement draft approval digest mismatch"));
+        }
+        let root = self.root()?;
+        let _lock = Self::lock(&root)?;
+        let (state, key) = Self::load(&root)?;
+        let scope = plan_review(
+            &root,
+            &state,
+            &key,
+            db,
+            &draft.scope.association.project_id,
+            draft.scope.association.revision,
+            remote,
+            &draft.scope.selections,
+        )?;
+        if scope.digest != draft.scope.digest
+            || scope.association != draft.scope.association
+            || scope.project_binding != draft.scope.project_binding
+            || scope.note_bindings != draft.scope.note_bindings
+            || scope.comparisons != draft.scope.comparisons
+            || draft_binding(&root, &key, &scope, &draft.plan, &draft.preview)? != draft.digest
+        {
+            return Err(invalid("replacement draft stale"));
+        }
+        let row = replacement_row(&scope)?;
+        let copy = replacement_copy(&root, &key, db, &scope)?;
+        if copy.body != draft.plan.replacement_body()
+            || row.path() != draft.plan.path()
+            || row.remote_blob_id() != Some(draft.plan.old_blob_id())
+            || row.local_blob_id() != Some(draft.plan.new_blob_id())
+            || scope.association.remote.tree_id() != draft.plan.root_before()
+        {
+            return Err(invalid("replacement draft copy changed"));
+        }
+        // This lease denotes the same immutable historical snapshot only.
+        let source = remote.source();
+        let plan_digest = draft.plan.digest().to_owned();
+        Ok(draft.plan.confirm(
+            &plan_digest,
+            GitWriteLease {
+                owner: source.owner(),
+                repo: source.repo(),
+                branch: source.branch(),
+                observed_tip: source.commit_id(),
+            },
+        )?)
+    }
+
     /// Records only the reviewed plan scope after all validated observations
     /// match; does not run it. No active permission survives the receipt.
     pub fn confirm_plan(
@@ -986,6 +1143,115 @@ fn plan_review(
         digest,
     })
 }
+fn replacement_row(scope: &SyncPlanReview) -> Result<&SyncNoteComparison> {
+    match scope.comparisons.as_slice() {
+        [row]
+            if row.kind() == SyncNoteChangeKind::Different
+                && row.local_note_id().is_some()
+                && row.remote_blob_id().is_some()
+                && row.local_blob_id().is_some() =>
+        {
+            Ok(row)
+        }
+        _ => Err(invalid(
+            "replacement requires one different existing eligible same-path note",
+        )),
+    }
+}
+
+fn replacement_copy(
+    root: &Path,
+    key: &Key,
+    db: &DatabaseStore,
+    scope: &SyncPlanReview,
+) -> Result<LibraryNote> {
+    let row = replacement_row(scope)?;
+    let id = row
+        .local_note_id()
+        .ok_or(invalid("selected replacement note missing"))?;
+    let (_, notes) =
+        MemoryLibrary::new(root).project_notes_snapshot(&scope.association.project_id)?;
+    let anchor = notes
+        .iter()
+        .find(|n| n.id == scope.association.anchor_note_id)
+        .ok_or(invalid("replacement anchor unavailable"))?;
+    let copy = notes
+        .iter()
+        .find(|n| n.id == id)
+        .ok_or(invalid("replacement copy unavailable"))?;
+    if !anchor.provider_verified()
+        || note_binding(key, anchor)? != scope.association.anchor_binding
+        || !copy.same_provider_vault(anchor)
+        || copy.source_path.as_deref() != Some(row.path())
+        || scope.note_bindings.as_slice() != [note_binding(key, copy)?]
+    {
+        return Err(invalid("replacement selected copy or anchor changed"));
+    }
+    // A different label folding to the selected path is an ambiguous local
+    // observation. Scope-only comparisons may show both, but don't draft a
+    // replacement from an ambiguous observation. Never infer a case rename.
+    let folded = row.path().to_lowercase();
+    if notes.iter().any(|n| {
+        n.same_provider_vault(anchor)
+            && n.source_path
+                .as_deref()
+                .is_some_and(|p| p != row.path() && p.to_lowercase() == folded)
+    }) {
+        return Err(invalid("ambiguous case-folded replacement copy path"));
+    }
+    if project_state(db, key, &scope.association.project_id)?
+        != (
+            scope.association.database_scope.clone(),
+            scope.project_revision,
+            scope.project_binding.clone(),
+        )
+    {
+        return Err(invalid("project changed during replacement review"));
+    }
+    Ok(copy.clone())
+}
+
+fn draft_binding(
+    root: &Path,
+    key: &Key,
+    scope: &SyncPlanReview,
+    plan: &GitNoteWritePlan,
+    preview: &str,
+) -> Result<String> {
+    Ok(mac(
+        key,
+        b"agent-rescue/sync-replacement-review/v1\0",
+        &[
+            root_scope(root, key)?.as_bytes(),
+            scope.digest.as_bytes(),
+            plan.digest().as_bytes(),
+            preview.as_bytes(),
+        ],
+    ))
+}
+
+/// Reversible plain-text display for private note and commit review. The
+/// original body/metadata are held only in the inert Git objects.
+fn escaped_review(body: &str) -> String {
+    let mut display = String::with_capacity(body.len());
+    for c in body.chars() {
+        if c == '\\' {
+            display.push_str("\\\\");
+        } else if c != '\n'
+            && (c.is_control()
+                || matches!(c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' |
+            '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' |
+            '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}'))
+        {
+            write!(&mut display, "\\u{{{:x}}}", c as u32).expect("writing to String cannot fail");
+        } else {
+            display.push(c);
+        }
+    }
+    display
+}
+
 fn check_links(file: &File, private: bool) -> Result<()> {
     #[cfg(unix)]
     {

@@ -652,3 +652,295 @@ fn legacy_scope_receipt_without_comparison_counts_keeps_original_mac_compatibili
     assert!(old[0].comparison_counts().is_none());
     assert_eq!(old[0].note_ids(), &[selected]);
 }
+
+fn replacement_copy(dir: &std::path::Path, body: &[u8]) -> u64 {
+    let lib = MemoryLibrary::new(dir);
+    let review = lib
+        .prepare_provider_import(
+            "com.example.docs",
+            "opaque-root",
+            "replacement-doc",
+            "Note.md",
+            body,
+        )
+        .unwrap();
+    let id = lib.commit_provider_import(review).unwrap().0;
+    lib.set_project_link(id, "project", false, true).unwrap();
+    id
+}
+fn commit_review() -> rescue_core::git_write_plan::GitCommitReview<'static> {
+    rescue_core::git_write_plan::GitCommitReview {
+        author_name: "Fixture",
+        author_email: "fixture@example.invalid",
+        unix_seconds: 1234,
+        timezone: "+0000",
+        message: "Review note replacement",
+    }
+}
+#[test]
+fn replacement_draft_is_exact_selected_copy_and_historical_existing_git_path_only() {
+    use rescue_core::git_write_plan::GitWriteObjectKind;
+    let (dir, anchor, _, _) = fixture();
+    let db = DatabaseStore::new(dir.path());
+    let store = SyncStateStore::new(dir.path());
+    let body = b"# private replacement\nwith exact bytes\r\n";
+    let selected = replacement_copy(dir.path(), body);
+    let remote = remote("owner");
+    let review = store
+        .prepare_association(&db, "project", anchor, &remote, None)
+        .unwrap();
+    let digest = review.digest().to_owned();
+    let assoc = store
+        .confirm_association(&db, review, &remote, &digest)
+        .unwrap();
+    let state_path = dir.path().join(".memory-sync-state.json");
+    let state_before = std::fs::read(&state_path).unwrap();
+    let draft = store
+        .prepare_replacement_draft(
+            &db,
+            "project",
+            assoc.revision(),
+            &remote,
+            selected,
+            &commit_review(),
+        )
+        .unwrap();
+    assert_eq!(draft.write_plan().path(), "Note.md");
+    assert_eq!(draft.write_plan().replacement_body().as_bytes(), body);
+    assert!(draft.display_body().contains("\\u{d}"));
+    assert_eq!(
+        draft.write_plan().intent().old_oid(),
+        remote.source().commit_id()
+    );
+    assert_eq!(
+        draft.write_plan().old_blob_id(),
+        "796e90dba6761fd6e44aed9b91fa535a6fb42872"
+    );
+    assert_ne!(
+        draft.write_plan().old_blob_id(),
+        draft.write_plan().new_blob_id()
+    );
+    assert!(!draft.as_str().contains("private replacement"));
+    let digest = draft.digest().to_owned();
+    let intent = store
+        .confirm_replacement_draft(&db, draft, &remote, &digest)
+        .unwrap();
+    assert!(!intent.intent().force() && !intent.intent().create() && !intent.intent().delete());
+    let replacement = intent
+        .objects()
+        .iter()
+        .find(|o| o.kind() == GitWriteObjectKind::Blob)
+        .unwrap();
+    assert_eq!(replacement.as_bytes(), body);
+    assert_eq!(std::fs::read(state_path).unwrap(), state_before);
+    assert!(store.receipts(&db, "project").unwrap().is_empty());
+}
+#[test]
+fn unchanged_local_only_and_wrong_vault_selected_copy_cannot_make_replacement_draft() {
+    let (dir, anchor, local_only, _) = fixture();
+    let db = DatabaseStore::new(dir.path());
+    let store = SyncStateStore::new(dir.path());
+    let unchanged = replacement_copy(dir.path(), b"fixture note\n");
+    let lib = MemoryLibrary::new(dir.path());
+    let review = lib
+        .prepare_provider_import(
+            "com.example.docs",
+            "other-root",
+            "same-path-doc",
+            "Note.md",
+            b"unrelated vault body",
+        )
+        .unwrap();
+    let wrong = lib.commit_provider_import(review).unwrap().0;
+    lib.set_project_link(wrong, "project", false, true).unwrap();
+    let remote = remote("owner");
+    let review = store
+        .prepare_association(&db, "project", anchor, &remote, None)
+        .unwrap();
+    let digest = review.digest().to_owned();
+    let assoc = store
+        .confirm_association(&db, review, &remote, &digest)
+        .unwrap();
+    for id in [unchanged, local_only, wrong] {
+        assert!(
+            store
+                .prepare_replacement_draft(
+                    &db,
+                    "project",
+                    assoc.revision(),
+                    &remote,
+                    id,
+                    &commit_review()
+                )
+                .is_err()
+        );
+    }
+}
+#[test]
+fn replacement_draft_confirmation_rejects_modified_scope_stale_copy_and_cross_database() {
+    let (dir, anchor, _, _) = fixture();
+    let db = DatabaseStore::new(dir.path());
+    let store = SyncStateStore::new(dir.path());
+    let selected = replacement_copy(dir.path(), b"new exact private body");
+    let remote = remote("owner");
+    let review = store
+        .prepare_association(&db, "project", anchor, &remote, None)
+        .unwrap();
+    let digest = review.digest().to_owned();
+    let assoc = store
+        .confirm_association(&db, review, &remote, &digest)
+        .unwrap();
+    let make = || {
+        store
+            .prepare_replacement_draft(
+                &db,
+                "project",
+                assoc.revision(),
+                &remote,
+                selected,
+                &commit_review(),
+            )
+            .unwrap()
+    };
+    assert!(
+        store
+            .confirm_replacement_draft(&db, make(), &remote, "wrong")
+            .is_err()
+    );
+    let draft = make();
+    let digest = draft.digest().to_owned();
+    assert!(
+        store
+            .confirm_replacement_draft(&db, draft, &super_remote(), &digest)
+            .is_err()
+    );
+    let other = tempfile::tempdir().unwrap();
+    let other_db = DatabaseStore::new(other.path());
+    other_db
+        .save(&Project::new("project", "Private Project").unwrap(), None)
+        .unwrap();
+    let draft = make();
+    let digest = draft.digest().to_owned();
+    assert!(
+        store
+            .confirm_replacement_draft(&other_db, draft, &remote, &digest)
+            .is_err()
+    );
+    let draft = make();
+    let digest = draft.digest().to_owned();
+    MemoryLibrary::new(dir.path())
+        .set_project_link(selected, "project", true, false)
+        .unwrap();
+    assert!(
+        store
+            .confirm_replacement_draft(&db, draft, &remote, &digest)
+            .is_err()
+    );
+    assert!(store.receipts(&db, "project").unwrap().is_empty());
+}
+
+#[test]
+fn replacement_draft_denies_cross_store_even_with_same_db_and_copy_ids() {
+    let (dir, anchor, _, _) = fixture();
+    let (other, other_anchor, _, _) = fixture();
+    let selected = replacement_copy(dir.path(), b"same copy body");
+    let other_selected = replacement_copy(other.path(), b"same copy body");
+    assert_eq!(selected, other_selected);
+    assert_eq!(anchor, other_anchor);
+    let db = DatabaseStore::new(dir.path());
+    let store = SyncStateStore::new(dir.path());
+    let other_store = SyncStateStore::new(other.path());
+    let remote = remote("owner");
+    let review = store
+        .prepare_association(&db, "project", anchor, &remote, None)
+        .unwrap();
+    let digest = review.digest().to_owned();
+    let assoc = store
+        .confirm_association(&db, review, &remote, &digest)
+        .unwrap();
+    let review = other_store
+        .prepare_association(&db, "project", other_anchor, &remote, None)
+        .unwrap();
+    let digest = review.digest().to_owned();
+    let other_assoc = other_store
+        .confirm_association(&db, review, &remote, &digest)
+        .unwrap();
+    assert_eq!(assoc.revision(), other_assoc.revision());
+    let draft = store
+        .prepare_replacement_draft(
+            &db,
+            "project",
+            assoc.revision(),
+            &remote,
+            selected,
+            &commit_review(),
+        )
+        .unwrap();
+    let digest = draft.digest().to_owned();
+    assert!(
+        other_store
+            .confirm_replacement_draft(&db, draft, &remote, &digest)
+            .is_err()
+    );
+}
+#[test]
+fn replacement_draft_rejects_new_case_folded_ambiguity_and_reassociation() {
+    let (dir, anchor, _, _) = fixture();
+    let selected = replacement_copy(dir.path(), b"new note");
+    let db = DatabaseStore::new(dir.path());
+    let store = SyncStateStore::new(dir.path());
+    let lib = MemoryLibrary::new(dir.path());
+    let remote = remote("owner");
+    let review = store
+        .prepare_association(&db, "project", anchor, &remote, None)
+        .unwrap();
+    let digest = review.digest().to_owned();
+    let assoc = store
+        .confirm_association(&db, review, &remote, &digest)
+        .unwrap();
+    let make = || {
+        store.prepare_replacement_draft(
+            &db,
+            "project",
+            assoc.revision(),
+            &remote,
+            selected,
+            &commit_review(),
+        )
+    };
+    let draft = make().unwrap();
+    let digest = draft.digest().to_owned();
+    let review = lib
+        .prepare_provider_import(
+            "com.example.docs",
+            "opaque-root",
+            "case-doc",
+            "note.md",
+            b"ambiguous case",
+        )
+        .unwrap();
+    let case_id = lib.commit_provider_import(review).unwrap().0;
+    lib.set_project_link(case_id, "project", false, true)
+        .unwrap();
+    assert!(
+        store
+            .confirm_replacement_draft(&db, draft, &remote, &digest)
+            .is_err()
+    );
+    assert!(make().is_err());
+    lib.remove(case_id).unwrap();
+    let draft = make().unwrap();
+    let digest = draft.digest().to_owned();
+    let review = store
+        .prepare_association(&db, "project", anchor, &remote, Some(assoc.revision()))
+        .unwrap();
+    let replacement_digest = review.digest().to_owned();
+    store
+        .confirm_association(&db, review, &remote, &replacement_digest)
+        .unwrap();
+    assert!(
+        store
+            .confirm_replacement_draft(&db, draft, &remote, &digest)
+            .is_err()
+    );
+}

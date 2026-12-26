@@ -10,6 +10,9 @@ use crate::{
     git_note_review::{ApprovedGitNote, GitNoteOrigin, GitNoteReview, GitNoteSelection},
     git_remote::public_github_endpoint,
     git_tree::{VerifiedTreeSnapshot, validate_wanted_tree},
+    git_write_plan::{
+        GitCommitReview, GitNoteWritePlan, GitNoteWriteSelection, prepare_git_note_write_plan,
+    },
     memory_library::validate_source_path,
 };
 use std::io;
@@ -174,6 +177,31 @@ impl VerifiedPublicGitSnapshot {
             path,
             blob_id: blob,
         }
+    }
+
+    /// Build an inert replacement plan from this exact historical snapshot,
+    /// never exposing the underlying pack or accepting alternate repo labels.
+    /// This is not authenticated destination evidence or a live branch lease.
+    pub(crate) fn prepare_replacement(
+        &self,
+        path: &str,
+        old_blob: &str,
+        body: &str,
+        review: &GitCommitReview<'_>,
+    ) -> io::Result<GitNoteWritePlan> {
+        prepare_git_note_write_plan(
+            &self.pack,
+            GitNoteWriteSelection {
+                owner: self.source.owner(),
+                repo: self.source.repo(),
+                branch: self.source.branch(),
+                reviewed_old_commit: self.source.commit_id(),
+                path,
+                reviewed_old_blob: old_blob,
+            },
+            body,
+            *review,
+        )
     }
 
     /// Consume the immutable selected snapshot and bind exactly one path and
