@@ -11,6 +11,7 @@ use std::path::PathBuf;
 enum Screen {
     Projects,
     Memory,
+    SyncReadiness,
     Notes,
     GitSnapshot,
     RemoteRefs,
@@ -59,6 +60,7 @@ enum Screen {
 enum Command {
     OpenProject(String),
     SearchHistory,
+    RefreshSyncReadiness,
     SearchNotes,
     ProjectNotes,
     AllNotes,
@@ -621,6 +623,50 @@ fn simulated_context_recipient<'a>(
         .filter(|agent| matches!(agent.kind(), AgentKind::Simulated))
 }
 
+/// A point-in-time local library inventory, not synchronization status.
+/// Historical source evidence is deliberately counted separately from app
+/// connection/authorization and device-runtime verification.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SyncReadinessFacts {
+    private_copies: usize,
+    project_linked: Option<usize>,
+    manual_copies: usize,
+    provider_relative: usize,
+    local_git: usize,
+    public_git: usize,
+}
+impl SyncReadinessFacts {
+    fn from_notes(
+        notes: &[rescue_core::memory_library::NoteSummary],
+        project_id: Option<&str>,
+    ) -> Self {
+        use rescue_core::git_note_review::GitNoteOrigin;
+        let mut facts = Self {
+            private_copies: notes.len(),
+            project_linked: project_id.map(|id| {
+                notes
+                    .iter()
+                    .filter(|n| n.project_ids.iter().any(|p| p == id))
+                    .count()
+            }),
+            ..Self::default()
+        };
+        for note in notes {
+            if note.provider_verified {
+                facts.provider_relative += 1;
+            } else if let Some(source) = note.git_source() {
+                match source.origin() {
+                    GitNoteOrigin::LocalSnapshot => facts.local_git += 1,
+                    GitNoteOrigin::PublicGitHubShallowFetch => facts.public_git += 1,
+                }
+            } else {
+                facts.manual_copies += 1;
+            }
+        }
+        facts
+    }
+}
+
 struct Controller {
     ui: Ui,
     screen: Screen,
@@ -643,6 +689,7 @@ struct Controller {
     checkpoint_review: Option<rescue_core::recovery::RecoveryPackage>,
     checkpoint_revisions: Vec<u64>,
     history_query: String,
+    sync_readiness: Option<SyncReadinessFacts>,
     notes_query: String,
     project_notes_filter: Option<String>,
     notes_page: usize,
@@ -737,6 +784,7 @@ impl Controller {
             checkpoint_review: None,
             checkpoint_revisions: Vec::new(),
             history_query: String::new(),
+            sync_readiness: None,
             notes_query: String::new(),
             project_notes_filter: None,
             notes_page: 0,
@@ -809,6 +857,7 @@ impl Controller {
         let cmd = match self.screen {
             Screen::Projects => return false,
             Screen::Memory => Command::Action(Action::Navigate(Route::Dashboard)),
+            Screen::SyncReadiness => Command::Screen(Screen::Memory),
             Screen::ImportPath | Screen::VaultSourcePath => Command::Screen(Screen::Notes),
             Screen::VaultSourceWaiting | Screen::VaultSourceReview => Command::CancelVaultSource,
             Screen::RemoteRefs => {
@@ -1020,6 +1069,12 @@ impl Controller {
             self.project_notes_filter = None;
             self.ui.refresh();
         }
+        if screen == Screen::SyncReadiness {
+            self.ui.refresh();
+            self.refresh_sync_readiness();
+        } else {
+            self.sync_readiness = None;
+        }
         if screen == Screen::Notes {
             self.refresh_notes();
         }
@@ -1168,6 +1223,11 @@ impl Controller {
     }
     fn memory_library(&self) -> rescue_core::memory_library::MemoryLibrary {
         rescue_core::memory_library::MemoryLibrary::new(&self.root)
+    }
+    fn refresh_sync_readiness(&mut self) {
+        self.sync_readiness = self.memory_library().list().ok().map(|notes| {
+            SyncReadinessFacts::from_notes(&notes, self.ui.project.as_ref().map(Project::id))
+        });
     }
     fn refresh_notes(&mut self) {
         let library = self.memory_library();
@@ -1893,8 +1953,20 @@ impl Controller {
                 self.refresh_relationships()?;
                 self.screen = Screen::Relationships;
             }
+            Command::RefreshSyncReadiness => {
+                if self.screen != Screen::SyncReadiness {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "open sync readiness first",
+                    ));
+                }
+                self.ui.refresh();
+                self.refresh_sync_readiness();
+            }
             Command::ProjectNotes => {
-                if !matches!(self.screen, Screen::Memory | Screen::Notes) {
+                if !matches!(
+                    self.screen,
+                    Screen::Memory | Screen::SyncReadiness | Screen::Notes
+                ) {
                     return Err(rescue_core::RescueError::Invalid("open Memory first"));
                 }
                 let id = self.project()?.id().to_owned();
@@ -3189,6 +3261,7 @@ impl Controller {
         let mut p = Presentation::new(match self.screen {
             Screen::Projects => "Projects",
             Screen::Memory => "Memory",
+            Screen::SyncReadiness => "Sync readiness",
             Screen::Notes => "Imported notes",
             Screen::GitSnapshot => "Git conflict snapshot",
             Screen::RemoteRefs => "Public Git remote",
@@ -4147,6 +4220,81 @@ impl Controller {
                 }
                 p.button("Cancel", Command::Screen(Screen::Note));
             }
+            Screen::SyncReadiness => {
+                p.widgets.push(Widget::FocusRow(
+                    "No authenticated sync".into(),
+                    "Private copies stay local unless you explicitly export them. No live vault session, account authorization or push.".into(),
+                    "Not connected".into(),
+                ));
+                p.heading("Observed on this device");
+                if let Some(facts) = &self.sync_readiness {
+                    p.info(
+                        "Private note copies",
+                        format!("{} stored locally", facts.private_copies),
+                        "Local",
+                    );
+                    if let Some(linked) = facts.project_linked {
+                        p.info(
+                            "Current workspace",
+                            format!("{linked} explicitly linked private copies"),
+                            "Local",
+                        );
+                    } else {
+                        p.secondary(
+                            "No workspace is currently open; project-linked count unavailable.",
+                        );
+                    }
+                    p.secondary(format!("{} manually imported · {} provider-relative · {} local Git snapshot · {} historical public GitHub snapshot",
+                        facts.manual_copies, facts.provider_relative, facts.local_git, facts.public_git));
+                    p.secondary("Source evidence describes earlier copy retrieval, not a verified live vault, current branch, device GitSync state or remote authorization.");
+                } else {
+                    p.error("Private library inventory unavailable. Counts cannot be verified; existing copies were not reset.");
+                }
+                p.button("Refresh local evidence", Command::RefreshSyncReadiness);
+
+                p.heading("Safe actions available now");
+                p.row(
+                    "Review private copies",
+                    "Read existing notes and explicitly export a reviewed Markdown body",
+                    "On device",
+                    Command::Screen(Screen::Notes),
+                );
+                if self.ui.project.is_some() {
+                    p.row(
+                        "Open workspace notes",
+                        "Explicit project links; no automatic sharing",
+                        "Local",
+                        Command::ProjectNotes,
+                    );
+                }
+                p.row(
+                    "Check a selected vault note",
+                    "Select a folder, resolve one relative path, review and import a private copy",
+                    "Manual",
+                    Command::Screen(Screen::VaultSourcePath),
+                );
+                p.row(
+                    "Inspect a public Git branch",
+                    "Anonymous refs, bounded tree and reviewed selected note; not account access",
+                    "Read only",
+                    Command::Screen(Screen::RemoteRefs),
+                );
+                p.row(
+                    "Inspect Git conflict snapshot",
+                    "Read a selected index copy without editing it",
+                    "Read only",
+                    Command::Screen(Screen::GitSnapshot),
+                );
+                p.info("Context for simulated agents", "Task detail can prepare local reviewed context metadata; nothing is delivered to real agents.", "Simulation");
+
+                p.heading("Before actual vault synchronization");
+                p.step("1 · Verify the intended vault", "Not linked. Select a folder and confirm the actual vault identity; physical picker and Obsidian parity still unverified.", false, true);
+                p.step("2 · Verify the intended repository", "Not authorized. Bind exact repository and branch to the vault, then verify authenticated access without storing credentials in notes.", false, false);
+                p.step("3 · Review a proposed change set", "Not available yet. Establish live revision and local status, compare exact changes, resolve conflicts explicitly.", false, false);
+                p.step("4 · Approve a write", "Not available yet. A future commit/push must be separately reviewed and confirmed. No automatic checkout, merge or push today.", false, false);
+                p.secondary("Manual Obsidian/GitSync transfer is separate. Agent Rescue has no observation of that app's actual sync result; verify on the phone before relying on it.");
+                p.button("Back to Memory", Command::Screen(Screen::Memory));
+            }
             Screen::Memory => {
                 let Some(project) = &self.ui.project else {
                     p.text("No project open");
@@ -4161,12 +4309,18 @@ impl Controller {
                 p.toolbar("Settings", Command::Screen(Screen::Settings));
                 p.widgets.push(Widget::FocusRow(
                     "Private memory".into(),
-                    "On this device · No vault connected".into(),
-                    "Offline".into(),
+                    "On this device · No live vault session".into(),
+                    "Local".into(),
                 ));
                 if !self.export_notice.is_empty() {
                     p.text(&self.export_notice);
                 }
+                p.row(
+                    "Sync readiness",
+                    "Review local evidence, manual actions and remaining connection gates",
+                    "Not connected",
+                    Command::Screen(Screen::SyncReadiness),
+                );
                 p.row(
                     "Imported notes",
                     "Read private copies of selected documents",
@@ -6066,6 +6220,7 @@ mod jni_bridge {
                                 | Screen::Projects
                                 | Screen::Recovery
                                 | Screen::Memory
+                                | Screen::SyncReadiness
                                 | Screen::Notes
                         )
                         && !s.controller.import_pending
@@ -6074,6 +6229,9 @@ mod jni_bridge {
                             s.controller.refresh_catalog();
                         } else if s.controller.screen == Screen::Notes {
                             s.controller.refresh_notes();
+                        } else if s.controller.screen == Screen::SyncReadiness {
+                            s.controller.ui.refresh();
+                            s.controller.refresh_sync_readiness();
                         } else {
                             s.controller.ui.refresh();
                             if s.controller.screen == Screen::Recovery {
@@ -7450,6 +7608,98 @@ mod tests {
         assert!(c.error.is_empty(), "{}", c.error);
     }
     #[test]
+    fn memory_exposes_sync_readiness_without_claiming_connection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Workspace");
+        command(&mut c, Command::Screen(Screen::Memory), "");
+        assert!(
+            c.presentation()
+                .widgets
+                .iter()
+                .any(|w| matches!(w,Widget::Row(title,_,_,_) if title=="Sync readiness"))
+        );
+    }
+
+    #[test]
+    fn sync_readiness_counts_local_evidence_without_assuming_a_connection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Workspace");
+        let project = c.project().unwrap().id().to_owned();
+        let lib = c.memory_library();
+        let manual = lib
+            .import_at_path(b"# Manual", Some("Notes/Manual.md"))
+            .unwrap()
+            .0;
+        lib.set_project_link(manual, &project, false, true).unwrap();
+        let provider = lib
+            .prepare_provider_import(
+                "com.example.documents",
+                "root",
+                "doc",
+                "Notes/Provider.md",
+                b"# Provider",
+            )
+            .unwrap();
+        lib.commit_provider_import(provider).unwrap();
+        let (_, candidate) = public_note_fixture("# Historical local Git note");
+        let digest = candidate.review().digest().to_owned();
+        let approved = candidate.confirm(&digest);
+        // The candidate is consuming; capture digest independently before confirmation.
+        // This local fixture can never count as a public network observation.
+        lib.import_approved_git_note(approved.unwrap()).unwrap();
+        command(&mut c, Command::Screen(Screen::Memory), "");
+        command(&mut c, Command::Screen(Screen::SyncReadiness), "");
+        assert_eq!(
+            c.sync_readiness,
+            Some(SyncReadinessFacts {
+                private_copies: 3,
+                project_linked: Some(1),
+                manual_copies: 1,
+                provider_relative: 1,
+                local_git: 1,
+                public_git: 0
+            })
+        );
+        let widgets = format!("{:?}", c.presentation().widgets);
+        assert!(widgets.contains("No authenticated sync"));
+        assert!(widgets.contains("Simulation"));
+        assert!(widgets.contains("historical public GitHub snapshot"));
+        assert!(!widgets.contains("Historical local Git note"));
+        assert!(!widgets.contains("Notes/Manual.md"));
+        assert!(
+            !c.presentation()
+                .widgets
+                .iter()
+                .any(|w| matches!(w, Widget::Input { .. } | Widget::ContextInput(..)))
+        );
+        lib.import(b"# Another local note").unwrap();
+        command(&mut c, Command::RefreshSyncReadiness, "");
+        assert_eq!(c.sync_readiness.as_ref().unwrap().private_copies, 4);
+        assert!(c.back());
+        assert_eq!(c.screen, Screen::Memory);
+        assert!(c.sync_readiness.is_none());
+    }
+
+    #[test]
+    fn sync_readiness_unknown_storage_is_not_a_zero_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        c.memory_library().import(b"# Existing").unwrap();
+        let path = tmp.path().join(".memory-library.json");
+        std::fs::write(&path, b"invalid snapshot").unwrap();
+        command(&mut c, Command::Screen(Screen::SyncReadiness), "");
+        assert!(c.sync_readiness.is_none());
+        let widgets = format!("{:?}", c.presentation().widgets);
+        assert!(widgets.contains("Counts cannot be verified"));
+        assert!(!widgets.contains("0 stored locally"));
+        assert_eq!(std::fs::read(path).unwrap(), b"invalid snapshot");
+    }
+
+    #[test]
     fn export_host_presentation_fixtures() {
         fn escape(s: &str) -> String {
             s.replace('&', "&amp;")
@@ -7499,6 +7749,9 @@ mod tests {
         dump(c.presentation(), "Overview / empty", &mut out);
         command(&mut c, Command::Screen(Screen::Memory), "");
         dump(c.presentation(), "Memory / empty", &mut out);
+        command(&mut c, Command::Screen(Screen::SyncReadiness), "");
+        dump(c.presentation(), "Memory / sync readiness", &mut out);
+        assert!(c.back());
         command(&mut c, Command::Screen(Screen::RemoteRefs), "");
         dump(c.presentation(), "Public Git / ready", &mut out);
         command(&mut c, Command::CheckRemote, "owner/repo");
