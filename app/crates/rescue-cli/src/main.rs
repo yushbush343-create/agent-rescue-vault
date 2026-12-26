@@ -2,7 +2,7 @@ use rescue_core::memory_export::{render_task_history, write_new_markdown};
 use rescue_core::{Project, TaskState, database::DatabaseStore as Store};
 use std::path::{Path, PathBuf};
 fn usage() -> &'static str {
-    "usage: rescue-cli <store-dir> <projects | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | inspect-git-checkout CHECKOUT sha1|sha256 [--show-paths] | check-public-remote OWNER REPO | inspect-public-pack OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-tree-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-shallow-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-shallow-tree-response ADVERTISEMENT_FILE RESPONSE_FILE BRANCH REVIEWED_SHA1 | inspect-public-note OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | inspect-pack-shallow-note-response ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | compare-pack-shallow-snapshots OWNER REPO BRANCH BEFORE_AD BEFORE_RESPONSE BEFORE_SHA1 AFTER_AD AFTER_RESPONSE AFTER_SHA1 | reconcile-note VAULT_ID NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE> (each reconciliation SOURCE: absent or file:PATH; Unix only)"
+    "usage: rescue-cli <store-dir> <projects | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | inspect-git-checkout CHECKOUT sha1|sha256 [--show-paths] | check-public-remote OWNER REPO | inspect-public-pack OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-tree-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-shallow-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-shallow-tree-response ADVERTISEMENT_FILE RESPONSE_FILE BRANCH REVIEWED_SHA1 | inspect-public-note OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | inspect-pack-shallow-note-response ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | compare-pack-shallow-snapshots OWNER REPO BRANCH BEFORE_AD BEFORE_RESPONSE BEFORE_SHA1 AFTER_AD AFTER_RESPONSE AFTER_SHA1 | plan-pack-shallow-note-write ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH OLD_COMMIT PATH OLD_BLOB REPLACEMENT_FILE AUTHOR_METADATA_FILE MESSAGE_FILE | reconcile-note VAULT_ID NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE> (each reconciliation SOURCE: absent or file:PATH; author metadata file: four UTF-8 lines name/email/Unix seconds/timezone; Unix file reads only)"
 }
 /// Read only a caller-selected regular snapshot. Missing or inaccessible
 /// files are errors, never evidence of a deleted note. The input is not
@@ -284,6 +284,32 @@ fn print_checkout_observation(
     }
 }
 
+/// A metadata-only rehearsal; no approval, object/pack persistence, remote
+/// receipt or body display. Exact author, message and replacement bytes are
+/// selected in bounded files rather than exposing them in shell arguments.
+fn print_note_write_plan(plan: &rescue_core::git_write_plan::GitNoteWritePlan) {
+    let intent = plan.intent();
+    println!("Offline selected-note write plan (not approval, remote attestation or execution)");
+    println!("Source labels: {:?}/{:?}", intent.owner(), intent.repo());
+    println!("Branch: {:?}", intent.branch());
+    println!("Path: {:?}", plan.path());
+    println!("Old commit: {}", intent.old_oid());
+    println!("Proposed commit: {}", intent.new_oid());
+    println!("Old root tree: {}", plan.root_before());
+    println!("Proposed root tree: {}", plan.root_after());
+    println!("Old blob: {}", plan.old_blob_id());
+    println!("Proposed blob: {}", plan.new_blob_id());
+    println!("Generated objects: {}", plan.objects().len());
+    println!("Replacement bytes: {}", plan.replacement_body().len());
+    println!(
+        "Force: {}; delete: {}; create: {}",
+        intent.force(),
+        intent.delete(),
+        intent.create()
+    );
+    println!("Plan digest: {}", plan.digest());
+}
+
 fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let [root, command, rest @ ..] = args else {
         return Err(usage().into());
@@ -332,6 +358,90 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 "Read-only selected note snapshots (not live Git status or verified ancestry)"
             );
             println!("{:?}", result.kind());
+            return Ok(());
+        }
+        (
+            "plan-pack-shallow-note-write",
+            [
+                advertisement_file,
+                response_file,
+                owner,
+                repo,
+                branch,
+                old_commit,
+                path,
+                old_blob,
+                replacement_file,
+                author_metadata_file,
+                message_file,
+            ],
+        ) => {
+            use rescue_core::{
+                git_fetch::{
+                    MAX_PACK_BYTES, MAX_SHALLOW_RESPONSE_OVERHEAD, decode_fetch_pack,
+                    prepare_shallow_branch_fetch, verify_fetch_envelope,
+                },
+                git_remote::MAX_ADVERTISEMENT_BYTES,
+                git_write_plan::{
+                    GitCommitReview, GitNoteWriteSelection, prepare_git_note_write_plan,
+                },
+                memory_library::MAX_NOTE_BYTES,
+            };
+            const MAX_AUTHOR_FILE_BYTES: usize = 1024;
+            const MAX_MESSAGE_FILE_BYTES: usize = 512;
+            let ad = read_regular_snapshot(advertisement_file, MAX_ADVERTISEMENT_BYTES)?;
+            let request = prepare_shallow_branch_fetch(&ad, branch)?;
+            if request.object_id() != old_commit {
+                return Err(
+                    "selected old branch tip changed; review the advertisement again".into(),
+                );
+            }
+            let response = read_regular_snapshot(
+                response_file,
+                MAX_PACK_BYTES + MAX_SHALLOW_RESPONSE_OVERHEAD,
+            )?;
+            let pack = decode_fetch_pack(&request, &verify_fetch_envelope(&request, &response)?)?;
+            let replacement = read_regular_snapshot(replacement_file, MAX_NOTE_BYTES)?;
+            let replacement =
+                std::str::from_utf8(&replacement).map_err(|_| "replacement must be UTF-8")?;
+            let author = read_regular_snapshot(author_metadata_file, MAX_AUTHOR_FILE_BYTES)?;
+            let author =
+                std::str::from_utf8(&author).map_err(|_| "author metadata must be UTF-8")?;
+            let mut fields = author.lines();
+            let (Some(author_name), Some(author_email), Some(unix_seconds), Some(timezone), None) = (
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+            ) else {
+                return Err("author metadata requires exactly four lines: name, email, Unix seconds, timezone".into());
+            };
+            let unix_seconds = unix_seconds
+                .parse::<i64>()
+                .map_err(|_| "invalid author Unix seconds")?;
+            let message = read_regular_snapshot(message_file, MAX_MESSAGE_FILE_BYTES)?;
+            let message = std::str::from_utf8(&message).map_err(|_| "message must be UTF-8")?;
+            let plan = prepare_git_note_write_plan(
+                &pack,
+                GitNoteWriteSelection {
+                    owner,
+                    repo,
+                    branch,
+                    reviewed_old_commit: old_commit,
+                    path,
+                    reviewed_old_blob: old_blob,
+                },
+                replacement,
+                GitCommitReview {
+                    author_name,
+                    author_email,
+                    unix_seconds,
+                    timezone,
+                    message,
+                },
+            )?;
+            print_note_write_plan(&plan);
             return Ok(());
         }
         (
