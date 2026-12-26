@@ -24,6 +24,20 @@ final class CredentialWorkerPolicy {
             this.session=session;this.request=request;this.owner=owner;this.repo=repo;
             this.purpose=purpose;this.branch=branch;this.reviewedOid=reviewedOid;
         }
+        /** Exact dedicated renderer contract: only two authenticated read purposes. */
+        static Review fromRenderer(long session,long request,String owner,String repo,String branch,
+                String oid,int purpose){
+            if(purpose==1&&"".equals(branch)&&"".equals(oid))return refs(session,request,owner,repo);
+            if(purpose==2)return tree(session,request,owner,repo,branch,oid);
+            return null;
+        }
+        int wirePurpose(){
+            switch(purpose){
+                case REF_DISCOVERY:return 1;
+                case SHALLOW_TREE:return 2;
+                default:throw new IllegalStateException("Unsupported credential purpose");
+            }
+        }
         static Review refs(long session,long request,String owner,String repo){
             if(!validTarget(session,request,owner,repo))return null;
             return new Review(session,request,owner,repo,Purpose.REF_DISCOVERY,"","");
@@ -50,12 +64,12 @@ final class CredentialWorkerPolicy {
         // Early input-shape checks only. Rust's validated Git ref type is authoritative.
         private static boolean validBranch(String value){
             if(value==null||value.isEmpty()||value.length()>245||value.startsWith("/")||value.endsWith("/")
-                    ||value.endsWith(".")||value.contains("..")||value.contains("@{")||"@".equals(value))return false;
+                    ||value.endsWith(".")||value.contains("..")||value.contains("@{"))return false;
             for(String part:value.split("/",-1))
                 if(part.isEmpty()||part.startsWith(".")||part.endsWith(".lock")||credentialShaped(part))return false;
             for(int i=0;i<value.length();i++){
                 char c=value.charAt(i);
-                if(c<0x21||c>0x7e||"~^:?*[\\]".indexOf(c)>=0)return false;
+                if(c<0x21||c>0x7e||"~^:?*[\\".indexOf(c)>=0)return false;
             }
             return true;
         }

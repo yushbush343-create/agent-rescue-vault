@@ -38,6 +38,7 @@ final class LayoutPolicy {
             case "Sync plan history": case "Review authenticated access": case "Authenticated Git credential entry":
             case "Authenticated Git read": case "Review credentialed Git target":
             case "Review one-time Git read": case "One-time Git credential entry": case "Credentialed Git refs result":
+            case "Credentialed Git tree result":
                 return true;
             default:return false;
         }
@@ -59,7 +60,8 @@ final class LayoutPolicy {
         return "Review exact context".equals(title)||"Review vault source".equals(title)
                 ||"Review downloaded Git note".equals(title)||"Read note".equals(title)
                 ||"Context preparation history".equals(title)||"Review private note export".equals(title)
-                ||"Review local sync plan".equals(title);
+                ||"Review local sync plan".equals(title)||"Credentialed Git refs result".equals(title)
+                ||"Credentialed Git tree result".equals(title);
     }
     static boolean reviewPageButton(String screen,String button) {
         if("Review exact context".equals(screen)||"Review vault source".equals(screen)||"Review local sync plan".equals(screen))
@@ -72,6 +74,10 @@ final class LayoutPolicy {
             return "Next receipts".equals(button)||"Previous receipts".equals(button);
         if("Review private note export".equals(screen))
             return "Next export page".equals(button)||"Previous export page".equals(button);
+        if("Credentialed Git refs result".equals(screen))
+            return "Next branches".equals(button)||"Previous branches".equals(button);
+        if("Credentialed Git tree result".equals(screen))
+            return "Next paths".equals(button)||"Previous paths".equals(button);
         return false;
     }
     static boolean reviewPageAnchor(String screen,String text,int role) {
@@ -86,6 +92,10 @@ final class LayoutPolicy {
             return role==1&&text.matches("Page [1-9][0-9]* of [1-9][0-9]*");
         if("Review private note export".equals(screen)||"Review local sync plan".equals(screen))
             return role==2&&text.matches("Review page [1-9][0-9]* of [1-9][0-9]*");
+        if("Credentialed Git refs result".equals(screen))
+            return role==1&&text.matches("Branches page [1-9][0-9]* of [1-9][0-9]*");
+        if("Credentialed Git tree result".equals(screen))
+            return role==2&&text.matches("Markdown paths page [1-9][0-9]* of [1-9][0-9]*");
         return false;
     }
     static boolean jumpReviewPage(boolean pageAction,boolean sameDestination,String oldScreen,String newScreen) {

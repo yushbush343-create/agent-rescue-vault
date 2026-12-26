@@ -241,3 +241,34 @@ explicit review after lifecycle invalidation.
 
 No real credential, account, repository mutation, synchronization or
 physical Android runtime verification is implied by the opt-in build gates.
+
+
+## QA27 wave 5: separate credentialed shallow-tree review
+
+The Java renderer contract admits exactly purpose 1 (refs with empty branch/OID)
+or purpose 2 (one exact reviewed branch and lowercase SHA-1 commit). A single
+typed immutable Review.fromRenderer boundary constructs the credential task;
+the same review supplies its wire purpose on the native worker call. No
+receive-pack/write purpose is available through this Java widget, including
+malformed/unknown purpose values. Branch shape checks mirror full refs/heads
+syntax for ordinary ASCII labels; Rust remains authoritative for Git validation
+and actual scope. Common token-shaped label components are refused.
+
+Credentialed refs and shallow-tree result screens are private and protected
+by the secure-window policy. Their explicit Previous/Next controls focus the
+new Branches/Markdown paths page counter and retain normal scroll/accessibility
+navigation. Selecting a reviewed historical credentialed ref does not authorize
+a tree request by itself. Rust must register a new exact review token; Java
+requires newly entered username/token buffers, never reuses the earlier
+credentials or approval, and rejects stale purpose/scope/review objects and
+duplicate completions. Cancellation after a native worker returns but before
+UI delivery still discards the result. Tests observe both old and new synthetic
+credential buffers overwritten and verify the exact typed reviewed branch/OID
+and purpose passed to the test worker, not a live server.
+
+The repeatable host runner checks default Java bytecode is a no-op, enabled
+bytecode contains the typed renderer contract and masked-field path, runs
+all host policy harnesses and repeats credential source/ABI/ownership tests
+on the generated opt-in class variant. Both feature variants compile against
+API 35; shell tests verify exact JNI symbol gates. Actual authenticated HTTP,
+physical Android behavior and GitSync synchronization are still separate gates.

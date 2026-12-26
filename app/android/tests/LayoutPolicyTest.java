@@ -40,7 +40,8 @@ public class LayoutPolicyTest {
                 "Reconciliation label","Choose reconciliation copies","Local reconciliation result",
                 "Choose sync comparison copies","Review local sync plan","Sync plan receipt","Sync plan history",
                 "Review authenticated access","Authenticated Git credential entry","Authenticated Git read",
-                "Review credentialed Git target","Review one-time Git read","One-time Git credential entry","Credentialed Git refs result"};
+                "Review credentialed Git target","Review one-time Git read","One-time Git credential entry","Credentialed Git refs result",
+                "Credentialed Git tree result"};
         for(String title:privateScreens){
             if(!LayoutPolicy.secureWindow(title))throw new AssertionError("private screen unprotected: "+title);
             checked++;
@@ -78,7 +79,9 @@ public class LayoutPolicyTest {
                 {"Read note","Next text page","Previous text page","Copy 2 · Page 2 of 4","1"},
                 {"Context preparation history","Next receipts","Previous receipts","Page 2 of 4","1"},
                 {"Review private note export","Next export page","Previous export page","Review page 2 of 4","2"},
-                {"Review local sync plan","Next review page","Previous review page","Review page 2 of 4","2"}};
+                {"Review local sync plan","Next review page","Previous review page","Review page 2 of 4","2"},
+                {"Credentialed Git refs result","Next branches","Previous branches","Branches page 2 of 4","1"},
+                {"Credentialed Git tree result","Next paths","Previous paths","Markdown paths page 3 of 6","2"}};
         for(String[] page:pages){
             int role=Integer.parseInt(page[4]);
             if(!LayoutPolicy.pagedReview(page[0])

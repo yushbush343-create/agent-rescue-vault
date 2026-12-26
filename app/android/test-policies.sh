@@ -56,7 +56,7 @@ echo "Default credential-entry method bytecode is a no-op."
 # Explicit inventory keeps omitted or renamed tests from silently disappearing.
 # Minimum case counts are an additional regression guard; adding cases is fine.
 HARNESS=(LayoutPolicyTest MotionPolicyTest PublicTreeGateTest VaultImportGateTest VaultTreePolicyTest MarkdownExportPolicyTest CredentialEntryPolicyTest VaultAssociationPolicyTest CredentialWorkerPolicyTest)
-MINIMUM=(109 36 46 39 44 47 47 67 76)
+MINIMUM=(112 36 46 39 44 47 47 67 104)
 SOURCES=()
 for name in "${HARNESS[@]}"; do
     test -f "$HERE/tests/$name.java"
@@ -100,7 +100,13 @@ apk_auth_git_write_java "$STAGE/AuthGitBuildConfig.java"
 mapfile -d '' AUTH_SOURCES < <(find "$HERE/src" -type f -name '*.java' ! -name AuthGitBuildConfig.java -print0 | sort -z)
 AUTH_SOURCES+=("$STAGE/AuthGitBuildConfig.java")
 "${JAVAC[@]}" -encoding UTF-8 -source 8 -target 8 -bootclasspath "$ANDROID_JAR"     -d "$STAGE/auth-bridge" "${AUTH_SOURCES[@]}"
-printf 'Opt-in Android Java bridge compiled; repeating credential ABI/ownership policy with enabled flag.
-'
-java -Dagentrescue.auth.expected=true -cp "$STAGE/tests:$STAGE/auth-bridge:$ANDROID_JAR"     dev.agentrescue.mobile.CredentialWorkerPolicyTest
+on_code="$(credential_entry_code "$STAGE/auth-bridge")"
+if ! grep -Fq 'SecureCredentialFields.configure' <<<"$on_code" \
+        || ! grep -Fq 'CredentialWorkerPolicy$Review.fromRenderer' <<<"$on_code"; then
+    echo "Opt-in Java artifact missing dedicated credential-entry path or typed source/purpose contract." >&2
+    exit 65
+fi
+printf 'Opt-in Android Java bridge compiled; repeating credential ABI, refs/tree source contract, and worker ownership policy with enabled flag.\n'
+java -Dagentrescue.auth.expected=true -cp "$STAGE/tests:$STAGE/auth-bridge:$ANDROID_JAR" \
+    dev.agentrescue.mobile.CredentialWorkerPolicyTest
 bash "$HERE/test-auth-build-policy.sh"

@@ -51,3 +51,46 @@ not evidence of a completed physical acceptance run.
    were written. Rotate or recreate Activity during picker/write and verify
    stale results cannot select a fresh export; an interrupted provider write
    may leave an empty or partial file, so check the selected destination.
+
+
+## Credentialed read preview: additional physical acceptance (not completed)
+
+Use only an explicitly opted-in build; the ordinary build must never expose
+credential entry. First exercise cancellation and masking with disposable
+synthetic input without submitting an external request. A live private-repo
+test requires the owner's separate intentional approval and user-entered
+read-scoped token for a disposable authorized test repository, directly in
+the protected native field, never in chat, screenshots, logs or notes.
+
+1. At normal and 200% font size, dark/light and portrait/landscape, open the
+   exact credentialed target review, one-time review and masked entry.
+   Verify the displayed owner/repository and read purpose. Username and token
+   fields must be distinct, token masked, no saved/autofill suggestions or
+   keyboard personalization, no credential in recent-app snapshots or
+   screenshots. A known token-shaped paste in the ordinary target field
+   should be cleared, not treated as a repository.
+2. Enter dummy text then cancel, Back, background, rotate or recreate the
+   Activity before submission. Both fields must clear; reopening requires
+   a new explicit review/token, not restored text. Check that a stale callback
+   cannot populate the replacement screen. With TalkBack, labels and cancel/
+   submit controls must be reachable and must not announce plaintext token.
+3. After separate authorized refs read, choose a branch and confirm the
+   exact reviewed tip before opening a fresh masked credential entry.
+   Verify the previous username/token are not restored, stale review/tip
+   cannot silently retrieve a different tree, and only bounded tree metadata
+   (not note bodies or checkout) becomes visible. No submission may happen
+   automatically on page navigation, rotation or app resume.
+4. At 200% font and TalkBack, visit previous/next Branches and Markdown paths
+   pages. Source labels and SHA-1 fields must wrap without ellipsis or clipped
+   controls; page counter should receive focus/announcement without activation.
+   Screenshot protection must remain active for private refs/tree results
+   and only clear after a nonprivate replacement screen is drawn.
+5. Cancel while credentialed read is running, background immediately on
+   completion, and retry from a fresh review. A departed result must not
+   reappear. A running native read may finish despite cancellation; do not
+   imply network I/O was forcibly stopped. Other storage/network work remains
+   blocked until the actual worker returns. No credentialed write or push
+   controls should exist in this preview.
+
+Record device/build feature flag, actual runtime observations and failures.
+Do not mark these physical acceptance items complete from the JVM/SDK gates.

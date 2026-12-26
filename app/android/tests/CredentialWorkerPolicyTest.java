@@ -23,6 +23,18 @@ public final class CredentialWorkerPolicyTest {
     }
     public static void main(String[] args) throws Exception{
         CredentialWorkerPolicy gate=new CredentialWorkerPolicy();
+        // Renderer ABI admits precisely the two read purposes; no write or
+        // branch metadata on a refs request, and SHA-1 must be exact/lowercase.
+        ok(CredentialWorkerPolicy.Review.fromRenderer(1,1,"example","repo","","",1)!=null);
+        ok(CredentialWorkerPolicy.Review.fromRenderer(1,1,"example","repo","main","a".repeat(40),2)!=null);
+        ok(CredentialWorkerPolicy.Review.fromRenderer(1,1,"example","repo","main","",1)==null);
+        ok(CredentialWorkerPolicy.Review.fromRenderer(1,1,"example","repo","","a".repeat(40),1)==null);
+        ok(CredentialWorkerPolicy.Review.fromRenderer(1,1,"example","repo","","",2)==null);
+        ok(CredentialWorkerPolicy.Review.fromRenderer(1,1,"example","repo","main","A".repeat(40),2)==null);
+        for(int rejectedPurpose:new int[]{-1,0,3,4,99})
+            ok(CredentialWorkerPolicy.Review.fromRenderer(1,1,"example","repo","main","a".repeat(40),rejectedPurpose)==null);
+        ok(CredentialWorkerPolicy.Review.tree(1,1,"example","repo","feature/foo]bar","a".repeat(40))!=null);
+        ok(CredentialWorkerPolicy.Review.tree(1,1,"example","repo","@","a".repeat(40))!=null);
         ok(refs(0,1)==null);
         ok(refs(1,0)==null);
         ok(CredentialWorkerPolicy.Review.refs(1,1,"bad/url","repo")==null);
@@ -158,6 +170,52 @@ public final class CredentialWorkerPolicyTest {
         ok(!RescueActivity.PublicTreeGate.releaseNetwork(reserved)
                 &&RescueActivity.PublicTreeGate.networkBusy());
         ok(RescueActivity.PublicTreeGate.releaseNetwork(later));
+        // Fresh refs -> exact tree review. Old refs credentials and review
+        // cannot authorize a tree, differently scoped tree, or write purpose.
+        CredentialWorkerPolicy sequence=new CredentialWorkerPolicy();
+        CredentialWorkerPolicy.Review refs=CredentialWorkerPolicy.Review.fromRenderer(3,11,"Owner","repo","","",1);
+        ok(refs.wirePurpose()==1&&sequence.begin(refs));
+        CredentialWorkerPolicy.Task refTask=sequence.submit(refs,USER,TOKEN);
+        refTask.run((r,u,t)->{
+            captured[0]=u;captured[1]=t;
+            return r.wirePurpose()==1&&r.branch.isEmpty()&&r.reviewedOid.isEmpty();
+        });
+        byte[] oldUser=captured[0],oldToken=captured[1];
+        ok(sequence.complete(refTask,3,11)==1&&zero(oldUser)&&zero(oldToken));
+        CredentialWorkerPolicy.Review exactTree=CredentialWorkerPolicy.Review.fromRenderer(3,12,"Owner",
+                "repo","feature/fresh","0123456789abcdef0123456789abcdef01234567",2);
+        ok(!sequence.begin(refs));
+        ok(exactTree.wirePurpose()==2&&sequence.begin(exactTree));
+        ok(sequence.submit(refs,USER,TOKEN)==null);
+        ok(sequence.submit(CredentialWorkerPolicy.Review.tree(3,12,"Owner","repo","feature/other",
+                exactTree.reviewedOid),USER,TOKEN)==null);
+        ok(sequence.submit(CredentialWorkerPolicy.Review.tree(3,12,"Owner","repo","feature/fresh",
+                "a".repeat(40)),USER,TOKEN)==null);
+        ok(sequence.submit(CredentialWorkerPolicy.Review.tree(3,12,"Other","repo","feature/fresh",
+                exactTree.reviewedOid),USER,TOKEN)==null);
+        ok(sequence.complete(refTask,3,11)==0&&sequence.busy());
+        CredentialWorkerPolicy.Task treeTask=sequence.submit(exactTree,new StringBuilder("fresh-user"),
+                new StringBuilder("different_test_only"));
+        ok(treeTask!=null);
+        treeTask.run((r,u,t)->{
+            captured[0]=u;captured[1]=t;
+            return r==exactTree&&r.wirePurpose()==2&&r.owner.equals("Owner")&&r.repo.equals("repo")
+                    &&r.branch.equals("feature/fresh")&&r.reviewedOid.equals("0123456789abcdef0123456789abcdef01234567")
+                    &&u!=oldUser&&t!=oldToken;
+        });
+        ok(zero(captured[0])&&zero(captured[1])&&zero(oldUser)&&zero(oldToken));
+        // Once native worker returned, background/rotation before UI delivery
+        // still discards the result; a fresh reviewed request is required.
+        sequence.discard(exactTree);
+        ok(sequence.complete(treeTask,3,12)==0&&!sequence.begin(exactTree));
+        CredentialWorkerPolicy.Review freshTree=CredentialWorkerPolicy.Review.tree(3,13,"Owner","repo",
+                exactTree.branch,exactTree.reviewedOid);
+        ok(sequence.begin(freshTree));
+        sequence.discard(refs);
+        ok(sequence.busy());
+        CredentialWorkerPolicy.Task freshTask=sequence.submit(freshTree,USER,TOKEN);
+        freshTask.run((r,u,t)->r.wirePurpose()==2);
+        ok(sequence.complete(freshTask,3,13)==1);
         System.out.println("Credential worker policy: "+checked+" cases passed");
     }
 }

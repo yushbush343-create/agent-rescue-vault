@@ -664,11 +664,8 @@ public final class RescueActivity extends Activity {
         // A new reviewed attempt supersedes only a cleared or idle previous
         // request. Even immediate failures are delivered asynchronously.
         lastCredentialRequest=requestId;
-        CredentialWorkerPolicy.Review review=null;
-        if(purpose==1&&"".equals(branch)&&"".equals(reviewedOid))
-            review=CredentialWorkerPolicy.Review.refs(owner,requestId,repoOwner,repo);
-        else if(purpose==2)
-            review=CredentialWorkerPolicy.Review.tree(owner,requestId,repoOwner,repo,branch,reviewedOid);
+        CredentialWorkerPolicy.Review review=CredentialWorkerPolicy.Review.fromRenderer(
+                owner,requestId,repoOwner,repo,branch,reviewedOid,purpose);
         if(review==null||content==null||storageWorkPending()||networkWorkPending()
                 ||!PublicTreeGate.reserveNetwork(review)){
             postAuthenticatedStatus(owner,requestId,2);return;
@@ -766,7 +763,7 @@ public final class RescueActivity extends Activity {
                     @Override public boolean run(CredentialWorkerPolicy.Review exact,byte[] username,byte[] token){
                         RescueActivity live=activity.get();
                         if(live==null)return false;
-                        int purpose=exact.purpose==CredentialWorkerPolicy.Purpose.REF_DISCOVERY?1:2;
+                        int purpose=exact.wirePurpose();
                         return live.nativeFetchAuthenticatedGit(exact.session,exact.request,exact.owner,exact.repo,
                                 exact.branch,exact.reviewedOid,purpose,username,token);
                     }
