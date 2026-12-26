@@ -135,3 +135,15 @@
 - 35 controller fixture states; 10 comparison viewport/theme checks no overflow or JS errors, not native device screenshots.
 - QA20 SHA256 b1d41c44ac058bbe6bc030fe919571696f7c101e5859836e712e27c3be831dda. Same preview package/signing identity as QA17–19.
 - No physical Android, actual Git repository conflict/merge, or live sync verified.
+
+## QA21 — real staged Git conflict inspection
+- 159 Rust tests passed; no failures or skips. Actual Git fixtures cover
+  SHA-1 v2/v4, SHA-256, clean marker text, malformed/corrupt/split/oversize,
+  symlink rejection, UI pagination and snapshot lifecycle.
+- 90 JVM layout/motion policy checks; fmt, host and ARM64 Clippy passed.
+- Official NDK r27d/API 35/build tools 35.0.0 checksums verified; APK build
+  initially rejected Java lambda bootclasspath linkage, fixed with native
+  Runnable syntax and rebuilt. Signed ARM64 APK passed JNI, ELF, ZIP and
+  v2/v3 signature gates. QA21 label and version verified.
+- SHA256 62b0fc52c4a85033a89c873ca03312605b54498bc0498bd4e04e6c341ec4197c.
+- No Android runtime or live GitSync/transport verification.

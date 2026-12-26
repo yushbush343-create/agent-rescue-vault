@@ -89,7 +89,8 @@ public final class RescueActivity extends Activity {
     }
     @Override protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data);
-        if(request==IMPORT_MARKDOWN_REQUEST){readMarkdownResult(result,data);return;}
+        if(request==IMPORT_MARKDOWN_REQUEST){if(!importGit)readMarkdownResult(result,data);return;}
+        if(request==IMPORT_GIT_INDEX_REQUEST){if(importGit)readGitIndexResult(result,data);return;}
         if(request!=MARKDOWN_REQUEST||!exportPicking)return;
         exportPicking=false;
         final long owner=session;
@@ -122,7 +123,65 @@ public final class RescueActivity extends Activity {
     private native void nativeImportedMarkdown(long session,String text,int status);
     private static final int IMPORT_MARKDOWN_REQUEST=17307;
     private static final int MAX_IMPORT_MARKDOWN_BYTES=65536;
-    private boolean importPicking,importReading;
+    private boolean importPicking,importReading,importGit;
+    private native void nativeImportedGitIndex(long session,byte[] data,int status);
+    private static final int IMPORT_GIT_INDEX_REQUEST=17308;
+    private static final int MAX_GIT_INDEX_BYTES=2*1024*1024;
+    private void reportGitIndex(long owner,byte[] bytes,int status){
+        if(owner!=0&&session==owner&&!isDestroyed())nativeImportedGitIndex(owner,bytes,status);
+    }
+    private void beginGitIndexImport(){
+        if(session==0)return;
+        final long owner=session;
+        if(importPicking||importReading||exportPicking||exportWriting){
+            new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){reportGitIndex(owner,new byte[0],2);}});
+            return;
+        }
+        Intent open=new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        open.addCategory(Intent.CATEGORY_OPENABLE);
+        open.setType("*/*");
+        open.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,false);
+        importGit=true;
+        importPicking=true;
+        try {startActivityForResult(open,IMPORT_GIT_INDEX_REQUEST);}
+        catch(RuntimeException unavailable){
+            importPicking=false;
+            importGit=false;
+            new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){reportGitIndex(owner,new byte[0],2);}});
+        }
+    }
+    private void readGitIndexResult(int result,Intent data){
+        if(!importPicking||!importGit)return;
+        importPicking=false;
+        importGit=false;
+        final long owner=session;
+        if(owner==0||isDestroyed())return;
+        if(result!=RESULT_OK){reportGitIndex(owner,new byte[0],0);return;}
+        final Uri uri=data==null?null:data.getData();
+        if(uri==null||!"content".equals(uri.getScheme())){reportGitIndex(owner,new byte[0],2);return;}
+        if(data.getClipData()!=null&&(data.getClipData().getItemCount()!=1||!uri.equals(data.getClipData().getItemAt(0).getUri()))){reportGitIndex(owner,new byte[0],2);return;}
+        importReading=true;
+        final android.content.ContentResolver resolver=getApplicationContext().getContentResolver();
+        try {new Thread(new Runnable(){public void run(){
+            byte[] bytes;
+            try(InputStream source=resolver.openInputStream(uri)){
+                if(source==null)throw new java.io.IOException("Document unavailable");
+                ByteArrayOutputStream buffer=new ByteArrayOutputStream();
+                byte[] chunk=new byte[4096];
+                for(int count;(count=source.read(chunk))!=-1;){
+                    if(count<=0||count>MAX_GIT_INDEX_BYTES-buffer.size())throw new java.io.IOException("Invalid index size");
+                    buffer.write(chunk,0,count);
+                }
+                bytes=buffer.toByteArray();
+            } catch(java.io.IOException|RuntimeException failed){
+                new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){importReading=false;reportGitIndex(owner,new byte[0],2);}});
+                return;
+            }
+            final byte[] checked=bytes;
+            new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){importReading=false;reportGitIndex(owner,checked,1);}});
+        }},"agent-rescue-git-inspect").start();}
+        catch(RuntimeException unavailable){importReading=false;reportGitIndex(owner,new byte[0],2);}
+    }
     private void reportImport(long owner,String text,int status){
         if(owner!=0&&session==owner&&!isDestroyed())nativeImportedMarkdown(owner,text,status);
     }

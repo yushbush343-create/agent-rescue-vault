@@ -257,3 +257,24 @@ device file-picker/import/export/Obsidian handoff evidence; safe Git adapter
 research and explicit vault access/conflict detection. Android SAF grants
 document URIs, not ordinary filesystem repository paths; manual GitSync is
 currently separate. No credentials added or new account needed.
+
+## QA21 — real Git conflict snapshots (Phase 4)
+- Rust Gitoxide reads explicitly selected, checksum-verified Git indexes (SHA-1
+  and SHA-256, v2–4); bounded input, expanded paths and conflict output. Split
+  and sparse/other required extensions are rejected. Actual unmerged index
+  stages, not text heuristics, identify base/ours/theirs. Does not open entry
+  paths, run Git in production, modify or synchronize the repository.
+- Memory → Git conflict snapshot: select an index copy via Android document
+  picker, explicit hash format, paginated unmerged paths, cancellation and
+  invalid-index handling, results cleared on exit. No raw index persisted.
+- CLI tests create actual conflicting Git repositories; v2/v4 SHA-1 and
+  SHA-256, ordinary marker text, corruption, unsupported and bounded inputs.
+  Host controller tests exercise actual index stages, pagination and clearing.
+- 159 Rust tests passed; 90 JVM layout/motion policy checks; host and ARM64
+  Clippy, fmt, JNI symbols, ELF/ZIP alignment and signed APK checks passed.
+- QA21 APK dev.agentrescue.mobile.qa21, version 21/0.1.20, separate installation
+  because prior preview signing key unavailable in this environment.
+  SHA256 62b0fc52c4a85033a89c873ca03312605b54498bc0498bd4e04e6c341ec4197c.
+- No physical Android or live GitSync verification. Native Git transport,
+  source-vault path fidelity, shared agent memory and conflict resolution
+  remain open. Snapshot must be selected explicitly; it is not live status.

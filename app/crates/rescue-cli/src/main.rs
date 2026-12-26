@@ -2,7 +2,7 @@ use rescue_core::memory_export::{render_task_history, write_new_markdown};
 use rescue_core::{Project, TaskState, database::DatabaseStore as Store};
 use std::path::{Path, PathBuf};
 fn usage() -> &'static str {
-    "usage: rescue-cli <store-dir> <projects | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST>"
+    "usage: rescue-cli <store-dir> <projects | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256>"
 }
 fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let [root, command, rest @ ..] = args else {
@@ -10,6 +10,34 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     };
     let store = Store::new(PathBuf::from(root));
     let project = match (command.as_str(), rest) {
+        ("inspect-git-index", [index, format]) => {
+            use rescue_core::git_index::{ObjectFormat, inspect_file};
+            let format = match format.as_str() {
+                "sha1" => ObjectFormat::Sha1,
+                "sha256" => ObjectFormat::Sha256,
+                _ => return Err("choose sha1 or sha256".into()),
+            };
+            let report = inspect_file(Path::new(index), format)?;
+            let count = report.conflicts.len();
+            let suffix = if count == 1 { "" } else { "s" };
+            println!(
+                "Read-only index snapshot: {count} unmerged path{suffix}; {} entries",
+                report.entries
+            );
+            for entry in report.conflicts {
+                let stages = [
+                    (entry.base, "base"),
+                    (entry.ours, "ours"),
+                    (entry.theirs, "theirs"),
+                ]
+                .into_iter()
+                .filter_map(|(present, name)| present.then_some(name))
+                .collect::<Vec<_>>()
+                .join(", ");
+                println!("{:?}: {stages}", entry.path);
+            }
+            return Ok(());
+        }
         ("projects", []) => {
             let catalog = store.list_projects()?;
             for p in catalog.projects {

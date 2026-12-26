@@ -13,3 +13,7 @@ tempfile.workspace = true
 fs2.workspace = true
 libc.workspace = true
 rusqlite.workspace = true
+# Offline, read-only Git index parser; no Git transport or credential support.
+gix-index = { version = "=0.55.0", default-features = false, features = ["sha1", "sha256"] }
+gix-hash = { version = "=0.26.1", default-features = false, features = ["sha1", "sha256"] }
+filetime = "0.2"

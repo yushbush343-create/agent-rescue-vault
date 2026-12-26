@@ -12,6 +12,7 @@ enum Screen {
     Projects,
     Memory,
     Notes,
+    GitSnapshot,
     Note,
     Relationships,
     ComparePicker,
@@ -52,6 +53,8 @@ enum Command {
     FollowBacklink(u64),
     ReturnFromLinkedNote,
     BeginImport,
+    BeginGitIndex(rescue_core::git_index::ObjectFormat),
+    GitPage(usize),
     ConfirmRemoveNote,
     RemoveSelectedNote,
 
@@ -229,6 +232,10 @@ struct Controller {
     selected_note: Option<rescue_core::memory_library::LibraryNote>,
     notes_error: bool,
     import_pending: bool,
+    git_pending: Option<rescue_core::git_index::ObjectFormat>,
+    git_report: Option<rescue_core::git_index::ConflictReport>,
+    git_notice: String,
+    git_page: usize,
     notes_notice: String,
     history_page: usize,
     export_preview: Option<rescue_core::memory_export::HistoryExportPreview>,
@@ -287,6 +294,10 @@ impl Controller {
             selected_note: None,
             notes_error: false,
             import_pending: false,
+            git_pending: None,
+            git_report: None,
+            git_notice: String::new(),
+            git_page: 0,
             notes_notice: String::new(),
             history_page: 0,
             export_preview: None,
@@ -315,6 +326,12 @@ impl Controller {
         let cmd = match self.screen {
             Screen::Projects => return false,
             Screen::Memory => Command::Action(Action::Navigate(Route::Dashboard)),
+            Screen::GitSnapshot => {
+                if self.git_pending.is_some() {
+                    return true;
+                }
+                Command::Screen(Screen::Memory)
+            }
             Screen::Notes => {
                 if self.import_pending {
                     return true;
@@ -401,6 +418,11 @@ impl Controller {
         if self.screen == Screen::ExportReview && screen != Screen::ExportReview {
             self.export_preview = None;
         }
+        if screen != Screen::GitSnapshot {
+            self.git_report = None;
+            self.git_notice.clear();
+            self.git_page = 0;
+        }
         if screen == Screen::Memory {
             self.ui.refresh();
         }
@@ -457,7 +479,7 @@ impl Controller {
         }
     }
     fn execute(&mut self, cmd: Command, input: String) {
-        if self.export_stage != 0 || self.import_pending {
+        if self.export_stage != 0 || self.import_pending || self.git_pending.is_some() {
             return;
         }
         self.error.clear();
@@ -583,6 +605,30 @@ impl Controller {
         self.note_page = 0;
         self.screen = Screen::Note;
         Ok(())
+    }
+    fn finish_git_index(&mut self, bytes: &[u8], status: i32) {
+        if self.screen != Screen::GitSnapshot {
+            return;
+        }
+        let Some(format) = self.git_pending.take() else {
+            return;
+        };
+        self.git_report = None;
+        self.git_page = 0;
+        self.git_notice = match status {
+            0 => "Selection cancelled.".into(),
+            1 => match rescue_core::git_index::inspect_bytes(bytes, format) {
+                Ok(report) => {
+                    self.git_report = Some(report);
+                    "Snapshot checked. No files changed.".into()
+                }
+                Err(_) => {
+                    "Invalid or unsupported Git index. Check hash format, size, and index type."
+                        .into()
+                }
+            },
+            _ => "Could not read selected index. No snapshot retained.".into(),
+        };
     }
     fn finish_import(&mut self, text: &str, status: i32) {
         if !self.import_pending || self.screen != Screen::Notes {
@@ -814,6 +860,24 @@ impl Controller {
             }
             Command::NotePage(page) => {
                 self.note_page = page;
+            }
+            Command::BeginGitIndex(format) => {
+                if self.screen != Screen::GitSnapshot {
+                    return Err(rescue_core::RescueError::Invalid("Git inspection closed"));
+                }
+                self.git_pending = Some(format);
+                self.git_report = None;
+                self.git_notice.clear();
+                self.git_page = 0;
+            }
+            Command::GitPage(page) => {
+                if self.screen == Screen::GitSnapshot {
+                    self.git_page = page.min(
+                        self.git_report
+                            .as_ref()
+                            .map_or(0, |r| r.conflicts.len().div_ceil(6).saturating_sub(1)),
+                    );
+                }
             }
             Command::BeginImport => {
                 if self.screen != Screen::Notes {
@@ -1371,6 +1435,7 @@ impl Controller {
         let page = match self.screen {
             Screen::Recovery => self.recovery_page,
             Screen::Notes => self.notes_page,
+            Screen::GitSnapshot => self.git_page,
             Screen::Note => self.note_page,
             Screen::Relationships => self.relationship_page,
             _ => 0,
@@ -1397,6 +1462,7 @@ impl Controller {
             Screen::Projects => "Projects",
             Screen::Memory => "Memory",
             Screen::Notes => "Imported notes",
+            Screen::GitSnapshot => "Git conflict snapshot",
             Screen::Note => "Read note",
             Screen::Relationships => "Note relationships",
             Screen::ComparePicker => "Choose comparison",
@@ -1428,6 +1494,52 @@ impl Controller {
             p.error(format!("Error: {}", self.error));
         }
         match self.screen {
+            Screen::GitSnapshot => {
+                use rescue_core::git_index::ObjectFormat;
+                p.heading("Inspect a selected Git index");
+                p.text("Select a copy of .git/index (up to 2 MiB). This is a snapshot, not live Git status or synchronization. No files are modified or stored.");
+                if self.git_pending.is_some() {
+                    p.text("Waiting for document selection…");
+                    return p;
+                }
+                p.button(
+                    "Select SHA-1 index (usual Git)",
+                    Command::BeginGitIndex(ObjectFormat::Sha1),
+                );
+                p.button(
+                    "Select SHA-256 index",
+                    Command::BeginGitIndex(ObjectFormat::Sha256),
+                );
+                if !self.git_notice.is_empty() {
+                    p.text(&self.git_notice);
+                }
+                if let Some(report) = &self.git_report {
+                    p.heading(format!(
+                        "{} unmerged paths · {} entries",
+                        report.conflicts.len(),
+                        report.entries
+                    ));
+                    if report.conflicts.is_empty() {
+                        p.text("No unmerged entries in this snapshot. This does not verify the working tree.");
+                    }
+                    let pages = report.conflicts.len().div_ceil(6).max(1);
+                    let page = self.git_page.min(pages - 1);
+                    for path in report.conflicts.iter().skip(page * 6).take(6) {
+                        p.text(format!("{:?}", path.path));
+                        p.text(format!(
+                            "Base: {} · Ours: {} · Theirs: {}",
+                            path.base, path.ours, path.theirs
+                        ));
+                    }
+                    if page > 0 {
+                        p.button("Previous conflicts", Command::GitPage(page - 1));
+                    }
+                    if page + 1 < pages {
+                        p.button("Next conflicts", Command::GitPage(page + 1));
+                    }
+                }
+                p.button("Back to Memory", Command::Screen(Screen::Memory));
+            }
             Screen::Notes => {
                 p.widgets.push(Widget::FocusRow(
                     "Private note library".into(),
@@ -1712,6 +1824,12 @@ impl Controller {
                     "Read private copies of selected documents",
                     "Open",
                     Command::Screen(Screen::Notes),
+                );
+                p.row(
+                    "Git conflict snapshot",
+                    "Inspect a selected index without changing it",
+                    "Open",
+                    Command::Screen(Screen::GitSnapshot),
                 );
                 p.heading("Local activity");
                 p.input(
@@ -2436,6 +2554,7 @@ fn primary_action(cmd: &Command) -> bool {
                     | Screen::Recovery
                     | Screen::Assignment
             )
+            | Command::BeginGitIndex(_)
             | Command::BeginImport
             | Command::ReviewExport
             | Command::BeginExport
@@ -2450,7 +2569,7 @@ mod jni_bridge {
     use super::*;
     use jni::{
         Env, EnvUnowned, JValue, jni_sig, jni_str,
-        objects::{JObject, JString},
+        objects::{JByteArray, JObject, JString},
         sys::{jboolean, jint, jlong},
     };
     use std::cell::RefCell;
@@ -2851,8 +2970,19 @@ mod jni_bridge {
                             && s.controller.export_stage == 0;
                         let open =
                             matches!(command, Command::BeginImport) && !s.controller.import_pending;
+                        let git = matches!(command, Command::BeginGitIndex(_))
+                            && s.controller.git_pending.is_none();
                         s.controller.execute(command, value);
                         render(env, &activity, s)?;
+                        if git && s.controller.git_pending.is_some() {
+                            env.call_method(
+                                &activity,
+                                jni_str!("beginGitIndexImport"),
+                                jni_sig!("()V"),
+                                &[],
+                            )?
+                            .v()?;
+                        }
                         if open && s.controller.import_pending {
                             env.call_method(
                                 &activity,
@@ -2878,6 +3008,31 @@ mod jni_bridge {
                             )?
                             .v()?;
                         }
+                    }
+                    Ok(())
+                })
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    }
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_agentrescue_mobile_RescueActivity_nativeImportedGitIndex<'a>(
+        mut owner: EnvUnowned<'a>,
+        activity: JObject<'a>,
+        session: jlong,
+        bytes: JByteArray<'a>,
+        status: jint,
+    ) {
+        owner
+            .with_env(|env| -> jni::errors::Result<()> {
+                SESSION.with(|slot| {
+                    if let Some(s) = slot
+                        .borrow_mut()
+                        .as_mut()
+                        .filter(|s| s.id == session && s.controller.git_pending.is_some())
+                    {
+                        let bytes = env.convert_byte_array(&bytes)?;
+                        s.controller.finish_git_index(&bytes, status);
+                        render(env, &activity, s)?;
                     }
                     Ok(())
                 })
@@ -3067,6 +3222,100 @@ mod jni_bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn git_snapshot_paginates_real_unmerged_paths_and_retains_no_index() {
+        use rescue_core::git_index::ObjectFormat;
+        use std::{
+            io::Write,
+            process::{Command as Git, Stdio},
+        };
+        let repo = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let output = Git::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.stdout
+        };
+        run(&["init", "-q", "--object-format=sha1"]);
+        std::fs::write(repo.path().join("sample"), "content").unwrap();
+        let object = String::from_utf8(run(&["hash-object", "-w", "sample"])).unwrap();
+        let mut git = Git::new("git")
+            .args(["update-index", "--index-info"])
+            .current_dir(repo.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        for n in 0..7 {
+            writeln!(
+                git.stdin.as_mut().unwrap(),
+                "100644 {} 2\tnote-{n}.md",
+                object.trim()
+            )
+            .unwrap();
+            writeln!(
+                git.stdin.as_mut().unwrap(),
+                "100644 {} 3\tnote-{n}.md",
+                object.trim()
+            )
+            .unwrap();
+        }
+        drop(git.stdin.take());
+        assert!(git.wait().unwrap().success());
+        let index = std::fs::read(repo.path().join(".git/index")).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(root.path(), true);
+        command(&mut c, Command::Screen(Screen::GitSnapshot), "");
+        command(&mut c, Command::BeginGitIndex(ObjectFormat::Sha1), "");
+        c.finish_git_index(&index, 1);
+        assert_eq!(c.git_report.as_ref().unwrap().conflicts.len(), 7);
+        let visible = format!("{:?}", c.presentation().widgets);
+        assert!(visible.contains("note-0.md"));
+        assert!(!visible.contains("note-6.md"));
+        command(&mut c, Command::GitPage(1), "");
+        let visible = format!("{:?}", c.presentation().widgets);
+        assert!(visible.contains("note-6.md"));
+        assert!(!visible.contains("note-0.md"));
+        assert_eq!(
+            std::fs::read(repo.path().join(".git/index")).unwrap(),
+            index
+        );
+        assert!(c.back());
+        assert!(c.git_report.is_none());
+        let reopened = Controller::new(root.path(), true);
+        assert!(reopened.git_report.is_none());
+    }
+    #[test]
+    fn git_snapshot_is_ephemeral_and_cancel_clears_results() {
+        use rescue_core::git_index::ObjectFormat;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::GitSnapshot), "");
+        command(&mut c, Command::BeginGitIndex(ObjectFormat::Sha1), "");
+        assert_eq!(c.git_pending, Some(ObjectFormat::Sha1));
+        command(&mut c, Command::Screen(Screen::Memory), "");
+        assert_eq!(c.screen, Screen::GitSnapshot);
+        c.finish_git_index(b"invalid", 1);
+        assert!(c.git_report.is_none());
+        assert!(c.git_notice.contains("Invalid"));
+        command(&mut c, Command::BeginGitIndex(ObjectFormat::Sha256), "");
+        c.finish_git_index(b"", 0);
+        assert!(c.git_pending.is_none());
+        assert!(c.git_notice.contains("cancelled"));
+        command(&mut c, Command::Screen(Screen::Memory), "");
+        assert!(c.git_report.is_none());
+        assert!(c.git_notice.is_empty());
+    }
     fn command(c: &mut Controller, cmd: Command, value: &str) {
         c.execute(cmd, value.into());
         assert!(c.error.is_empty(), "{}", c.error);

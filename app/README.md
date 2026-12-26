@@ -69,3 +69,14 @@ into a public vault; use the separate reviewed metadata export.
 
 `rescue-cli STORE progress PROJECT TASK PERCENT` records a local estimate for
 a running task. It cannot automatically complete a task, even at 100%.
+
+## Read-only Git conflict snapshot (QA21)
+`rescue-cli STORE inspect-git-index /path/to/copied/index sha1`
+(or `sha256`) reads a single checksum-verified index and reports actual
+unmerged base/ours/theirs stages, not conflict-marker-looking Markdown.
+Android: Memory → Git conflict snapshot → choose hash format and explicitly
+select an index copy. Limit: 2 MiB, UTF-8 conflicted paths, 4096 conflict paths,
+bounded expanded paths. Split/sparse indexes are unsupported. Results are
+ephemeral, no repository or file is changed, and this is not live
+status, Git transport, or merge resolution. Android document-picker access
+to an index copy depends on the user's document provider.

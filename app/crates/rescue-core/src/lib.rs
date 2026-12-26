@@ -1,6 +1,7 @@
 pub mod agents;
 pub mod dashboard;
 pub mod database;
+pub mod git_index;
 pub mod memory;
 pub mod memory_export;
 pub mod memory_library;
