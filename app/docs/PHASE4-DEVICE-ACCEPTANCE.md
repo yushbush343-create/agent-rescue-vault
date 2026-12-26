@@ -100,3 +100,10 @@ and [Android accessibility testing for Views](https://developer.android.com/guid
   compare its exact original and proposed content. An offline write intent
   or a successful local bare-repository rehearsal is not evidence of a
   remote push. Never test with real private notes or credentials in Git.
+
+For disposable authenticated read acceptance, follow GitHub's
+[personal access token guidance](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens).
+Prefer a short-lived fine-grained token restricted to the disposable
+repository with Contents read and the required Metadata read permission.
+Revoke it after testing. A successful public repository read cannot prove
+access to a private repository or that write permission exists.
