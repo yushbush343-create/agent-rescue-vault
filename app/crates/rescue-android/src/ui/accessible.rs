@@ -21,6 +21,10 @@ enum Screen {
     AssociationAnchor,
     AssociationReview,
     AssociationSaved,
+    PlanSelect,
+    PlanReview,
+    PlanSaved,
+    PlanHistory,
     GitNoteRequest,
     GitNoteWaiting,
     GitNoteReview,
@@ -101,6 +105,15 @@ enum Command {
     AssociationReviewPage(usize),
     ConfirmAssociation,
     CancelAssociation,
+    OpenSyncPlan,
+    ToggleSyncPlanCopy(u64),
+    SyncPlanCopyPage(usize),
+    PrepareSyncPlan,
+    SyncPlanReviewPage(usize),
+    ConfirmSyncPlan,
+    CancelSyncPlan,
+    OpenSyncPlanHistory,
+    SyncPlanHistoryPage(usize),
     ReviewPublicNote(String),
     BeginPublicNote,
     CancelPublicNote,
@@ -614,6 +627,34 @@ struct LocalAssociationReview {
     review_page: usize,
     saved: Option<rescue_core::memory_sync_state::VaultSyncAssociation>,
 }
+struct LocalSyncPlan {
+    association: rescue_core::memory_sync_state::VaultSyncAssociation,
+    candidates: Vec<rescue_core::memory_library::NoteSummary>,
+    selected: Vec<u64>,
+    page: usize,
+    review: Option<rescue_core::memory_sync_state::SyncPlanReview>,
+    digest: String,
+    ranges: Vec<std::ops::Range<usize>>,
+    viewed: Vec<bool>,
+    review_page: usize,
+    receipt: Option<rescue_core::memory_sync_state::SyncPlanReceipt>,
+}
+fn sync_comparison_label(kind: rescue_core::memory_sync_state::SyncNoteChangeKind) -> &'static str {
+    use rescue_core::memory_sync_state::SyncNoteChangeKind::*;
+    match kind {
+        Identical => "Exact blobs match",
+        Different => "Different observed blobs",
+        LocalCopyOnly => "Selected local copy only",
+        RemoteSnapshotOnly => "Remote snapshot entry only",
+        MissingFromObservations => "Missing from selected observations",
+        UnknownRemoteIneligible => "Unknown: remote entry ineligible",
+        UnknownLocalUnselected => "Unknown: local copy not selected",
+    }
+}
+fn sync_receipt_counts(receipt: &rescue_core::memory_sync_state::SyncPlanReceipt) -> String {
+    receipt.comparison_counts().map_or_else(||"Historical scope-only receipt; no comparison counts recorded".into(),|c|
+        format!("{} identical · {} different · {} local-copy-only · {} remote-snapshot-only · {} missing observations · {} unknown remote · {} unknown local",c.identical,c.different,c.local_copy_only,c.remote_snapshot_only,c.missing_from_observations,c.unknown_remote_ineligible,c.unknown_local_unselected))
+}
 enum AssociationReadiness {
     Unknown,
     NoProject,
@@ -789,6 +830,9 @@ struct Controller {
     sync_readiness: Option<SyncReadinessFacts>,
     association_readiness: AssociationReadiness,
     association_review: Option<LocalAssociationReview>,
+    sync_plan: Option<LocalSyncPlan>,
+    sync_plan_history: Vec<rescue_core::memory_sync_state::SyncPlanReceipt>,
+    sync_plan_history_page: usize,
     notes_query: String,
     project_notes_filter: Option<String>,
     notes_page: usize,
@@ -888,6 +932,9 @@ impl Controller {
             sync_readiness: None,
             association_readiness: AssociationReadiness::Unknown,
             association_review: None,
+            sync_plan: None,
+            sync_plan_history: vec![],
+            sync_plan_history_page: 0,
             notes_query: String::new(),
             project_notes_filter: None,
             notes_page: 0,
@@ -978,6 +1025,8 @@ impl Controller {
             Screen::AssociationAnchor | Screen::AssociationReview | Screen::AssociationSaved => {
                 Command::CancelAssociation
             }
+            Screen::PlanSelect | Screen::PlanReview | Screen::PlanSaved => Command::CancelSyncPlan,
+            Screen::PlanHistory => Command::Screen(Screen::SyncReadiness),
             Screen::GitNoteRequest
             | Screen::GitNoteWaiting
             | Screen::GitNoteReview
@@ -1141,6 +1190,16 @@ impl Controller {
         }
         if !matches!(
             screen,
+            Screen::PlanSelect | Screen::PlanReview | Screen::PlanSaved
+        ) {
+            self.sync_plan = None;
+        }
+        if screen != Screen::PlanHistory {
+            self.sync_plan_history.clear();
+            self.sync_plan_history_page = 0;
+        }
+        if !matches!(
+            screen,
             Screen::AssociationAnchor | Screen::AssociationReview | Screen::AssociationSaved
         ) {
             self.association_review = None;
@@ -1151,6 +1210,9 @@ impl Controller {
                 | Screen::AssociationAnchor
                 | Screen::AssociationReview
                 | Screen::AssociationSaved
+                | Screen::PlanSelect
+                | Screen::PlanReview
+                | Screen::PlanSaved
         ) {
             self.tree_snapshot = None;
         }
@@ -1162,6 +1224,9 @@ impl Controller {
                 | Screen::AssociationAnchor
                 | Screen::AssociationReview
                 | Screen::AssociationSaved
+                | Screen::PlanSelect
+                | Screen::PlanReview
+                | Screen::PlanSaved
                 | Screen::GitNoteRequest
                 | Screen::GitNoteWaiting
                 | Screen::GitNoteReview
@@ -1185,6 +1250,9 @@ impl Controller {
                 | Screen::AssociationAnchor
                 | Screen::AssociationReview
                 | Screen::AssociationSaved
+                | Screen::PlanSelect
+                | Screen::PlanReview
+                | Screen::PlanSaved
                 | Screen::GitNoteRequest
                 | Screen::GitNoteWaiting
                 | Screen::GitNoteReview
@@ -2490,6 +2558,245 @@ impl Controller {
                 }
                 self.choose_screen(Screen::RemoteTreeResult);
             }
+            Command::OpenSyncPlan => {
+                if !matches!(
+                    self.screen,
+                    Screen::RemoteTreeResult | Screen::AssociationSaved
+                ) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "open the reviewed associated Git snapshot first",
+                    ));
+                }
+                let snapshot =
+                    self.tree_snapshot
+                        .as_ref()
+                        .ok_or(rescue_core::RescueError::Invalid(
+                            "inspect typed snapshot first",
+                        ))?;
+                let request =
+                    self.tree_request
+                        .as_ref()
+                        .ok_or(rescue_core::RescueError::Invalid(
+                            "snapshot scope unavailable",
+                        ))?;
+                if tree_report_from_snapshot(snapshot, request).as_ref()
+                    != self.tree_report.as_ref()
+                    || self.tree_report.is_none()
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "verified tree snapshot changed",
+                    ));
+                }
+                let db = self.store()?;
+                let project = db.load(self.project()?.id())?;
+                let association = self.sync_store().association(db, project.id())?.ok_or(
+                    rescue_core::RescueError::Invalid(
+                        "record the explicit vault association first",
+                    ),
+                )?;
+                let remote = association.remote();
+                if remote.owner()!=request.owner || remote.repo()!=request.repo || remote.branch()!=request.branch
+                    || remote.commit_id()!=request.reviewed_oid || remote.tree_id()!=snapshot.snapshot().root_tree_id()
+                    || remote.is_public_fetch()!=(snapshot.source().origin()==rescue_core::git_note_review::GitNoteOrigin::PublicGitHubShallowFetch) {
+                    return Err(rescue_core::RescueError::Invalid("association is for a different reviewed snapshot; review association first"));
+                }
+                let library = self.memory_library();
+                let anchor = library.get(association.anchor_note_id())?;
+                if !anchor.provider_verified()
+                    || !anchor.project_ids.iter().any(|id| id == project.id())
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "anchor is no longer a verified project-linked provider copy",
+                    ));
+                }
+                // UI candidate list is advisory; core prepare/confirm revalidate
+                // exact anchor and every selected copy in a locked snapshot.
+                let mut candidates = vec![];
+                for summary in library.list()?.into_iter().filter(|n| {
+                    n.provider_verified
+                        && n.source_path.is_some()
+                        && n.project_ids.iter().any(|id| id == project.id())
+                }) {
+                    let note = library.get(summary.id)?;
+                    if note.same_provider_vault(&anchor)
+                        && note.project_ids.iter().any(|id| id == project.id())
+                    {
+                        candidates.push(note.summary());
+                    }
+                }
+                self.sync_plan = Some(LocalSyncPlan {
+                    association,
+                    candidates,
+                    selected: vec![],
+                    page: 0,
+                    review: None,
+                    digest: String::new(),
+                    ranges: vec![],
+                    viewed: vec![],
+                    review_page: 0,
+                    receipt: None,
+                });
+                self.choose_screen(Screen::PlanSelect);
+            }
+            Command::ToggleSyncPlanCopy(id) => {
+                if self.screen != Screen::PlanSelect {
+                    return Err(rescue_core::RescueError::Invalid("plan selection closed"));
+                }
+                let r = self
+                    .sync_plan
+                    .as_mut()
+                    .ok_or(rescue_core::RescueError::Invalid(
+                        "plan selection unavailable",
+                    ))?;
+                if let Some(i) = r.selected.iter().position(|item| *item == id) {
+                    r.selected.remove(i);
+                } else {
+                    let candidate = r.candidates.iter().find(|n| n.id == id).ok_or(
+                        rescue_core::RescueError::Invalid("copy outside selected vault/project"),
+                    )?;
+                    if r.selected.len() >= rescue_core::memory_sync_state::MAX_SYNC_PLAN_NOTES {
+                        return Err(rescue_core::RescueError::Invalid(
+                            "select at most eight copies",
+                        ));
+                    }
+                    if r.candidates.iter().any(|n| {
+                        r.selected.contains(&n.id) && n.source_path == candidate.source_path
+                    }) {
+                        return Err(rescue_core::RescueError::Invalid(
+                            "select only one exact copy per relative path",
+                        ));
+                    }
+                    r.selected.push(id);
+                }
+            }
+            Command::SyncPlanCopyPage(page) => {
+                if self.screen == Screen::PlanSelect
+                    && let Some(r) = self.sync_plan.as_mut()
+                {
+                    r.page = page.min(r.candidates.len().div_ceil(6).max(1) - 1);
+                }
+            }
+            Command::PrepareSyncPlan => {
+                if self.screen != Screen::PlanSelect {
+                    return Err(rescue_core::RescueError::Invalid("plan selection closed"));
+                }
+                let r = self
+                    .sync_plan
+                    .as_ref()
+                    .ok_or(rescue_core::RescueError::Invalid(
+                        "plan selection unavailable",
+                    ))?;
+                if r.association.project_id() != self.project()?.id() || r.selected.is_empty() {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "select copies in the current project",
+                    ));
+                }
+                let snapshot =
+                    self.tree_snapshot
+                        .as_ref()
+                        .ok_or(rescue_core::RescueError::Invalid(
+                            "reviewed snapshot unavailable",
+                        ))?;
+                let review = self.sync_store().prepare_plan(
+                    self.store()?,
+                    r.association.project_id(),
+                    r.association.revision(),
+                    snapshot,
+                    &r.selected,
+                )?;
+                let ranges = context_page_ranges(review.as_str());
+                let digest = review.digest().to_owned();
+                let mut viewed = vec![false; ranges.len()];
+                if let Some(first) = viewed.first_mut() {
+                    *first = true;
+                }
+                let r = self.sync_plan.as_mut().unwrap();
+                r.review = Some(review);
+                r.digest = digest;
+                r.ranges = ranges;
+                r.viewed = viewed;
+                r.review_page = 0;
+                self.choose_screen(Screen::PlanReview);
+            }
+            Command::SyncPlanReviewPage(page) => {
+                if self.screen == Screen::PlanReview
+                    && let Some(r) = self.sync_plan.as_mut()
+                    && page < r.ranges.len()
+                    && page.abs_diff(r.review_page) == 1
+                {
+                    r.review_page = page;
+                    r.viewed[page] = true;
+                }
+            }
+            Command::ConfirmSyncPlan => {
+                if self.screen != Screen::PlanReview {
+                    return Err(rescue_core::RescueError::Invalid("plan review closed"));
+                }
+                let r = self
+                    .sync_plan
+                    .as_ref()
+                    .ok_or(rescue_core::RescueError::Invalid("plan review unavailable"))?;
+                if r.association.project_id() != self.project()?.id()
+                    || r.viewed.is_empty()
+                    || !r.viewed.iter().all(|v| *v)
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "view every page of the current-project plan",
+                    ));
+                }
+                let r = self.sync_plan.as_mut().unwrap();
+                let digest = r.digest.clone();
+                let review = r
+                    .review
+                    .take()
+                    .ok_or(rescue_core::RescueError::Invalid("plan review unavailable"))?;
+                let snapshot = self
+                    .tree_snapshot
+                    .as_ref()
+                    .ok_or(rescue_core::RescueError::Invalid("snapshot unavailable"))?;
+                match self
+                    .sync_store()
+                    .confirm_plan(self.store()?, review, snapshot, &digest)
+                {
+                    Ok(receipt) => {
+                        self.sync_plan.as_mut().unwrap().receipt = Some(receipt);
+                        self.choose_screen(Screen::PlanSaved);
+                    }
+                    Err(_) => {
+                        self.choose_screen(Screen::RemoteTreeResult);
+                        return Err(rescue_core::RescueError::Invalid(
+                            "plan changed or receipt not confirmed; review again",
+                        ));
+                    }
+                }
+            }
+            Command::CancelSyncPlan => {
+                if !matches!(
+                    self.screen,
+                    Screen::PlanSelect | Screen::PlanReview | Screen::PlanSaved
+                ) {
+                    return Err(rescue_core::RescueError::Invalid("plan review closed"));
+                }
+                self.choose_screen(Screen::RemoteTreeResult);
+            }
+            Command::OpenSyncPlanHistory => {
+                if self.screen != Screen::SyncReadiness {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "open sync readiness first",
+                    ));
+                }
+                self.sync_plan_history = self
+                    .sync_store()
+                    .receipts(self.store()?, self.project()?.id())?;
+                self.sync_plan_history_page = 0;
+                self.choose_screen(Screen::PlanHistory);
+            }
+            Command::SyncPlanHistoryPage(page) => {
+                if self.screen == Screen::PlanHistory {
+                    self.sync_plan_history_page =
+                        page.min(self.sync_plan_history.len().div_ceil(6).max(1) - 1);
+                }
+            }
             Command::ReviewPublicNote(path) => {
                 if self.screen != Screen::RemoteTreeResult {
                     return Err(rescue_core::RescueError::Invalid(
@@ -3393,6 +3700,10 @@ impl Controller {
                         | Screen::AssociationAnchor
                         | Screen::AssociationReview
                         | Screen::AssociationSaved
+                        | Screen::PlanSelect
+                        | Screen::PlanReview
+                        | Screen::PlanSaved
+                        | Screen::PlanHistory
                         | Screen::GitNoteRequest
                         | Screen::GitNoteWaiting
                         | Screen::GitNoteReview
@@ -3583,6 +3894,9 @@ impl Controller {
             Screen::GitSnapshot => self.git_page,
             Screen::RemoteRefs => self.remote_page,
             Screen::RemoteTreeResult => self.tree_page,
+            Screen::PlanSelect => self.sync_plan.as_ref().map_or(0, |r| r.page),
+            Screen::PlanReview => self.sync_plan.as_ref().map_or(0, |r| r.review_page),
+            Screen::PlanHistory => self.sync_plan_history_page,
             Screen::AssociationAnchor => self
                 .association_review
                 .as_ref()
@@ -3636,6 +3950,10 @@ impl Controller {
             Screen::AssociationAnchor => "Choose vault association anchor",
             Screen::AssociationReview => "Review vault association",
             Screen::AssociationSaved => "Vault association saved",
+            Screen::PlanSelect => "Choose sync comparison copies",
+            Screen::PlanReview => "Review local sync plan",
+            Screen::PlanSaved => "Sync plan receipt",
+            Screen::PlanHistory => "Sync plan history",
             Screen::GitNoteRequest => "Review Git note request",
             Screen::GitNoteWaiting => "Public Git note retrieval",
             Screen::GitNoteReview => "Review downloaded Git note",
@@ -3921,6 +4239,7 @@ impl Controller {
                                 Command::OpenVaultAssociation,
                             );
                             p.secondary("Record only your assertion that a project-linked provider copy belongs with this historical Git snapshot.");
+                            p.button("Review local sync comparison plan", Command::OpenSyncPlan);
                         } else if self.tree_report.is_some() {
                             p.secondary(
                                 "Re-inspect a typed snapshot before reviewing a vault association.",
@@ -4060,6 +4379,7 @@ impl Controller {
                         }
                     } else if let Some(saved) = &r.saved {
                         p.heading("Local assertion recorded");
+                        p.button("Compare selected private copies", Command::OpenSyncPlan);
                         p.text(format!(
                             "Association revision {} · anchor copy {}",
                             saved.revision(),
@@ -4069,6 +4389,157 @@ impl Controller {
                     }
                 }
                 p.button("Back to tree", Command::CancelAssociation);
+            }
+            Screen::PlanSelect | Screen::PlanReview | Screen::PlanSaved => {
+                p.heading("Compare observed private copies");
+                p.secondary("Read-only plan against one historical verified tree and a local association assertion. No live source status, ownership, deletion, merge, upload, commit, push, sync or future authorization.");
+                if let Some(r) = &self.sync_plan {
+                    p.text(format!(
+                        "Association revision {} · project {}",
+                        r.association.revision(),
+                        r.association.project_id()
+                    ));
+                    p.secondary(format!("Commit: {}", r.association.remote().commit_id()));
+                    match self.screen {
+                        Screen::PlanSelect => {
+                            p.heading(format!("{} of 8 copies selected", r.selected.len()));
+                            p.secondary("Select one exact provider-relative copy per path, from the same asserted vault and current project as the anchor. Unselected paths are not compared.");
+                            let pages = r.candidates.len().div_ceil(6).max(1);
+                            p.secondary(format!("Copies page {} of {pages}", r.page + 1));
+                            if r.candidates.is_empty() {
+                                p.text("No matching project-linked provider copies. Import and associate notes manually first.");
+                            }
+                            for n in r.candidates.iter().skip(r.page * 6).take(6) {
+                                p.widgets.push(Widget::Check(
+                                    format!(
+                                        "Copy {} · {} · {} bytes",
+                                        n.id,
+                                        safe_context_text(n.source_path.as_deref().unwrap_or("")),
+                                        n.byte_count
+                                    ),
+                                    Command::ToggleSyncPlanCopy(n.id),
+                                    r.selected.contains(&n.id),
+                                ));
+                            }
+                            if r.page > 0 {
+                                p.button("Previous copies", Command::SyncPlanCopyPage(r.page - 1));
+                            }
+                            if r.page + 1 < pages {
+                                p.button("Next copies", Command::SyncPlanCopyPage(r.page + 1));
+                            }
+                            if !r.selected.is_empty() {
+                                p.button(
+                                    "Prepare exact metadata comparison",
+                                    Command::PrepareSyncPlan,
+                                );
+                            }
+                        }
+                        Screen::PlanReview => {
+                            if let Some(review) = &r.review {
+                                if r.review_page == 0 {
+                                    p.heading("Observed classifications");
+                                    for row in review.comparisons() {
+                                        p.info(
+                                            safe_context_text(row.path()),
+                                            sync_comparison_label(row.kind()),
+                                            "Observation",
+                                        );
+                                    }
+                                }
+                                p.heading(format!(
+                                    "Review page {} of {}",
+                                    r.review_page + 1,
+                                    r.ranges.len()
+                                ));
+                                p.secondary(format!(
+                                    "{} of {} pages viewed · exact metadata only, no note bodies",
+                                    r.viewed.iter().filter(|v| **v).count(),
+                                    r.ranges.len()
+                                ));
+                                p.widgets.push(Widget::Text(
+                                    safe_context_text(
+                                        &review.as_str()[r.ranges[r.review_page].clone()],
+                                    ),
+                                    6,
+                                ));
+                                if r.review_page > 0 {
+                                    p.button(
+                                        "Previous review page",
+                                        Command::SyncPlanReviewPage(r.review_page - 1),
+                                    );
+                                }
+                                if r.review_page + 1 < r.ranges.len() {
+                                    p.button(
+                                        "Next review page",
+                                        Command::SyncPlanReviewPage(r.review_page + 1),
+                                    );
+                                }
+                                if !r.viewed.is_empty() && r.viewed.iter().all(|v| *v) {
+                                    p.button(
+                                        "Confirm local plan receipt (no execution)",
+                                        Command::ConfirmSyncPlan,
+                                    );
+                                }
+                            }
+                        }
+                        Screen::PlanSaved => {
+                            if let Some(receipt) = &r.receipt {
+                                p.heading(format!(
+                                    "Local plan receipt #{} recorded",
+                                    receipt.sequence()
+                                ));
+                                p.text(sync_receipt_counts(receipt));
+                                p.secondary("Comparison metadata retained privately. No content transferred, no changes applied, no sync or future write grant.");
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                p.button("Back to tree", Command::CancelSyncPlan);
+            }
+            Screen::PlanHistory => {
+                p.heading("Historical local plan receipts");
+                p.secondary("Metadata only. These records are not transfers, commits, sync results, or authority to act.");
+                let pages = self.sync_plan_history.len().div_ceil(6).max(1);
+                p.secondary(format!(
+                    "Receipts page {} of {pages}",
+                    self.sync_plan_history_page + 1
+                ));
+                if self.sync_plan_history.is_empty() {
+                    p.text("No confirmed local plan receipts for this project.");
+                }
+                for r in self
+                    .sync_plan_history
+                    .iter()
+                    .skip(self.sync_plan_history_page * 6)
+                    .take(6)
+                {
+                    p.heading(format!("Plan receipt #{}", r.sequence()));
+                    p.secondary(format!(
+                        "Association {} · project revision {} · {} selected local copies",
+                        r.association_revision(),
+                        r.project_revision(),
+                        r.note_ids().len()
+                    ));
+                    p.secondary(format!("Historical commit {}", r.remote_commit()));
+                    p.text(sync_receipt_counts(r));
+                }
+                if self.sync_plan_history_page > 0 {
+                    p.button(
+                        "Previous receipts",
+                        Command::SyncPlanHistoryPage(self.sync_plan_history_page - 1),
+                    );
+                }
+                if self.sync_plan_history_page + 1 < pages {
+                    p.button(
+                        "Next receipts",
+                        Command::SyncPlanHistoryPage(self.sync_plan_history_page + 1),
+                    );
+                }
+                p.button(
+                    "Back to Sync readiness",
+                    Command::Screen(Screen::SyncReadiness),
+                );
             }
             Screen::GitNoteRequest
             | Screen::GitNoteWaiting
@@ -4749,6 +5220,14 @@ impl Controller {
                     p.error("Private library inventory unavailable. Counts cannot be verified; existing copies were not reset.");
                 }
                 p.button("Refresh local evidence", Command::RefreshSyncReadiness);
+                if self.ui.project.is_some() {
+                    p.row(
+                        "Local plan history",
+                        "Read confirmed metadata-only comparison receipts",
+                        "Local",
+                        Command::OpenSyncPlanHistory,
+                    );
+                }
 
                 p.heading("Safe actions available now");
                 p.row(
@@ -5727,6 +6206,8 @@ fn primary_action(cmd: &Command) -> bool {
             | Command::BeginRemoteTree
             | Command::OpenVaultAssociation
             | Command::ConfirmAssociation
+            | Command::PrepareSyncPlan
+            | Command::ConfirmSyncPlan
             | Command::BeginPublicNote
             | Command::ApprovePublicNote
             | Command::BeginGitIndex(_)
@@ -8335,6 +8816,149 @@ mod tests {
     }
 
     #[test]
+    fn sync_plan_selects_exact_same_vault_copies_reviews_and_records_only_metadata() {
+        use rescue_core::memory_sync_state::SyncNoteChangeKind;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Workspace");
+        let project = c.project().unwrap().id().to_owned();
+        let library = c.memory_library();
+        let add = |root: &str, doc: &str, path: &str, body: &str| {
+            let id = library
+                .commit_provider_import(
+                    library
+                        .prepare_provider_import(
+                            "com.example.documents",
+                            root,
+                            doc,
+                            path,
+                            body.as_bytes(),
+                        )
+                        .unwrap(),
+                )
+                .unwrap()
+                .0;
+            library.set_project_link(id, &project, false, true).unwrap();
+            id
+        };
+        let anchor = add("root", "note", "Note.md", "fixture note\n");
+        let alternate = add("root", "note", "Note.md", "# alternate private body");
+        let only = add("root", "only", "Only.md", "# local-only private body");
+        let outside = add("other-vault", "outside", "Outside.md", "# outside");
+        let extras = (0..8)
+            .map(|i| {
+                add(
+                    "root",
+                    &format!("doc-{i}"),
+                    &format!("Extra-{i}.md"),
+                    &format!("# Extra {i}"),
+                )
+            })
+            .collect::<Vec<_>>();
+        let (request, snapshot) = typed_tree_fixture();
+        set_typed_tree(&mut c, request, snapshot);
+        c.execute(Command::OpenSyncPlan, String::new());
+        assert!(!c.error.is_empty());
+        command(&mut c, Command::OpenVaultAssociation, "");
+        command(&mut c, Command::SelectAssociationAnchor(anchor), "");
+        let pages = c.association_review.as_ref().unwrap().ranges.len();
+        for i in 1..pages {
+            command(&mut c, Command::AssociationReviewPage(i), "");
+        }
+        command(&mut c, Command::ConfirmAssociation, "");
+        command(&mut c, Command::OpenSyncPlan, "");
+        assert_eq!(c.screen, Screen::PlanSelect);
+        assert!(c.sync_plan.as_ref().unwrap().selected.is_empty());
+        c.execute(Command::ToggleSyncPlanCopy(outside), String::new());
+        assert!(!c.error.is_empty());
+        command(&mut c, Command::ToggleSyncPlanCopy(anchor), "");
+        c.execute(Command::ToggleSyncPlanCopy(alternate), String::new());
+        assert!(!c.error.is_empty());
+        command(&mut c, Command::ToggleSyncPlanCopy(only), "");
+        for id in extras.iter().take(6) {
+            command(&mut c, Command::ToggleSyncPlanCopy(*id), "");
+        }
+        c.execute(Command::ToggleSyncPlanCopy(extras[6]), String::new());
+        assert!(!c.error.is_empty());
+        assert_eq!(c.sync_plan.as_ref().unwrap().selected.len(), 8);
+        for id in extras.iter().take(6) {
+            command(&mut c, Command::ToggleSyncPlanCopy(*id), "");
+        }
+        command(&mut c, Command::PrepareSyncPlan, "");
+        let review = c.sync_plan.as_ref().unwrap().review.as_ref().unwrap();
+        assert_eq!(review.comparisons().len(), 2);
+        assert_eq!(
+            review.comparisons()[0].kind(),
+            SyncNoteChangeKind::Identical
+        );
+        assert_eq!(
+            review.comparisons()[1].kind(),
+            SyncNoteChangeKind::LocalCopyOnly
+        );
+        assert!(!review.as_str().contains("local-only private body"));
+        let pages = c.sync_plan.as_ref().unwrap().ranges.len();
+        assert!(pages > 1);
+        c.execute(Command::ConfirmSyncPlan, String::new());
+        assert!(!c.error.is_empty());
+        assert!(
+            c.sync_store()
+                .receipts(c.store().unwrap(), &project)
+                .unwrap()
+                .is_empty()
+        );
+        if pages > 2 {
+            command(&mut c, Command::SyncPlanReviewPage(pages - 1), "");
+            assert_eq!(c.sync_plan.as_ref().unwrap().review_page, 0);
+        }
+        for i in 1..pages {
+            command(&mut c, Command::SyncPlanReviewPage(i), "");
+        }
+        command(&mut c, Command::ConfirmSyncPlan, "");
+        assert_eq!(c.screen, Screen::PlanSaved);
+        let receipts = c
+            .sync_store()
+            .receipts(c.store().unwrap(), &project)
+            .unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].comparison_counts().unwrap().identical, 1);
+        assert_eq!(receipts[0].comparison_counts().unwrap().local_copy_only, 1);
+        assert!(format!("{:?}", c.presentation().widgets).contains("No content transferred"));
+        assert_eq!(library.get(only).unwrap().body, "# local-only private body");
+        assert!(c.back());
+        command(&mut c, Command::OpenSyncPlan, "");
+        command(&mut c, Command::ToggleSyncPlanCopy(only), "");
+        command(&mut c, Command::PrepareSyncPlan, "");
+        let pages = c.sync_plan.as_ref().unwrap().ranges.len();
+        for i in 1..pages {
+            command(&mut c, Command::SyncPlanReviewPage(i), "");
+        }
+        library
+            .set_project_link(only, &project, true, false)
+            .unwrap();
+        c.execute(Command::ConfirmSyncPlan, String::new());
+        assert!(!c.error.is_empty());
+        assert_eq!(c.screen, Screen::RemoteTreeResult);
+        assert!(c.sync_plan.is_none());
+        assert_eq!(
+            c.sync_store()
+                .receipts(c.store().unwrap(), &project)
+                .unwrap()
+                .len(),
+            1
+        );
+        command(&mut c, Command::Screen(Screen::SyncReadiness), "");
+        assert!(c.tree_snapshot.is_none());
+        command(&mut c, Command::OpenSyncPlanHistory, "");
+        let history = format!("{:?}", c.presentation().widgets);
+        assert!(history.contains("Plan receipt #1"));
+        assert!(history.contains("not transfers"));
+        assert!(!history.contains("local-only private body"));
+        assert!(c.back());
+        assert_eq!(c.screen, Screen::SyncReadiness);
+    }
+
+    #[test]
     fn memory_exposes_sync_readiness_without_claiming_connection() {
         let tmp = tempfile::tempdir().unwrap();
         let mut c = Controller::new(tmp.path(), true);
@@ -8457,7 +9081,7 @@ mod tests {
                     }
                     Widget::Event(t,d,seq) => writeln!(out,"<div class=event><strong>{}</strong><small>{}</small><em>{}</em></div>",escape(&t),escape(&d),escape(&seq)),
                     Widget::Choice(t,_,selected) => writeln!(out,"<div class='row'><strong>{}</strong><small>{}</small></div>",escape(&t),if selected{"Selected"}else{"Not selected"}),
-                    Widget::Check(t,cmd,selected)=>{assert!(matches!(cmd,Command::ToggleDependency(_) | Command::SelectContextNote(_)));writeln!(out,"<div class=row><strong>{}</strong><small>{}</small></div>",escape(&t),if selected{"Checked"}else{"Unchecked"})},
+                    Widget::Check(t,cmd,selected)=>{assert!(matches!(cmd,Command::ToggleDependency(_) | Command::SelectContextNote(_) | Command::ToggleSyncPlanCopy(_)));writeln!(out,"<div class=row><strong>{}</strong><small>{}</small></div>",escape(&t),if selected{"Checked"}else{"Unchecked"})},
                     Widget::ContextInput(label,value)=>writeln!(out,"<label>{}<textarea readonly>{}</textarea></label>",escape(&label),escape(&value)),
                     Widget::Progress(v)=>writeln!(out,"<div class=row><strong>Reported progress</strong><small>{}</small></div>",v.map(|n|format!("{n}%")).unwrap_or("Not reported".into())),
                     Widget::Toolbar(t,_) => { assert_eq!(t,"Settings"); Ok(()) },
