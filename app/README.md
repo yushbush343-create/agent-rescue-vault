@@ -80,3 +80,9 @@ bounded expanded paths. Split/sparse indexes are unsupported. Results are
 ephemeral, no repository or file is changed, and this is not live
 status, Git transport, or merge resolution. Android document-picker access
 to an index copy depends on the user's document provider.
+
+QA22: Import with vault path label allows manually labelled Markdown copies,
+e.g. `Plans/Guide.md`. Labels are local metadata, not verified source paths.
+`[[Plans/Guide]]` and `[[Plans/Guide.md]]` resolve only exact label matches;
+unqualified links consider headings and labelled filenames. Different revisions
+of the same label remain separate and resolve ambiguously until one is removed.

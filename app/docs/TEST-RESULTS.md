@@ -147,3 +147,13 @@
   v2/v3 signature gates. QA21 label and version verified.
 - SHA256 62b0fc52c4a85033a89c873ca03312605b54498bc0498bd4e04e6c341ec4197c.
 - No Android runtime or live GitSync/transport verification.
+
+## QA22 — explicit vault path labels
+- 162 passing Rust tests, zero failure/skips; 90 JVM policy checks. Legacy
+  snapshots, distinct same-body paths, duplicate path revisions, exact
+  qualified/filename links, unique backlinks, unsafe paths, cancel/retention
+  and note reader labels tested. Host and ARM64 Clippy and formatting pass.
+- APK verification: version 22/0.1.21, QA21 signing/package retained, JNI/ELF/ZIP
+  and v2/v3 signature checks. SHA256
+  8e1eab55df13f2162eda28acdb5512b26439d5a99248b749c1227caff5ac66ad.
+- No device or actual-vault identity verification, no sync or source file writes.

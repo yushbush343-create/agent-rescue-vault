@@ -13,6 +13,7 @@ enum Screen {
     Memory,
     Notes,
     GitSnapshot,
+    ImportPath,
     Note,
     Relationships,
     ComparePicker,
@@ -53,6 +54,7 @@ enum Command {
     FollowBacklink(u64),
     ReturnFromLinkedNote,
     BeginImport,
+    BeginImportPath,
     BeginGitIndex(rescue_core::git_index::ObjectFormat),
     GitPage(usize),
     ConfirmRemoveNote,
@@ -232,6 +234,7 @@ struct Controller {
     selected_note: Option<rescue_core::memory_library::LibraryNote>,
     notes_error: bool,
     import_pending: bool,
+    import_source_path: Option<String>,
     git_pending: Option<rescue_core::git_index::ObjectFormat>,
     git_report: Option<rescue_core::git_index::ConflictReport>,
     git_notice: String,
@@ -294,6 +297,7 @@ impl Controller {
             selected_note: None,
             notes_error: false,
             import_pending: false,
+            import_source_path: None,
             git_pending: None,
             git_report: None,
             git_notice: String::new(),
@@ -326,6 +330,7 @@ impl Controller {
         let cmd = match self.screen {
             Screen::Projects => return false,
             Screen::Memory => Command::Action(Action::Navigate(Route::Dashboard)),
+            Screen::ImportPath => Command::Screen(Screen::Notes),
             Screen::GitSnapshot => {
                 if self.git_pending.is_some() {
                     return true;
@@ -502,7 +507,8 @@ impl Controller {
         }
         if matches!(
             self.screen,
-            Screen::NewProject
+            Screen::ImportPath
+                | Screen::NewProject
                 | Screen::NewTask
                 | Screen::NewAgent
                 | Screen::RenameTask
@@ -635,9 +641,10 @@ impl Controller {
             return;
         }
         self.import_pending = false;
+        let source_path = self.import_source_path.take();
         self.notes_notice=match status {
             0=>"Import cancelled.".into(),
-            1=>match self.memory_library().import(text.as_bytes()){
+            1=>match self.memory_library().import_at_path(text.as_bytes(), source_path.as_deref()){
                 Ok((_,true))=>"Private copy saved on this device.".into(),
                 Ok((_,false))=>"This exact note is already copied.".into(),
                 Err(_)=>"Could not save note. Use non-empty UTF-8 text up to 64 KiB; limit 16 copies. Existing copies unchanged unless storage failed during save.".into(),
@@ -879,10 +886,21 @@ impl Controller {
                     );
                 }
             }
+            Command::BeginImportPath => {
+                if self.screen != Screen::ImportPath {
+                    return Err(rescue_core::RescueError::Invalid("path import closed"));
+                }
+                rescue_core::memory_library::validate_source_path(&self.draft)?;
+                self.import_source_path = Some(std::mem::take(&mut self.draft));
+                self.choose_screen(Screen::Notes);
+                self.import_pending = true;
+                self.notes_notice.clear();
+            }
             Command::BeginImport => {
                 if self.screen != Screen::Notes {
                     return Err(rescue_core::RescueError::Invalid("notes closed"));
                 }
+                self.import_source_path = None;
                 self.import_pending = true;
                 self.notes_notice.clear();
             }
@@ -1463,6 +1481,7 @@ impl Controller {
             Screen::Memory => "Memory",
             Screen::Notes => "Imported notes",
             Screen::GitSnapshot => "Git conflict snapshot",
+            Screen::ImportPath => "Import with path label",
             Screen::Note => "Read note",
             Screen::Relationships => "Note relationships",
             Screen::ComparePicker => "Choose comparison",
@@ -1494,6 +1513,13 @@ impl Controller {
             p.error(format!("Error: {}", self.error));
         }
         match self.screen {
+            Screen::ImportPath => {
+                p.heading("Label the source note");
+                p.secondary("Enter the original vault-relative path, e.g. Plans/Guide.md, then select that document. The label is supplied by you, not verified against a vault. No source path is opened.");
+                p.input("Vault-relative Markdown path", self.draft.clone(), false);
+                p.button("Choose matching document", Command::BeginImportPath);
+                p.button("Cancel", Command::Screen(Screen::Notes));
+            }
             Screen::GitSnapshot => {
                 use rescue_core::git_index::ObjectFormat;
                 p.heading("Inspect a selected Git index");
@@ -1555,6 +1581,10 @@ impl Controller {
                     return p;
                 }
                 p.button("Import Markdown note", Command::BeginImport);
+                p.button(
+                    "Import with vault path label",
+                    Command::Screen(Screen::ImportPath),
+                );
                 if self.notes_error {
                     p.error("Private note storage unavailable; existing data was not reset.");
                     p.button("Retry", Command::Screen(Screen::Notes));
@@ -1586,7 +1616,14 @@ impl Controller {
                     for n in self.notes.iter().skip(page * 6).take(6) {
                         p.row(
                             &n.title,
-                            format!("Copy {} · {} bytes", n.id, n.byte_count),
+                            format!(
+                                "Copy {} · {} bytes{}",
+                                n.id,
+                                n.byte_count,
+                                n.source_path
+                                    .as_ref()
+                                    .map_or(String::new(), |p| format!(" · {p}"))
+                            ),
                             "Private",
                             Command::OpenNote(n.id),
                         );
@@ -1686,10 +1723,10 @@ impl Controller {
                 if let Some(n) = &self.selected_note {
                     p.info(
                         n.summary().title,
-                        format!("Copy {} · local title links", n.id),
+                        format!("Copy {} · local note links", n.id),
                         "Private",
                     );
-                    p.secondary("Exact, case-sensitive headings in copied notes only. Aliases and fragments resolve to the note, not an anchor. No original vault or network access.");
+                    p.secondary("Exact, case-sensitive headings, filenames and user-entered vault path labels of copied notes only. Aliases and fragments resolve to the note, not an anchor. No original vault or network access.");
                     if let Some(report) = &self.relationship_report {
                         let resolved = report
                             .links
@@ -1717,7 +1754,7 @@ impl Controller {
                                 ),
                                 TitleResolution::Missing => p.info(
                                     &l.target,
-                                    "Import a copy with the exact heading",
+                                    "Import a copy with the exact heading or path label",
                                     "Missing",
                                 ),
                                 TitleResolution::Ambiguous(ids) => p.info(
@@ -1728,7 +1765,7 @@ impl Controller {
                             }
                         }
                         if report.links.is_empty() {
-                            p.secondary("No supported outgoing title links.");
+                            p.secondary("No supported outgoing note links.");
                         }
                         if page > 0 {
                             p.button("Previous links", Command::RelationshipPage(page - 1));
@@ -1758,6 +1795,9 @@ impl Controller {
                 if let Some(n) = &self.selected_note {
                     p.empty(n.summary().title);
                     p.secondary("Read-only local copy · Not synced. Raw markup remains inert.");
+                    if let Some(path) = &n.source_path {
+                        p.secondary(format!("User-entered vault path: {path}"));
+                    }
                     p.row(
                         "Compare private copies",
                         "Choose another imported note",
@@ -2555,6 +2595,7 @@ fn primary_action(cmd: &Command) -> bool {
                     | Screen::Assignment
             )
             | Command::BeginGitIndex(_)
+            | Command::BeginImportPath
             | Command::BeginImport
             | Command::ReviewExport
             | Command::BeginExport
@@ -2969,7 +3010,8 @@ mod jni_bridge {
                         let launch = matches!(command, Command::BeginExport)
                             && s.controller.export_stage == 0;
                         let open =
-                            matches!(command, Command::BeginImport) && !s.controller.import_pending;
+                            matches!(command, Command::BeginImport | Command::BeginImportPath)
+                                && !s.controller.import_pending;
                         let git = matches!(command, Command::BeginGitIndex(_))
                             && s.controller.git_pending.is_none();
                         s.controller.execute(command, value);
@@ -3119,7 +3161,8 @@ mod jni_bridge {
                         // changing font scale; Android handles its existing layout.
                         if !matches!(
                             s.controller.screen,
-                            Screen::NewProject
+                            Screen::ImportPath
+                                | Screen::NewProject
                                 | Screen::NewTask
                                 | Screen::NewAgent
                                 | Screen::RenameTask
@@ -3222,6 +3265,28 @@ mod jni_bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn path_import_requires_valid_manual_label_and_clears_cancelled_selection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::Notes), "");
+        command(&mut c, Command::Screen(Screen::ImportPath), "");
+        c.execute(Command::BeginImportPath, "../Secret.md".into());
+        assert!(!c.error.is_empty());
+        assert!(!c.import_pending);
+        command(&mut c, Command::BeginImportPath, "Plans/Guide.md");
+        assert!(c.import_pending);
+        c.finish_import("", 0);
+        assert!(c.import_source_path.is_none());
+        command(&mut c, Command::Screen(Screen::ImportPath), "");
+        command(&mut c, Command::BeginImportPath, "Plans/Guide.md");
+        c.finish_import("# Guide", 1);
+        let copied = c.memory_library().list().unwrap();
+        assert_eq!(copied[0].source_path.as_deref(), Some("Plans/Guide.md"));
+        command(&mut c, Command::OpenNote(copied[0].id), "");
+        assert!(format!("{:?}", c.presentation().widgets).contains("Plans/Guide.md"));
+        assert!(c.import_source_path.is_none());
+    }
     #[test]
     fn git_snapshot_paginates_real_unmerged_paths_and_retains_no_index() {
         use rescue_core::git_index::ObjectFormat;

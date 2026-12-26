@@ -17,12 +17,15 @@ const SNAPSHOT: &str = ".memory-library.json";
 pub struct LibraryNote {
     pub id: u64,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
 }
 #[derive(Clone, PartialEq, Eq)]
 pub struct NoteSummary {
     pub id: u64,
     pub title: String,
     pub byte_count: usize,
+    pub source_path: Option<String>,
 }
 impl LibraryNote {
     pub fn summary(&self) -> NoteSummary {
@@ -45,6 +48,7 @@ impl LibraryNote {
             id: self.id,
             title,
             byte_count: self.body.len(),
+            source_path: self.source_path.clone(),
         }
     }
 }
@@ -75,6 +79,16 @@ fn validate_body(body: &str) -> Result<()> {
     }
     Ok(())
 }
+/// A user-entered label only, never used for filesystem access.
+pub fn validate_source_path(path: &str) -> Result<()> {
+    if path.len() > 256 || !path.ends_with(".md") || path.split('/').any(|part| {
+        part.is_empty() || part.starts_with('.') || part.trim() != part
+            || part.chars().any(|c| c.is_control() || matches!(c, '\\' | ':' | '[' | ']' | '|' | '#' | '?' | '*' | '<' | '>' | '"' | '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+    }) {
+        return Err(RescueError::Invalid("enter a vault-relative Markdown path, e.g. Plans/Note.md"));
+    }
+    Ok(())
+}
 impl Snapshot {
     fn validate(&self) -> Result<()> {
         if self.version != 1 || self.next_id == 0 || self.notes.len() > MAX_NOTES {
@@ -84,6 +98,9 @@ impl Snapshot {
         let mut total = 0;
         for n in &self.notes {
             validate_body(&n.body)?;
+            if let Some(path) = &n.source_path {
+                validate_source_path(path)?;
+            }
             if n.id <= last || n.id >= self.next_id {
                 return Err(RescueError::Invalid("memory note ID"));
             }
@@ -172,6 +189,12 @@ impl MemoryLibrary {
     }
     /// Exact duplicates return the same stable ID and false (no write).
     pub fn import(&self, bytes: &[u8]) -> Result<(u64, bool)> {
+        self.import_at_path(bytes, None)
+    }
+    pub fn import_at_path(&self, bytes: &[u8], source_path: Option<&str>) -> Result<(u64, bool)> {
+        if let Some(path) = source_path {
+            validate_source_path(path)?;
+        }
         if bytes.len() > MAX_NOTE_BYTES {
             return Err(RescueError::Invalid("memory note byte quota"));
         }
@@ -181,7 +204,11 @@ impl MemoryLibrary {
         let root = self.checked_root()?;
         let _lock = self.lock(&root)?;
         let mut s = self.load(&root)?;
-        if let Some(n) = s.notes.iter().find(|n| n.body == body) {
+        if let Some(n) = s
+            .notes
+            .iter()
+            .find(|n| n.body == body && n.source_path.as_deref() == source_path)
+        {
             return Ok((n.id, false));
         }
         let id = s.next_id;
@@ -192,6 +219,7 @@ impl MemoryLibrary {
         s.notes.push(LibraryNote {
             id,
             body: body.into(),
+            source_path: source_path.map(str::to_owned),
         });
         self.save(&root, &s)?;
         Ok((id, true))
@@ -248,8 +276,14 @@ impl MemoryLibrary {
                     1
                 } else if title.contains(&q) {
                     2
-                } else if n.body.to_lowercase().contains(&q) {
+                } else if n
+                    .source_path
+                    .as_ref()
+                    .is_some_and(|p| p.to_lowercase().contains(&q))
+                {
                     3
+                } else if n.body.to_lowercase().contains(&q) {
+                    4
                 } else {
                     return None;
                 };
@@ -332,7 +366,17 @@ fn title_links(body: &str) -> (Vec<String>, bool) {
                 .next()
                 .unwrap_or("")
                 .trim();
-            if !eligible_title(target) || links.iter().any(|l| l == target) {
+            let accepted = if target.contains('/') || target.ends_with(".md") {
+                let path = if target.ends_with(".md") {
+                    target.to_owned()
+                } else {
+                    format!("{target}.md")
+                };
+                validate_source_path(&path).is_ok()
+            } else {
+                eligible_title(target)
+            };
+            if !accepted || links.iter().any(|l| l == target) {
                 continue;
             }
             if links.len() == 64 {
@@ -344,27 +388,35 @@ fn title_links(body: &str) -> (Vec<String>, bool) {
     }
     (links, truncated)
 }
-fn heading_index(s: &Snapshot) -> std::collections::BTreeMap<&str, Vec<u64>> {
-    let mut index = std::collections::BTreeMap::<&str, Vec<u64>>::new();
+fn resolve_title(s: &Snapshot, target: &str) -> TitleResolution {
+    let qualified = target.contains('/') || target.ends_with(".md");
+    let mut ids = Vec::new();
     for note in &s.notes {
-        if let Some(title) = explicit_heading(&note.body) {
-            index.entry(title).or_default().push(note.id);
+        let matches = if qualified {
+            note.source_path
+                .as_deref()
+                .is_some_and(|path| path == target || path.strip_suffix(".md") == Some(target))
+        } else {
+            explicit_heading(&note.body) == Some(target)
+                || note
+                    .source_path
+                    .as_deref()
+                    .and_then(|p| p.rsplit('/').next())
+                    .and_then(|p| p.strip_suffix(".md"))
+                    == Some(target)
+        };
+        if matches {
+            ids.push(note.id);
         }
     }
-    index
-}
-fn resolve_title(
-    index: &std::collections::BTreeMap<&str, Vec<u64>>,
-    target: &str,
-) -> TitleResolution {
-    match index.get(target).map(Vec::as_slice).unwrap_or_default() {
+    match ids.as_slice() {
         [] => TitleResolution::Missing,
         [id] => TitleResolution::Resolved(*id),
-        ids => TitleResolution::Ambiguous(ids.to_vec()),
+        _ => TitleResolution::Ambiguous(ids),
     }
 }
 impl MemoryLibrary {
-    /// Resolve exact case-sensitive headings among local copies; never paths or remote URLs.
+    /// Resolve exact case-sensitive labels in local copies; never open filesystem paths or URLs.
     pub fn links(&self, id: u64) -> Result<LinkReport> {
         let root = self.checked_root()?;
         let _lock = self.lock(&root)?;
@@ -375,11 +427,10 @@ impl MemoryLibrary {
             .find(|n| n.id == id)
             .ok_or(RescueError::Invalid("unknown memory note"))?;
         let (targets, truncated) = title_links(&note.body);
-        let index = heading_index(&s);
         let links = targets
             .into_iter()
             .map(|target| NoteLink {
-                resolution: resolve_title(&index, &target),
+                resolution: resolve_title(&s, &target),
                 target,
             })
             .collect();
@@ -390,16 +441,8 @@ impl MemoryLibrary {
         let root = self.checked_root()?;
         let _lock = self.lock(&root)?;
         let s = self.load(&root)?;
-        let note = s
-            .notes
-            .iter()
-            .find(|n| n.id == id)
-            .ok_or(RescueError::Invalid("unknown memory note"))?;
-        let Some(heading) = explicit_heading(&note.body) else {
-            return Ok(vec![]);
-        };
-        if resolve_title(&heading_index(&s), heading) != TitleResolution::Resolved(id) {
-            return Ok(vec![]);
+        if !s.notes.iter().any(|n| n.id == id) {
+            return Err(RescueError::Invalid("unknown memory note"));
         }
         Ok(s.notes
             .iter()
@@ -408,7 +451,7 @@ impl MemoryLibrary {
                     && title_links(&n.body)
                         .0
                         .iter()
-                        .any(|target| target == heading)
+                        .any(|target| resolve_title(&s, target) == TitleResolution::Resolved(id))
             })
             .map(LibraryNote::summary)
             .collect())
@@ -563,6 +606,90 @@ mod tests {
         assert!(compare_bodies(&huge, &huge).exact_equal);
     }
     #[test]
+    fn legacy_library_reopens_and_imported_paths_remain_metadata_only() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join(SNAPSHOT),
+            r##"{"version":1,"next_id":2,"notes":[{"id":1,"body":"# Legacy"}]}"##,
+        )
+        .unwrap();
+        let lib = MemoryLibrary::new(root.path());
+        assert!(lib.get(1).unwrap().source_path.is_none());
+        let id = lib
+            .import_at_path(b"# Renamed heading", Some("Nested/Actual.md"))
+            .unwrap()
+            .0;
+        assert_eq!(id, 2);
+        assert!(!root.path().join("Nested").exists());
+        let again = MemoryLibrary::new(root.path());
+        assert_eq!(
+            again.get(id).unwrap().source_path.as_deref(),
+            Some("Nested/Actual.md")
+        );
+        let index = again
+            .import(b"[[Actual]] [[Nested/Actual.md]] [[Nested/actual.md]]")
+            .unwrap()
+            .0;
+        let r = again.links(index).unwrap();
+        assert!(r.links[0].resolution == TitleResolution::Resolved(id));
+        assert!(r.links[1].resolution == TitleResolution::Resolved(id));
+        assert!(r.links[2].resolution == TitleResolution::Missing);
+    }
+    #[test]
+    fn path_labelled_copies_distinguish_identity_and_resolve_qualified_links() {
+        let root = tempfile::tempdir().unwrap();
+        let lib = MemoryLibrary::new(root.path());
+        let a = lib
+            .import_at_path(b"# Shared\nSame body", Some("Folder/Shared.md"))
+            .unwrap()
+            .0;
+        let b = lib
+            .import_at_path(b"# Shared\nSame body", Some("Other/Shared.md"))
+            .unwrap()
+            .0;
+        assert_ne!(a, b);
+        assert_eq!(
+            lib.import_at_path(b"# Shared\nSame body", Some("Folder/Shared.md"))
+                .unwrap(),
+            (a, false)
+        );
+        let index = lib
+            .import(b"# Index\n[[Folder/Shared]] [[Other/Shared.md]] [[Shared]]")
+            .unwrap()
+            .0;
+        let report = lib.links(index).unwrap();
+        assert!(report.links[0].resolution == TitleResolution::Resolved(a));
+        assert!(report.links[1].resolution == TitleResolution::Resolved(b));
+        assert!(report.links[2].resolution == TitleResolution::Ambiguous(vec![a, b]));
+        assert_eq!(lib.backlinks(a).unwrap()[0].id, index);
+        assert_eq!(lib.search("Folder/Shared").unwrap()[0].id, a);
+        let newer = lib
+            .import_at_path(b"# Shared\nChanged", Some("Folder/Shared.md"))
+            .unwrap()
+            .0;
+        assert!(
+            lib.links(index).unwrap().links[0].resolution
+                == TitleResolution::Ambiguous(vec![a, newer])
+        );
+        assert!(lib.backlinks(a).unwrap().is_empty());
+        assert_eq!(
+            lib.get(b).unwrap().source_path.as_deref(),
+            Some("Other/Shared.md")
+        );
+        for path in [
+            "../Shared.md",
+            "/Shared.md",
+            "Folder/../Shared.md",
+            "https://example.com/a.md",
+            "Folder\\Shared.md",
+            "Folder/.git/a.md",
+            "Folder/file.txt",
+            "Folder//Shared.md",
+        ] {
+            assert!(lib.import_at_path(b"Bad", Some(path)).is_err(), "{path}");
+        }
+    }
+    #[test]
     fn title_links_exact_aliases_ambiguity_and_removal() {
         let root = tempfile::tempdir().unwrap();
         let lib = MemoryLibrary::new(root.path());
@@ -572,7 +699,8 @@ mod tests {
         let y = lib.import(b"# Twin\nTwo").unwrap().0;
         let report = lib.links(a).unwrap();
         assert!(!report.truncated);
-        assert_eq!(report.links.len(), 4);
+        assert_eq!(report.links.len(), 5);
+        assert!(report.links[4].resolution == TitleResolution::Missing);
         assert!(report.links[0].resolution == TitleResolution::Resolved(g));
         assert!(report.links[1].resolution == TitleResolution::Missing);
         assert!(report.links[2].resolution == TitleResolution::Ambiguous(vec![x, y]));

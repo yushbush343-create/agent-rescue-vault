@@ -278,3 +278,21 @@ currently separate. No credentials added or new account needed.
 - No physical Android or live GitSync verification. Native Git transport,
   source-vault path fidelity, shared agent memory and conflict resolution
   remain open. Snapshot must be selected explicitly; it is not live status.
+
+## QA22 — path-labelled private notes (Phase 4)
+- User can import a selected document with a manually entered vault-relative
+  Markdown path. This is metadata only, never opened as a path or asserted
+  to be the actual source. Path traversal, absolute paths, hidden segments,
+  URLs and misleading control characters are rejected.
+- Identity includes content and optional label. Identical content from
+  different labelled paths is distinct; identical path and body deduplicates;
+  different bodies at the same path stay separate with ambiguous link results.
+  Case-sensitive label/filename/heading references, unique backlinks, searchable
+  labels and explicit duplicate warnings. Legacy version-1 copies reopen without
+  labels, and no source document changes.
+- 162 Rust tests, 90 JVM policy checks, host and ARM64 Clippy, fmt, signed
+  package verification passed. Same package and signing key as QA21, version
+  22/0.1.21; install over QA21 to preserve that preview's data.
+  SHA256 8e1eab55df13f2162eda28acdb5512b26439d5a99248b749c1227caff5ac66ad.
+- Original vault identity not automatically verified; live Git sync,
+  conflict resolution, shared agent memory and physical Android remain open.

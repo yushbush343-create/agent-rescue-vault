@@ -61,7 +61,8 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [ ] Physical Android document-picker export and Obsidian open/manual GitSync verification
 - [x] Import user-selected Markdown copies, private durable local search, paginated reader and confirmed removal (QA18 host/build)
 - [x] Resolve supported imported-note title links and unique backlinks, with missing/ambiguous states and bounded navigation (QA19)
-- [ ] Full source-vault paths, richer project relationship mapping and physical import/reopen verification
+- [x] User-labelled relative Markdown paths, path-qualified local wiki links, ambiguity and metadata search (QA22)
+- [ ] Verified original source-vault paths, richer project relationship mapping and physical import/reopen verification
 - [x] Explicit read-only comparison of two local copies and possible conflict-marker lines (QA20, not Git index detection)
 - [x] Read-only actual staged Git conflicts from explicitly selected index snapshots (QA21; SHA-1/SHA-256, v2–4)
 - [ ] Native Git synchronization, live repository status and shared agent memory; Android picker/runtime verification
