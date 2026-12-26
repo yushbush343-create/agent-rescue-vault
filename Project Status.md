@@ -524,3 +524,12 @@ host formatting and strict Clippy passed. No live authenticated requests, real
 checkout mutation, automatic source changes, provider connection, or physical
 Android verification. QA26 approved code published to main at commit 8cd529f
 with exact tested file trees.
+
+### QA27 wave 2
+Integrated 394 Rust tests, 463 JVM cases; host Clippy and formatting passed.
+The native association workflow uses a retained typed reviewed Git tree plus
+explicit project-linked provider anchor, with late callback and stale approval
+guards. Historical exact-note comparisons and local review receipts do not
+claim live vault identity. Scoped credentials remain unwired to actual account
+requests. Offline exact one-note replacement drafts generate canonical Git
+objects verified by real temporary Git; no transport or write takes place.

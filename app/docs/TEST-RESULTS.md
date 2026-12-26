@@ -220,3 +220,19 @@ manifest identity passed. Debug preview only; no device/runtime claim.
   No real credential, private repository, authenticated request, or remote write.
 - Reviewed associations and sync-plan receipts stay app-private; the selected
   public/local Git snapshot is historical evidence, not a live checkout or sync.
+
+## QA27 integrated wave 2
+- 394 locked workspace Rust tests with all features; zero failures/ignored.
+  Strict host Clippy and formatting passed. API35 Java bridge and 463 JVM
+  policy cases across nine harnesses passed.
+- Found credential-shaped repository input could construct an authenticated
+  grant; fixed label and exact token matching before request creation and
+  verified independent RED/GREEN tests. No live authenticated requests.
+- Explicit typed tree and provider-anchor association, historical per-note
+  comparison, bounded count-first checkout status CLI, one-shot credential
+  worker/field policies and offline reviewed single-note write plan.
+- Actual temporary Git independently verified proposed blob/tree/one-parent
+  commit hashes and exactly one changed existing Markdown file. The verified
+  plan is inert: no actual receive-pack, remote update, or source write.
+- Intermediate QA27 preview built and signed using its isolated package and
+  fresh preview key, preserving QA26. Device testing remains open.
