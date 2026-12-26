@@ -10,6 +10,7 @@ pub mod git_fetch_transport;
 pub mod git_index;
 pub mod git_note_review;
 pub mod git_public_snapshot;
+pub mod git_receive_rehearsal;
 pub mod git_remote;
 pub mod git_snapshot_compare;
 pub mod git_tree;
