@@ -161,3 +161,12 @@ inspected. QA15 dev.agentrescue.mobile.qa15 version 15/0.1.14 SHA256
 Actual device QA and automated real agent interruption/stall detection remain
 open. Existing QA14 independent app preserved. Next: explicit local restoration
 and bounded checkpoint history; no automatic remote execution claims.
+
+## QA16 — checkpoint history and explicit local recovery
+Added revision-scoped checkpoint browsing and selected stopped-local simulation
+recovery; no provider changes, automatic rollback or execution. 131 Rust tests,
+host and ARM64 Clippy, signed APK verification pass. QA16 dev.agentrescue.mobile.qa15,
+16/0.1.15, SHA256 0ce4a70eb8e7e4b76f3efb7bb44ff9989aea073580a9b1d9785428488d01e8d8.
+Upgrades QA15 with same key/package. Phase 3 local rescue flow implemented in
+supported simulation subset, external agent detection and distributed execution
+remain unavailable; physical Android acceptance pending.

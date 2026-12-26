@@ -36,3 +36,6 @@ Handoff now opens a real recipient-selection screen, explains that the task stay
 
 ## QA15 — context continuity
 A two-step native recovery form uses the existing stitch rail to guide summary and a specific next action. Multiline input and explicit save/cancel retain keyboard accessibility. The detail panel exposes saved revision and current/historical status. A revision-matching package is reused by an explicitly selected handoff; older context remains readable history and is never treated as current. Private text is not included in public metadata export. No fake execution state.
+
+## QA16
+Checkpoint History is a bounded read-only list with six revisions per page. Opening a revision validates its immutable snapshot and shows the saved private summary and next action, expressly current or historical. Returning to task never rolls it back. A separate explicit recovery action marks only the selected stopped simulation, not all workspace tasks. No real provider disconnect/stall detection is claimed.

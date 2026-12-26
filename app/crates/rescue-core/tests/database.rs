@@ -579,3 +579,60 @@ fn schema_two_migrates_checkpoint_table_without_losing_existing_data() {
         0
     );
 }
+
+#[test]
+fn checkpoint_history_and_local_recovery_remain_revision_scoped() {
+    use rescue_core::{
+        agents::{AgentKind, AgentRole},
+        recovery::RecoveryContext,
+        simulation,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let db = DatabaseStore::new(dir.path());
+    let mut p = Project::new("demo", "Demo").unwrap();
+    p.add_task("work", "Work").unwrap();
+    p.add_task("other", "Other").unwrap();
+    for id in ["a", "b"] {
+        p.register_agent(id, id, AgentRole::Developer, AgentKind::Simulated)
+            .unwrap();
+    }
+    simulation::start(&mut p, "work", "a").unwrap();
+    simulation::start(&mut p, "other", "b").unwrap();
+    let p = db.save(&p, None).unwrap();
+    let p = db.recover_local_task("demo", "work", p.revision()).unwrap();
+    assert_eq!(p.tasks()[0].state(), rescue_core::TaskState::Interrupted);
+    assert_eq!(p.tasks()[1].state(), rescue_core::TaskState::Running);
+    assert!(db.recover_local_task("demo", "work", p.revision()).is_err());
+    let ctx = RecoveryContext {
+        summary: "First".into(),
+        next_action: "Next".into(),
+        remaining_work: vec![],
+        attempted_solutions: vec![],
+        evidence: vec![],
+        artifacts: vec![],
+    };
+    let old = db
+        .save_recovery_checkpoint("demo", "work", p.revision(), ctx.clone())
+        .unwrap();
+    let mut newer = p.clone();
+    newer.rename_task("other", "Edit").unwrap_err(); // running task cannot rename
+    simulation::start(&mut newer, "work", "a").unwrap();
+    simulation::interrupt(&mut newer, "work", "a").unwrap();
+    let newer = db.save(&newer, Some(p.revision())).unwrap();
+    let latest = db
+        .save_recovery_checkpoint("demo", "work", newer.revision(), ctx)
+        .unwrap();
+    assert_eq!(
+        db.recovery_checkpoint_revisions("demo", "work").unwrap(),
+        vec![latest.project_revision(), old.project_revision()]
+    );
+    assert_eq!(
+        db.recovery_checkpoint("demo", "work", old.project_revision())
+            .unwrap(),
+        old
+    );
+    assert!(
+        db.recover_local_task("demo", "other", p.revision())
+            .is_err()
+    );
+}

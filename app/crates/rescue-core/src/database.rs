@@ -557,6 +557,73 @@ impl DatabaseStore {
         tx.commit()?;
         Ok(pack)
     }
+    /// List only immutable checkpoint revision IDs. Context remains private and
+    /// is validated against the saved snapshot when individually opened.
+    pub fn recovery_checkpoint_revisions(&self, project: &str, task: &str) -> Result<Vec<u64>> {
+        validate_id(project)?;
+        validate_id(task)?;
+        let c = self.connect()?;
+        let mut stmt=c.prepare("SELECT source_revision FROM recovery_checkpoints WHERE project_id=?1 AND task_id=?2 ORDER BY source_revision DESC LIMIT 129")?;
+        let rows = stmt.query_map(params![project, task], |r| r.get::<_, i64>(0))?;
+        let mut out = Vec::new();
+        for value in rows {
+            out.push(u64::try_from(value?).map_err(|_| RescueError::Integrity)?);
+        }
+        if out.len() > 128 || out.contains(&0) {
+            return Err(RescueError::Integrity);
+        }
+        Ok(out)
+    }
+    /// Read a single historical checkpoint, independently validating source identity.
+    pub fn recovery_checkpoint(
+        &self,
+        project: &str,
+        task: &str,
+        revision: u64,
+    ) -> Result<crate::recovery::RecoveryPackage> {
+        validate_id(project)?;
+        validate_id(task)?;
+        let c = self.connect()?;
+        let rev = i64::try_from(revision).map_err(|_| RescueError::Invalid("revision overflow"))?;
+        let (payload,snapshot):(Vec<u8>,Vec<u8>)=c.query_row("SELECT payload,snapshot FROM recovery_checkpoints WHERE project_id=?1 AND task_id=?2 AND source_revision=?3",params![project,task,rev],|r|{
+            let a=r.get_ref(0)?.as_blob()?;let b=r.get_ref(1)?.as_blob()?;
+            if a.len()>crate::recovery::MAX_PACKAGE_BYTES||b.len() as u64>MAX_BYTES{return Err(rusqlite::Error::InvalidQuery);}
+            Ok((a.to_vec(),b.to_vec()))
+        })?;
+        let package = crate::recovery::RecoveryPackage::from_json(&payload)?;
+        let p = decode_project(project, &snapshot)?;
+        if package.task_id() != task || package.project_revision() != revision {
+            return Err(RescueError::Integrity);
+        }
+        package.validate_against(&p)?;
+        Ok(package)
+    }
+    /// Explicitly mark a running local simulation interrupted after its owner
+    /// confirms that execution stopped. Never alters provider records.
+    pub fn recover_local_task(&self, project: &str, task: &str, expected: u64) -> Result<Project> {
+        validate_id(project)?;
+        validate_id(task)?;
+        let mut c = self.connect()?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut p = self
+            .import(&tx, project)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "project not found"))?;
+        if p.revision() != expected {
+            return Err(RescueError::Conflict {
+                expected: Some(expected),
+                actual: Some(p.revision()),
+            });
+        }
+        let owner = p
+            .agents()
+            .assignee(task)
+            .ok_or(RescueError::Invalid("no current owner"))?
+            .to_owned();
+        crate::simulation::interrupt(&mut p, task, &owner)?;
+        let saved = self.save_in(&tx, &p, Some(expected))?;
+        tx.commit()?;
+        Ok(saved)
+    }
     /// Return the latest checkpoint as historical evidence, validating its
     /// immutable source snapshot rather than claiming that it is current.
     pub fn latest_recovery_checkpoint(

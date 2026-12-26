@@ -50,7 +50,7 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 ## Phase 3 checkpoint
 - [x] Durable selected simulated-agent handoff and receipt
 - [x] Immutable recovery checkpoint with user-authored summary and next action, validated snapshot and explicit review (QA15)
-- [ ] Local interruption recovery and checkpoint history usability
+- [x] Explicit selected stopped-local interruption recovery and paginated immutable checkpoint history (QA16)
 - [ ] Real agent disconnect/stall evidence and distributed execution protection (requires provider integration)
 - [ ] Physical Android recovery workflow verification
 

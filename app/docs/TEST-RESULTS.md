@@ -96,3 +96,9 @@
 - Three controller-derived host preview screens inspected. Native Android multiline input, keyboard and animation QA still not run.
 - QA15 signed ARM64 debug APK, package dev.agentrescue.mobile.qa15, version 15/0.1.14, 2,376,277 bytes. SHA256 1bf255f54ca90c96f38f883faa52e22e45b4904c049912e83ef99e878a68e6dd. Package checks passed. New package because previous temporary signing identity was unavailable.
 - Checkpoint data is private, descriptive and non-executing; no external files, commands or provider calls, no cloud sync. Existing apps/data unchanged.
+
+## QA16 — checkpoint history and stopped-local recovery
+- 131 Rust test entries passed, 0 failures/skips; host/ARM64 Clippy, native ARM64 and APK verification passed.
+- New database regression: two running simulated tasks; explicitly recover only the selected stopped one, keep the other running, reject stale and duplicate recovery, save two immutable checkpoints, list descending revision IDs and verify historical snapshot reads.
+- Native controller exposes paginated read-only checkpoint history with current/historical context and an explicit local stopped-simulation recovery action. No remote detection, rollback, file restoration or provider action.
+- QA16 signed APK dev.agentrescue.mobile.qa15 version 16/0.1.15, 2,388,565 bytes; SHA256 0ce4a70eb8e7e4b76f3efb7bb44ff9989aea073580a9b1d9785428488d01e8d8. Same signing track as QA15. Native visual, IME, accessibility and device acceptance remain pending.

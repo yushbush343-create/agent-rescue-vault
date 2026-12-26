@@ -16,6 +16,7 @@ enum Screen {
     Handoff,
     CheckpointSummary,
     CheckpointNext,
+    CheckpointHistory,
     Main,
     Settings,
     NewProject,
@@ -39,6 +40,8 @@ enum Command {
     CheckpointContinue,
     CheckpointSave,
     ReviewCheckpoint,
+    OpenCheckpoint(u64),
+    RecoverStoppedLocal,
     AssignmentPage(usize),
     ReleaseAssigned,
     CreateProject,
@@ -178,6 +181,7 @@ struct Controller {
     editor_page: usize,
     checkpoint_summary: String,
     checkpoint_review: Option<rescue_core::recovery::RecoveryPackage>,
+    checkpoint_revisions: Vec<u64>,
 }
 impl Controller {
     fn new(root: &Path, system_dark: bool) -> Self {
@@ -215,6 +219,7 @@ impl Controller {
             editor_page: 0,
             checkpoint_summary: String::new(),
             checkpoint_review: None,
+            checkpoint_revisions: Vec::new(),
         };
         if screen == Screen::Projects {
             controller.refresh_catalog();
@@ -242,7 +247,9 @@ impl Controller {
             Screen::Dependencies | Screen::Assignment | Screen::Handoff => {
                 Command::Screen(Screen::Main)
             }
-            Screen::CheckpointSummary | Screen::CheckpointNext => Command::Screen(Screen::Main),
+            Screen::CheckpointSummary | Screen::CheckpointNext | Screen::CheckpointHistory => {
+                Command::Screen(Screen::Main)
+            }
             Screen::Settings => Command::Screen(self.settings_return),
             Screen::NewTask | Screen::NewAgent | Screen::RenameTask | Screen::Progress => {
                 Command::Screen(Screen::Main)
@@ -516,18 +523,47 @@ impl Controller {
                 self.choose_screen(Screen::Main);
                 self.checkpoint_summary.clear();
             }
+            Command::RecoverStoppedLocal => {
+                let p = self.project()?;
+                let task = self
+                    .ui
+                    .current_task()
+                    .ok_or(rescue_core::RescueError::Invalid("no selected task"))?;
+                let saved = self
+                    .store()?
+                    .recover_local_task(p.id(), task.id(), p.revision())?;
+                self.ui.project = Some(saved);
+                self.ui.status = "LOCAL SIMULATION RECOVERED";
+            }
+            Command::OpenCheckpoint(revision) => {
+                if self.screen != Screen::CheckpointHistory {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "checkpoint history closed",
+                    ));
+                }
+                let p = self.project()?;
+                let t = self
+                    .ui
+                    .current_task()
+                    .ok_or(rescue_core::RescueError::Invalid("no selected task"))?;
+                self.checkpoint_review = Some(self.store()?.recovery_checkpoint(
+                    p.id(),
+                    t.id(),
+                    revision,
+                )?);
+            }
             Command::ReviewCheckpoint => {
                 let p = self.project()?;
                 let task = self
                     .ui
                     .current_task()
                     .ok_or(rescue_core::RescueError::Invalid("no selected task"))?;
-                self.checkpoint_review = self
+                self.checkpoint_revisions = self
                     .store()?
-                    .latest_recovery_checkpoint(p.id(), task.id())?;
-                if self.checkpoint_review.is_none() {
-                    self.ui.status = "NO SAVED RECOVERY CHECKPOINT";
-                }
+                    .recovery_checkpoint_revisions(p.id(), task.id())?;
+                self.checkpoint_review = None;
+                self.screen = Screen::CheckpointHistory;
+                self.editor_page = 0;
             }
             Command::HandoffSelected(agent) => {
                 if self.screen != Screen::Handoff {
@@ -856,6 +892,7 @@ impl Controller {
             Screen::Handoff => "Choose handoff recipient",
             Screen::CheckpointSummary => "Recovery checkpoint",
             Screen::CheckpointNext => "Next action",
+            Screen::CheckpointHistory => "Checkpoint history",
             Screen::Settings => "Settings",
             Screen::NewProject => "New project",
             Screen::NewTask => "New task",
@@ -989,6 +1026,59 @@ impl Controller {
                     "Return to overview",
                     Command::Action(Action::Navigate(Route::Dashboard)),
                 );
+            }
+            Screen::CheckpointHistory => {
+                let Some(task) = self.ui.current_task() else {
+                    p.error("Task unavailable");
+                    return p;
+                };
+                p.secondary(task.title());
+                p.text("Read-only saved recovery context. Historical checkpoints never roll back a project.");
+                let pages = self.checkpoint_revisions.len().div_ceil(6).max(1);
+                let page = self.editor_page.min(pages - 1);
+                if self.checkpoint_revisions.is_empty() {
+                    p.empty("No saved checkpoints");
+                }
+                for rev in self.checkpoint_revisions.iter().skip(page * 6).take(6) {
+                    p.row(
+                        format!("Revision {rev}"),
+                        "Private checkpoint",
+                        if self
+                            .checkpoint_review
+                            .as_ref()
+                            .is_some_and(|r| r.project_revision() == *rev)
+                        {
+                            "Opened"
+                        } else {
+                            "Review"
+                        },
+                        Command::OpenCheckpoint(*rev),
+                    );
+                }
+                if pages > 1 {
+                    p.secondary(format!("Page {} of {}", page + 1, pages));
+                }
+                if page > 0 {
+                    p.button("Previous page", Command::DependencyPage(page - 1));
+                }
+                if page + 1 < pages {
+                    p.button("Next page", Command::DependencyPage(page + 1));
+                }
+                if let Some(r) = &self.checkpoint_review {
+                    p.heading("Saved context");
+                    p.info(
+                        "Source revision",
+                        r.project_revision().to_string(),
+                        if self.project().is_ok_and(|p| r.validate_against(p).is_ok()) {
+                            "Current"
+                        } else {
+                            "Historical"
+                        },
+                    );
+                    p.text(r.context().summary.clone());
+                    p.secondary(format!("Next: {}", r.context().next_action));
+                }
+                p.button("Return to task", Command::Screen(Screen::Main));
             }
             Screen::CheckpointSummary | Screen::CheckpointNext => {
                 let Some(task) = self.ui.current_task() else {
@@ -1292,7 +1382,10 @@ impl Controller {
                                 p.heading("Recovery context");
                                 p.button("Write recovery checkpoint",Command::Screen(Screen::CheckpointSummary));
                             }
-                            p.button("Review saved checkpoint",Command::ReviewCheckpoint);
+                            p.button("Checkpoint history",Command::ReviewCheckpoint);
+                            if task.state()==TaskState::Running && project.agents().assignee(task.id()).and_then(|id|project.agents().agent(id)).is_some_and(|a|matches!(a.kind(),AgentKind::Simulated)&&a.status()==AgentStatus::Working){
+                                p.button("Mark stopped local simulation for recovery",Command::RecoverStoppedLocal);
+                            }
                             if let Some(checkpoint)=self.checkpoint_review.as_ref().filter(|r|r.project_id()==project.id()&&r.task_id()==task.id()){
                                 let current=checkpoint.validate_against(project).is_ok();
                                 p.info("Private checkpoint",format!("Source revision {}",checkpoint.project_revision()),if current{"Current"}else{"Historical"});
@@ -2116,6 +2209,7 @@ mod tests {
             "",
         );
         command(&mut reopened, Command::ReviewCheckpoint, "");
+        command(&mut reopened, Command::OpenCheckpoint(revision), "");
         assert_eq!(
             reopened
                 .checkpoint_review
@@ -2125,6 +2219,7 @@ mod tests {
                 .summary,
             "Reviewed geometry\nOne failure remains"
         );
+        assert!(reopened.back());
         command(&mut reopened, Command::Screen(Screen::Handoff), "");
         command(&mut reopened, Command::HandoffSelected("sim-2".into()), "");
         let receipt = reopened.ui.last_handoff.as_ref().unwrap();
