@@ -8,10 +8,12 @@
 //! This module is opt-in and is not itself a login or user interface.
 use rescue_core::{
     git_authenticated_transport::{
-        AuthenticatedGitRefs, AuthenticatedGitSnapshot, GitAuthError, GitReadCredentials,
-        authorize_github_ref_discovery, authorize_github_shallow_fetch,
-        discover_authenticated_refs, fetch_authenticated_shallow_snapshot,
+        AuthenticatedGitNoteReview, AuthenticatedGitRefs, AuthenticatedGitSnapshot, GitAuthError,
+        GitReadCredentials, authorize_github_note_fetch, authorize_github_ref_discovery,
+        authorize_github_shallow_fetch, discover_authenticated_refs, fetch_authenticated_git_note,
+        fetch_authenticated_shallow_snapshot,
     },
+    git_note_review::GitNoteSelection,
     git_remote::public_github_endpoint,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,7 +21,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Clone, PartialEq, Eq)]
 enum Purpose {
     Refs,
-    Tree { branch: String, tip: String },
+    Tree {
+        branch: String,
+        tip: String,
+    },
+    Note {
+        branch: String,
+        tip: String,
+        path: String,
+        blob: String,
+    },
 }
 
 /// Reviewed non-secret target. Do not serialize or log private repository labels.
@@ -76,6 +87,33 @@ impl ReadScope {
         };
         Some(scope)
     }
+    pub fn note(
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        tip: &str,
+        path: &str,
+        blob: &str,
+    ) -> Option<Self> {
+        let mut scope = Self::tree(owner, repo, branch, tip)?;
+        rescue_core::memory_library::validate_source_path(path).ok()?;
+        if label_has_token_shape(path)
+            || blob.len() != 40
+            || blob.bytes().all(|b| b == b'0')
+            || !blob
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return None;
+        }
+        scope.purpose = Purpose::Note {
+            branch: branch.into(),
+            tip: tip.into(),
+            path: path.into(),
+            blob: blob.into(),
+        };
+        Some(scope)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -93,6 +131,7 @@ impl ReadToken {
 pub enum ReadObservation {
     Refs(AuthenticatedGitRefs),
     Tree(AuthenticatedGitSnapshot),
+    Note(AuthenticatedGitNoteReview),
 }
 
 pub type ReadOutcome = Result<ReadObservation, GitAuthError>;
@@ -152,6 +191,24 @@ impl ReadTicket {
             )
             .and_then(fetch_authenticated_shallow_snapshot)
             .map(ReadObservation::Tree),
+            Purpose::Note {
+                branch,
+                tip,
+                path,
+                blob,
+            } => authorize_github_note_fetch(
+                GitNoteSelection {
+                    owner: &self.scope.owner,
+                    repo: &self.scope.repo,
+                    branch,
+                    commit_id: tip,
+                    path,
+                    blob_id: blob,
+                },
+                credentials,
+            )
+            .and_then(fetch_authenticated_git_note)
+            .map(ReadObservation::Note),
         };
         self.finish_with(outcome)
     }
@@ -320,6 +377,50 @@ mod tests {
     }
     fn err(ticket: ReadTicket) -> ReadCompletion {
         ticket.finish_with(Err(GitAuthError::Unauthorized))
+    }
+
+    #[test]
+    fn selected_note_scope_is_disjoint_from_tree_and_binds_exact_path_blob() {
+        let tip = "a".repeat(40);
+        let blob = "b".repeat(40);
+        let scope = ReadScope::note("example", "notes", "main", &tip, "Notes/A.md", &blob).unwrap();
+        let mut registry = CredentialReadRegistry::default();
+        assert!(registry.register(id(1, 1), scope.clone()));
+        assert!(
+            registry
+                .start(
+                    id(1, 1),
+                    &ReadScope::tree("example", "notes", "main", &tip).unwrap()
+                )
+                .is_none()
+        );
+        assert!(
+            registry
+                .start(
+                    id(1, 1),
+                    &ReadScope::note("example", "notes", "main", &tip, "Notes/B.md", &blob)
+                        .unwrap()
+                )
+                .is_none()
+        );
+        assert!(
+            registry
+                .start(
+                    id(1, 1),
+                    &ReadScope::note("example", "notes", "main", &tip, "Notes/A.md", &tip).unwrap()
+                )
+                .is_none()
+        );
+        assert!(ReadScope::note("example", "notes", "main", &tip, "../A.md", &blob).is_none());
+        assert!(
+            ReadScope::note("example", "notes", "main", &tip, "ghp_fixture/A.md", &blob).is_none()
+        );
+        let ticket = registry.start(id(1, 1), &scope).unwrap();
+        assert!(registry.cancel(id(1, 1)));
+        assert!(!registry.register(id(1, 2), scope.clone()));
+        assert!(!registry.finish(ticket.reject_credentials()));
+        assert!(registry.take(id(1, 1)).is_none());
+        assert!(registry.register(id(1, 2), scope));
     }
 
     #[test]
