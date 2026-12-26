@@ -151,3 +151,46 @@ Both extracted packs pass Git index-pack and verify-pack (10 and 11 objects,
 no parent history included). A separate host bound test uses Git mktree and
 commit-tree with the maximum 4,096 entries per snapshot to test the exact
 8,192-path comparison union and rejection of 4,097 tree entries.
+
+## Authenticated selected-note regression fixtures (QA27 Wave 7)
+
+These are local synthetic SHA-1 repositories, used only with the private fake
+HTTP transport. The matrix has two paths referencing the same valid blob,
+plus five ineligible Markdown bodies (invalid UTF-8, NUL control, blank,
+hidden label and 65,537-byte body). The second commit adds `note.md`, colliding
+with `Note.md` under case folding. The entire selected tree must fail for the
+second commit; no partial list or selected content may escape.
+
+Regenerate in an empty scratch repo (no remote), using Git and Python:
+```sh
+git init -q --object-format=sha1 --initial-branch=main
+git config user.name Fixture
+git config user.email fixture@example.invalid
+git config commit.gpgsign false
+mkdir Docs
+printf 'shared valid body\n' >Note.md
+cp Note.md Docs/Alias.md
+printf '\377\376\000' >BadUtf8.md
+printf '\000control\n' >Control.md
+printf '\n \t' >Blank.md
+printf 'hidden\n' >.Hidden.md
+python3 -c 'open("Large.md","wb").write(b"x"*65537)'
+git add --all
+GIT_AUTHOR_DATE=2020-01-01T00:00:00Z GIT_COMMITTER_DATE=2020-01-01T00:00:00Z git commit -qm fixture
+capture() {
+  oid=$(git rev-parse HEAD)
+  printf '%s\n' "$oid" >"$1-oid.txt"
+  (printf '001e# service=git-upload-pack\n0000'; git upload-pack --stateless-rpc --advertise-refs .) >"$1-ad.bin"
+  printf '003awant %s shallow\n000ddeepen 1\n00000009done\n' "$oid" | git upload-pack --stateless-rpc . >"$1-response.bin"
+}
+capture /absolute/output/directory/auth-note-matrix
+printf 'other\n' >note.md
+git add note.md
+GIT_AUTHOR_DATE=2020-01-01T00:01:00Z GIT_COMMITTER_DATE=2020-01-01T00:01:00Z git commit -qm collision
+capture /absolute/output/directory/auth-note-collision
+```
+
+Write captures outside the scratch repository so the fixture commit does not
+accidentally include generated files. Actual pack compression and capability
+agent labels can differ across Git versions, but canonical object IDs remain
+the same. No token/account/remote request was used.

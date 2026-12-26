@@ -263,15 +263,16 @@ pub fn authorize_github_ref_discovery(
 ) -> Result<AuthorizedGitRefDiscovery, GitAuthError> {
     if owner.len() > 100
         || repo.len() > 100
-        || credential_in_scope(owner, &credentials)
-        || credential_in_scope(repo, &credentials)
+        || sensitive_metadata(owner, &credentials)
+        || sensitive_metadata(repo, &credentials)
     {
         return Err(GitAuthError::InvalidScope);
     }
-    Ok(AuthorizedGitRefDiscovery {
-        scope: RepoScope::new(owner, repo)?,
-        credentials,
-    })
+    let scope = RepoScope::new(owner, repo)?;
+    if echoed_secret(scope.discovery_url.as_bytes(), &credentials) {
+        return Err(GitAuthError::InvalidScope);
+    }
+    Ok(AuthorizedGitRefDiscovery { scope, credentials })
 }
 
 /// Bind caller-authorized credentials to a single exact reviewed shallow
@@ -286,17 +287,23 @@ pub fn authorize_github_shallow_fetch(
     if owner.len() > 100
         || repo.len() > 100
         || branch.len() > 245
-        || credential_in_scope(owner, &credentials)
-        || credential_in_scope(repo, &credentials)
-        || credential_in_scope(branch, &credentials)
-        || reviewed_oid == credentials.token.as_str()
+        || sensitive_metadata(owner, &credentials)
+        || sensitive_metadata(repo, &credentials)
+        || sensitive_metadata(branch, &credentials)
+        || sensitive_metadata(reviewed_oid, &credentials)
         || !valid_branch(branch)
         || !valid_oid(reviewed_oid)
     {
         return Err(GitAuthError::InvalidScope);
     }
+    let scope = RepoScope::new(owner, repo)?;
+    if echoed_secret(scope.discovery_url.as_bytes(), &credentials)
+        || echoed_secret(scope.upload_url.as_bytes(), &credentials)
+    {
+        return Err(GitAuthError::InvalidScope);
+    }
     Ok(AuthorizedGitShallowFetch {
-        scope: RepoScope::new(owner, repo)?,
+        scope,
         branch: branch.to_owned(),
         reviewed_oid: reviewed_oid.to_owned(),
         credentials,
@@ -590,13 +597,6 @@ pub fn authorize_github_note_fetch(
         selection.commit_id,
         credentials,
     )?;
-    if echoed_secret(
-        snapshot.scope.discovery_url.as_bytes(),
-        &snapshot.credentials,
-    ) || echoed_secret(snapshot.scope.upload_url.as_bytes(), &snapshot.credentials)
-    {
-        return Err(GitAuthError::InvalidScope);
-    }
     Ok(AuthorizedGitNoteFetch {
         snapshot,
         path: selection.path.into(),
@@ -1045,6 +1045,7 @@ mod tests {
         replies: VecDeque<Result<HttpReply, GitAuthError>>,
         calls: Vec<RequestKind>,
         token: &'static str,
+        expected_tip: &'static str,
     }
     impl Fake {
         fn new(replies: impl IntoIterator<Item = Result<HttpReply, GitAuthError>>) -> Self {
@@ -1052,6 +1053,7 @@ mod tests {
                 replies: replies.into_iter().collect(),
                 calls: vec![],
                 token: TOKEN,
+                expected_tip: tip(),
             }
         }
     }
@@ -1076,7 +1078,11 @@ mod tests {
                 RequestKind::Advertisement => assert!(request.body.is_empty()),
                 RequestKind::ShallowPack => assert_eq!(
                     request.body,
-                    include_bytes!("../tests/fixtures/upload-pack/shallow-request.bin")
+                    format!(
+                        "003awant {} shallow\n000ddeepen 1\n00000009done\n",
+                        self.expected_tip
+                    )
+                    .as_bytes()
                 ),
             }
             self.calls.push(request.kind);
@@ -1500,6 +1506,10 @@ mod tests {
                 path: "note.md",
                 ..note_selection(&blob)
             },
+            GitNoteSelection {
+                path: "Missing.md",
+                ..note_selection(&blob)
+            },
         ] {
             let grant = authorize_github_note_fetch(selection, credentials()).unwrap();
             let mut fake = note_fake();
@@ -1526,7 +1536,7 @@ mod tests {
             Some(GitAuthError::StaleReviewedTip)
         );
         assert_eq!(fake.calls, [RequestKind::Advertisement]);
-        for path in ["../Note.md", "ghp_fixture.md"] {
+        for path in ["../Note.md", "ghp_fixture.md", ".Hidden.md"] {
             assert!(
                 authorize_github_note_fetch(
                     GitNoteSelection {
@@ -1556,6 +1566,149 @@ mod tests {
         assert_eq!(
             fake.calls,
             [RequestKind::Advertisement, RequestKind::ShallowPack]
+        );
+    }
+
+    const MATRIX_AD: &[u8] =
+        include_bytes!("../tests/fixtures/upload-pack/auth-note-matrix-ad.bin");
+    const MATRIX_PACK: &[u8] =
+        include_bytes!("../tests/fixtures/upload-pack/auth-note-matrix-response.bin");
+    const COLLISION_AD: &[u8] =
+        include_bytes!("../tests/fixtures/upload-pack/auth-note-collision-ad.bin");
+    const COLLISION_PACK: &[u8] =
+        include_bytes!("../tests/fixtures/upload-pack/auth-note-collision-response.bin");
+    fn matrix_tip() -> &'static str {
+        include_str!("../tests/fixtures/upload-pack/auth-note-matrix-oid.txt").trim()
+    }
+    fn collision_tip() -> &'static str {
+        include_str!("../tests/fixtures/upload-pack/auth-note-collision-oid.txt").trim()
+    }
+    fn matrix_fake() -> Fake {
+        let mut fake = Fake::new([
+            Ok(reply(RequestKind::Advertisement, MATRIX_AD)),
+            Ok(reply(RequestKind::ShallowPack, MATRIX_PACK)),
+        ]);
+        fake.expected_tip = matrix_tip();
+        fake
+    }
+    #[test]
+    fn metadata_omits_invalid_notes_and_exact_alias_reviews_bind_distinct_paths() {
+        let result = fetch_with_transport(
+            authorize_github_shallow_fetch(OWNER, REPO, "main", matrix_tip(), credentials())
+                .unwrap(),
+            &mut matrix_fake(),
+        )
+        .unwrap();
+        let snap = result.snapshot();
+        assert_eq!(snap.entry_count(), 8);
+        assert_eq!(snap.skipped_markdown_count(), 5);
+        let notes = snap.markdown();
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].path(), "Docs/Alias.md");
+        assert_eq!(notes[1].path(), "Note.md");
+        assert_eq!(notes[0].object_id(), notes[1].object_id());
+        let blob = notes[0].object_id();
+        let select = |path| GitNoteSelection {
+            owner: OWNER,
+            repo: REPO,
+            branch: "main",
+            commit_id: matrix_tip(),
+            path,
+            blob_id: blob,
+        };
+        let a = fetch_note_with_transport(
+            authorize_github_note_fetch(select("Docs/Alias.md"), credentials()).unwrap(),
+            &mut matrix_fake(),
+        )
+        .unwrap();
+        let b = fetch_note_with_transport(
+            authorize_github_note_fetch(select("Note.md"), credentials()).unwrap(),
+            &mut matrix_fake(),
+        )
+        .unwrap();
+        assert_eq!(a.body(), b.body());
+        assert_ne!(a.digest(), b.digest());
+        assert_eq!(
+            a.confirm(b.digest()).err(),
+            Some(GitAuthError::ReviewMismatch)
+        );
+        // Canonical Git blob IDs of the ineligible fixture bodies.
+        for (path, id) in [
+            ("BadUtf8.md", "6e00d25c6cd705d172279b791d49c6e378416d86"),
+            ("Blank.md", "d8babf4c44fd650e6c3f7288d23dce4d81fbc525"),
+            ("Control.md", "01ec125a3869428370fa50bc38ad49e54f2bc4cd"),
+            ("Large.md", "1b12ad8b6a5c14aef4c17bce1517009d37342155"),
+        ] {
+            let selection = GitNoteSelection {
+                blob_id: id,
+                ..select(path)
+            };
+            let mut fake = matrix_fake();
+            assert_eq!(
+                fetch_note_with_transport(
+                    authorize_github_note_fetch(selection, credentials()).unwrap(),
+                    &mut fake
+                )
+                .err(),
+                Some(GitAuthError::InvalidNote)
+            );
+            assert_eq!(
+                fake.calls,
+                [RequestKind::Advertisement, RequestKind::ShallowPack]
+            );
+        }
+    }
+    #[test]
+    fn case_collisions_fail_whole_authenticated_snapshot_and_selected_note() {
+        let collision_fake = || {
+            let mut fake = Fake::new([
+                Ok(reply(RequestKind::Advertisement, COLLISION_AD)),
+                Ok(reply(RequestKind::ShallowPack, COLLISION_PACK)),
+            ]);
+            fake.expected_tip = collision_tip();
+            fake
+        };
+        let mut fake = collision_fake();
+        let grant =
+            authorize_github_shallow_fetch(OWNER, REPO, "main", collision_tip(), credentials())
+                .unwrap();
+        assert_eq!(
+            fetch_with_transport(grant, &mut fake).err(),
+            Some(GitAuthError::InvalidTree)
+        );
+        assert_eq!(
+            fake.calls,
+            [RequestKind::Advertisement, RequestKind::ShallowPack]
+        );
+        let (blob, _) = selected_note();
+        let mut fake = collision_fake();
+        let grant = authorize_github_note_fetch(
+            GitNoteSelection {
+                commit_id: collision_tip(),
+                ..note_selection(&blob)
+            },
+            credentials(),
+        )
+        .unwrap();
+        assert_eq!(
+            fetch_note_with_transport(grant, &mut fake).err(),
+            Some(GitAuthError::InvalidTree)
+        );
+        assert_eq!(
+            fake.calls,
+            [RequestKind::Advertisement, RequestKind::ShallowPack]
+        );
+    }
+    #[test]
+    fn metadata_grants_reject_embedded_current_token_before_url_or_ref_request() {
+        let embedded = format!("safe-{TOKEN}-suffix");
+        assert!(authorize_github_ref_discovery(&embedded, REPO, credentials()).is_err());
+        assert!(authorize_github_ref_discovery(OWNER, &embedded, credentials()).is_err());
+        assert!(
+            authorize_github_shallow_fetch(OWNER, REPO, &embedded, tip(), credentials()).is_err()
+        );
+        assert!(
+            authorize_github_shallow_fetch(&embedded, REPO, "main", tip(), credentials()).is_err()
         );
     }
 
