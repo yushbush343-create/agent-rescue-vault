@@ -1,0 +1,112 @@
+# QA27 Android vault association and credential boundary
+
+Scope: read-only research and host-tested authority/entry policy foundation.
+No credentials, actual account connection, remote mutation, credential
+storage, new SAF permissions, or physical Android verification in this wave.
+
+## SAF is not a Git repository API
+
+- Android's Storage Access Framework exposes content-provider documents and
+  user-selected directory trees through content URIs. The provider document
+  identity is opaque and is not a normal filesystem path. A persistable grant
+  requires the app to explicitly take it; Android 11 and newer restrict certain
+  roots and system directories. Agent Rescue keeps one-shot read selections
+  and never requests broad storage or persists tree grants in this flow.
+  Sources: [Android document-provider model](https://developer.android.com/guide/topics/providers/document-provider),
+  [SAF shared documents](https://developer.android.com/training/data-storage/shared/documents-files),
+  [Android 11 storage restrictions](https://developer.android.com/about/versions/11/privacy/storage).
+- The selected-root provenance already stored by Agent Rescue is historical,
+  provider-relative evidence on imported private copies, not proof of a live
+  Obsidian installation or a current Git working tree. A future association
+  explicitly uses an existing provider-verified, project-linked anchor copy,
+  an exact reviewed Git target and the association revision. Rust must verify
+  actual origin, scope, project linkage and revision again before admission
+  and commit. A display label or Java boolean alone cannot prove these facts.
+- [ViscousPot GitSync](https://github.com/ViscousPot/GitSync) is a separate Git
+  client that manages its own local repository and remote, with manual and
+  background synchronization options. Its folder choice, credentials and
+  status are not supplied merely because Agent Rescue sees a SAF tree.
+  Keep manual GitSync as a separate, owner-managed operation. Do not read its
+  private files, account tokens, browser sessions or service state; do not
+  trigger app-open/accessibility automation or import broad filesystem grants.
+- No live local Git status or checkout, push, pull, merge, implicit ancestry,
+  automatic synchronization, or assertion that two vaults are the same follows
+  from a reviewed local association. A later authorized transport must have
+  its own reviewed destination/actions and exact stale-tip checks.
+
+## Credential storage, when explicitly implemented
+
+Android Keystore is suitable for protecting app-generated encryption keys.
+Key material is designed to stay non-exportable; security level and hardware
+enforcement depend on the device/key configuration. Use AndroidKeyStore with
+a narrowly scoped AES/GCM key, randomized encryption IV, authenticated
+context metadata and a bounded versioned ciphertext format. Do not claim
+StrongBox/hardware protection unless observed. Fail closed on missing,
+invalidated or inaccessible keys; never silently fall back to plaintext or a
+new key that cannot authenticate old ciphertext. Keep credential operations
+off the UI thread. No real key is created and no ciphertext is stored in
+this wave.
+Sources: [Android Keystore system](https://developer.android.com/privacy-and-security/keystore),
+[KeyGenParameterSpec.Builder](https://developer.android.com/reference/android/security/keystore/KeyGenParameterSpec.Builder).
+
+A future implementation must separately design key recovery/removal, token
+revocation, app-private persistence and backup exclusion, provider scope and
+permission review, user approval, and actual device integration. Revoking
+local access or deleting ciphertext does not revoke a token at the service.
+No password, PAT, account extraction or hidden credentials in GitSync,
+Obsidian, SQLite, project/receipt metadata, logs, Git, startup state or
+generic action payloads.
+
+## Credential entry lifecycle (proposed platform integration)
+
+- Only after the exact destination and permission scope have been reviewed,
+  mount a masked password input on a protected Window. Use FLAG_SECURE before
+  mount; clear only after leaving the sensitive view and rendering the next
+  non-sensitive frame. Disable saved view state/autofill/content capture where
+  supported and request no IME personalization/extraction. Android security
+  flags reduce disclosure; they are not absolute against a compromised OS,
+  accessibility service, keyboard, or explicit autofill request.
+  Sources: [Secure sensitive activities](https://developer.android.com/security/fraud-prevention/activities),
+  [EditorInfo IME options](https://developer.android.com/reference/android/view/inputmethod/EditorInfo),
+  [View autofill/content capture](https://developer.android.com/reference/android/view/View).
+- Use a separate typed, one-shot credential callback, not the generic
+  String-valued nativeAction route or ordinary input replay. On explicit
+  submit, feed the mutable editable CharSequence directly to the bounded
+  CredentialEntryPolicy. It copies only printable ASCII (max 512 bytes)
+  to a mutable byte array, invokes a trusted synchronous sink and wipes that
+  buffer in finally; it does not retain the credential. This is not a promise
+  that JVM, JNI, the IME or OS has erased every memory copy. The caller must
+  also clear the editable field and drop references on submit, pause,
+  navigation, rotation, cancel, destroy, or any failure. No secret draft
+  restoration even if the destination remains the same. Do not log or render
+  callback exceptions.
+- Begin/submit are bound to the exact active session, request and non-secret
+  scope label. Each gate belongs to one Activity session and accepts monotonically increasing
+  request IDs, including after discard. Wrong or stale attempts cannot consume current entry. Matching
+  attempts consume authority even if validation/approval/sink fails; the next
+  attempt requires a new explicit entry. Do not collect a credential until a
+  real reviewed storage/transport sink exists.
+
+## Association lifecycle policy
+
+VaultAssociationPolicy is main-thread-only and retains only ephemeral
+non-secret review fields: session/request, exact display target, revision
+and anchor copy ID. The anchor is accepted only from an intended trusted Rust
+snapshot result with verified provider provenance and project association;
+approval must match all of the currently reviewed fields and consumes the
+review at the callback boundary. Java does not establish GitHub URL validity,
+live folder identity, or persist a mapping. Rust is the authoritative boundary.
+Use one gate per Activity session with monotonically increasing request IDs.
+Drop the review on navigation, recreation, cancellation or stale scope; never
+auto-select a replacement anchor.
+
+## Verified scope
+
+The host tests exercise synthetic values only: stale sessions and requests,
+wrong review tuple, one-shot approval/failure, invalid labels and IDs,
+credential bounds and character rejection, no String conversion, observed
+overwrite of the temporary policy byte buffer, and cancellation. They do not
+instantiate Android Keystore or an actual password view, connect an account,
+reach a provider, or certify UI/IME/runtime behavior. Integrate with the
+separate typed Rust boundaries and run physical Android acceptance before
+making any credential storage, account connection or synchronized-vault claim.
