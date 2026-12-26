@@ -14,6 +14,7 @@ use rescue_core::{
     },
     git_remote::public_github_endpoint,
 };
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, PartialEq, Eq)]
 enum Purpose {
@@ -119,11 +120,13 @@ pub fn credentials_from_bytes(
 /// Non-cloneable authority to execute one registered request. Only the
 /// registry creates it, and only after exact scope and token matching.
 pub struct ReadTicket {
+    registry_id: u64,
     token: ReadToken,
     scope: ReadScope,
 }
 
 pub struct ReadCompletion {
+    registry_id: u64,
     token: ReadToken,
     scope: ReadScope,
     outcome: ReadOutcome,
@@ -162,6 +165,7 @@ impl ReadTicket {
 
     fn finish_with(self, outcome: ReadOutcome) -> ReadCompletion {
         ReadCompletion {
+            registry_id: self.registry_id,
             token: self.token,
             scope: self.scope,
             outcome,
@@ -184,10 +188,40 @@ struct Slot {
 /// Process-scoped, externally mutex-protected single-slot lifecycle.
 /// Monotone session/request IDs are controlled by the native controller.
 /// A stale callback cannot clear, replace or consume the current slot.
-#[derive(Default)]
 pub struct CredentialReadRegistry {
+    instance: u64,
     last: Option<ReadToken>,
     slot: Option<Slot>,
+}
+
+static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
+
+impl Default for CredentialReadRegistry {
+    fn default() -> Self {
+        // Unique process-local identity, even if callers accidentally create
+        // two registries. Exhaustion is unreachable in an app lifetime; fail
+        // closed rather than wrapping and reusing an authority identifier.
+        let mut instance = NEXT_REGISTRY_ID.load(Ordering::Relaxed);
+        loop {
+            let next = instance
+                .checked_add(1)
+                .expect("credential registry identity exhausted");
+            match NEXT_REGISTRY_ID.compare_exchange_weak(
+                instance,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(current) => instance = current,
+            }
+        }
+        Self {
+            instance,
+            last: None,
+            slot: None,
+        }
+    }
 }
 
 impl CredentialReadRegistry {
@@ -216,6 +250,7 @@ impl CredentialReadRegistry {
         }
         slot.phase = Phase::Running { cancelled: false };
         Some(ReadTicket {
+            registry_id: self.instance,
             token,
             scope: slot.scope.clone(),
         })
@@ -225,7 +260,10 @@ impl CredentialReadRegistry {
         let Some(slot) = self.slot.as_mut() else {
             return false;
         };
-        if slot.token != completion.token || slot.scope != completion.scope {
+        if completion.registry_id != self.instance
+            || slot.token != completion.token
+            || slot.scope != completion.scope
+        {
             return false;
         }
         match slot.phase {
@@ -362,6 +400,24 @@ mod tests {
         assert!(matches!(
             registry.take(id(1, 1)),
             Some(Err(GitAuthError::InvalidScope))
+        ));
+    }
+
+    #[test]
+    fn completion_from_distinct_registry_cannot_replace_matching_slot() {
+        let mut first = CredentialReadRegistry::default();
+        let mut second = CredentialReadRegistry::default();
+        assert!(first.register(id(1, 1), scope()));
+        assert!(second.register(id(1, 1), scope()));
+        let ticket_a = first.start(id(1, 1), &scope()).unwrap();
+        let ticket_b = second.start(id(1, 1), &scope()).unwrap();
+        assert!(!second.finish(err(ticket_a)));
+        assert!(second.busy());
+        assert!(second.take(id(1, 1)).is_none());
+        assert!(second.finish(err(ticket_b)));
+        assert!(matches!(
+            second.take(id(1, 1)),
+            Some(Err(GitAuthError::Unauthorized))
         ));
     }
 
