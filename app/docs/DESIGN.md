@@ -30,3 +30,6 @@ A dedicated Recovery queue (six records/page) shows exclusively on-record interr
 
 ## QA13 task workflow
 Prerequisites has a bounded paginated checkbox list with stable task IDs and real lifecycle status. Save applies the full selection transactionally; Cancel does not modify saved work. The agent picker lists only idle, unassigned local simulators and assigns the explicitly selected record. The task detail distinguishes readiness, lifecycle state and user-reported progress, exposes named prerequisites and uses a native progress track only for an actual estimate. Start/resume is hidden if any prerequisite is incomplete. Assignment can be released while pending. These changes preserve the green Continuity Console, native accessibility widgets and local-only disclosure. Android screenshot and physical acceptance remain open.
+
+## QA14
+Handoff now opens a real recipient-selection screen, explains that the task stays interrupted, and uses the selected available simulated agent to save a durable receipt. Previously completed unassigned simulators are marked available and can be explicitly reused. The journal now includes assignment, release and handoff event types, distinct from verified execution.

@@ -295,7 +295,7 @@ impl Ui {
             .iter()
             .find(|a| {
                 matches!(a.kind(), AgentKind::Simulated)
-                    && a.status() == AgentStatus::Idle
+                    && matches!(a.status(), AgentStatus::Idle | AgentStatus::Completed)
                     && !p
                         .agents()
                         .assignments()

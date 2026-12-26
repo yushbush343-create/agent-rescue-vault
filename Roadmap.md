@@ -44,7 +44,7 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [x] Dependency editor with cycle validation, stale revision protection and readiness-gated start/resume (QA13)
 - [x] Explicit simulated-agent picker and pending assignment release (QA13)
 - [x] Locally reported progress, status transitions and existing task activity history
-- [ ] Complete assignment/release history and explicit handoff recipient workflow
+- [x] Assignment/release/handoff activity types and explicit simulated recipient workflow (QA14)
 - [ ] Physical Android end-to-end task management and usability verification
 
 See [[Master Development Prompt]], [[Project Status]], [[Architecture]].

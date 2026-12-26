@@ -13,6 +13,7 @@ enum Screen {
     Recovery,
     Dependencies,
     Assignment,
+    Handoff,
     Main,
     Settings,
     NewProject,
@@ -32,6 +33,7 @@ enum Command {
     DependencyPage(usize),
     SaveDependencies,
     AssignSelected(String),
+    HandoffSelected(String),
     AssignmentPage(usize),
     ReleaseAssigned,
     CreateProject,
@@ -227,7 +229,9 @@ impl Controller {
             Screen::Projects => return false,
             Screen::Recovery => Command::Action(Action::Navigate(Route::Dashboard)),
             Screen::NewProject => Command::Screen(Screen::Projects),
-            Screen::Dependencies | Screen::Assignment => Command::Screen(Screen::Main),
+            Screen::Dependencies | Screen::Assignment | Screen::Handoff => {
+                Command::Screen(Screen::Main)
+            }
             Screen::Settings => Command::Screen(self.settings_return),
             Screen::NewTask | Screen::NewAgent | Screen::RenameTask | Screen::Progress => {
                 Command::Screen(Screen::Main)
@@ -448,6 +452,45 @@ impl Controller {
                 self.ui.status = "LOCAL CHECKPOINT SAVED";
                 self.choose_screen(Screen::Main);
             }
+            Command::HandoffSelected(agent) => {
+                if self.screen != Screen::Handoff {
+                    return Err(rescue_core::RescueError::Invalid("handoff editor closed"));
+                }
+                let original = self.project()?;
+                let revision = original.revision();
+                if self.edit_revision != Some(revision) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "draft stale; reopen editor",
+                    ));
+                }
+                if !available_agents(original).any(|a| a.id() == agent) {
+                    return Err(rescue_core::RescueError::Invalid("simulator unavailable"));
+                }
+                let id = self
+                    .ui
+                    .current_task()
+                    .ok_or(rescue_core::RescueError::Invalid("no selected task"))?
+                    .id()
+                    .to_owned();
+                let from = original
+                    .agents()
+                    .assignee(&id)
+                    .ok_or(rescue_core::RescueError::Invalid("no owner"))?
+                    .to_owned();
+                let package = Ui::recovery_package(original, &id)?;
+                let (p, receipt) = self.store()?.handoff_simulated(
+                    original.id(),
+                    &id,
+                    &from,
+                    &agent,
+                    revision,
+                    package.context().clone(),
+                )?;
+                self.ui.project = Some(p);
+                self.ui.last_handoff = Some(receipt);
+                self.ui.status = "HANDOFF PACKAGE SAVED";
+                self.choose_screen(Screen::Main);
+            }
             Command::AssignSelected(agent) => {
                 if self.screen != Screen::Assignment {
                     return Err(rescue_core::RescueError::Invalid(
@@ -473,6 +516,13 @@ impl Controller {
                     .id()
                     .to_owned();
                 let mut candidate = original.clone();
+                if candidate
+                    .agents()
+                    .agent(&agent)
+                    .is_some_and(|a| a.status() == AgentStatus::Completed)
+                {
+                    candidate.record_simulated_status(&agent, AgentStatus::Idle)?;
+                }
                 candidate.assign(&id, &agent)?;
                 self.ui.project = Some(self.store()?.save(&candidate, Some(revision))?);
                 self.ui.status = "LOCAL CHECKPOINT SAVED";
@@ -508,7 +558,10 @@ impl Controller {
                 self.ui.status = "LOCAL CHECKPOINT SAVED";
             }
             Command::Screen(Screen::Main) => {
-                if matches!(self.screen, Screen::Dependencies | Screen::Assignment) {
+                if matches!(
+                    self.screen,
+                    Screen::Dependencies | Screen::Assignment | Screen::Handoff
+                ) {
                     self.ui.refresh();
                 }
                 if self.ui.route == Route::EditTitle {
@@ -537,6 +590,16 @@ impl Controller {
                         .any(|(a, _)| *a == Action::Assign)
                 {
                     return Err(rescue_core::RescueError::Invalid("assignment unavailable"));
+                }
+                if screen == Screen::Handoff
+                    && !self
+                        .ui
+                        .details_actions()
+                        .iter()
+                        .flatten()
+                        .any(|(a, _)| *a == Action::Handoff)
+                {
+                    return Err(rescue_core::RescueError::Invalid("handoff unavailable"));
                 }
                 self.choose_screen(screen);
             }
@@ -692,6 +755,7 @@ impl Controller {
             Screen::Recovery => "Recovery queue",
             Screen::Dependencies => "Prerequisites",
             Screen::Assignment => "Choose agent",
+            Screen::Handoff => "Choose handoff recipient",
             Screen::Settings => "Settings",
             Screen::NewProject => "New project",
             Screen::NewTask => "New task",
@@ -826,7 +890,7 @@ impl Controller {
                     Command::Action(Action::Navigate(Route::Dashboard)),
                 );
             }
-            Screen::Dependencies | Screen::Assignment => {
+            Screen::Dependencies | Screen::Assignment | Screen::Handoff => {
                 let Some(project) = self.ui.project.as_ref() else {
                     p.error("Workspace unavailable");
                     return p;
@@ -880,8 +944,16 @@ impl Controller {
                         p.row(
                             a.name(),
                             format!("{:?} · {}", a.role(), a.id()),
-                            "Idle simulator",
-                            Command::AssignSelected(a.id().to_owned()),
+                            if a.status() == AgentStatus::Completed {
+                                "Completed · available"
+                            } else {
+                                "Idle simulator"
+                            },
+                            if self.screen == Screen::Handoff {
+                                Command::HandoffSelected(a.id().to_owned())
+                            } else {
+                                Command::AssignSelected(a.id().to_owned())
+                            },
                         );
                     }
                     if pages > 1 {
@@ -1084,6 +1156,7 @@ impl Controller {
                             p.widgets.push(Widget::Progress(task.reported_progress()));
                             for (action,label) in self.ui.details_actions().into_iter().flatten(){
                                 if action==Action::Assign {p.button("Choose simulated agent",Command::Screen(Screen::Assignment));continue;}
+                                if action==Action::Handoff {p.button("Choose handoff recipient",Command::Screen(Screen::Handoff));continue;}
                                 p.action(match label {
                                     "ASSIGN SIM AGENT" => "Assign simulated agent",
                                     "START SIMULATION" => "Start simulation",
@@ -1159,7 +1232,7 @@ fn unfinished_count(project: &Project, task: &rescue_core::Task) -> usize {
 fn available_agents(project: &Project) -> impl Iterator<Item = &rescue_core::agents::Agent> {
     project.agents().agents().iter().filter(|a| {
         matches!(a.kind(), AgentKind::Simulated)
-            && a.status() == AgentStatus::Idle
+            && matches!(a.status(), AgentStatus::Idle | AgentStatus::Completed)
             && !project
                 .agents()
                 .assignments()
@@ -1191,6 +1264,9 @@ fn task_detail(project: &Project, task: &rescue_core::Task) -> String {
 fn activity_label(kind: &rescue_core::tasks::ActivityKind) -> String {
     use rescue_core::tasks::ActivityKind::*;
     match kind {
+        Assigned => "Assigned".into(),
+        Released => "Assignment released".into(),
+        HandedOff => "Recovery handoff".into(),
         Created => "Created".into(),
         Renamed => "Title updated".into(),
         Transition { from: _, to } => format!("Status: {to:?}"),
@@ -1805,6 +1881,9 @@ mod tests {
         command(&mut c, Command::SaveProgress, "40");
         command(&mut c, Command::Action(Action::Interrupt), "");
         dump(c.presentation(), "Interrupted task", &mut out);
+        command(&mut c, Command::Screen(Screen::Handoff), "");
+        dump(c.presentation(), "Handoff recipient", &mut out);
+        assert!(c.back());
         command(
             &mut c,
             Command::Action(Action::Navigate(Route::Dashboard)),
@@ -1823,6 +1902,60 @@ mod tests {
             std::fs::write(path, out).unwrap();
         }
     }
+    #[test]
+    fn explicit_handoff_receipt_and_ownership_history_persist() {
+        use rescue_core::tasks::ActivityKind;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Handoff");
+        for name in ["Alpha", "Beta", "Gamma"] {
+            command(&mut c, Command::Screen(Screen::NewAgent), "");
+            command(&mut c, Command::CreateAgent, name);
+        }
+        command(&mut c, Command::Screen(Screen::NewTask), "");
+        command(&mut c, Command::CreateTask, "Work");
+        command(&mut c, Command::Action(Action::SelectTask(0)), "");
+        command(&mut c, Command::Screen(Screen::Assignment), "");
+        command(&mut c, Command::AssignSelected("sim-1".into()), "");
+        command(&mut c, Command::Action(Action::Start), "");
+        command(&mut c, Command::Action(Action::Interrupt), "");
+        command(&mut c, Command::Screen(Screen::Handoff), "");
+        assert!(
+            c.presentation().widgets.iter().any(
+                |w| matches!(w,Widget::Row(_,_,_,Command::HandoffSelected(id)) if id=="sim-3")
+            )
+        );
+        assert!(c.back());
+        assert_eq!(
+            c.project().unwrap().agents().assignee("task-1"),
+            Some("sim-1")
+        );
+        command(&mut c, Command::Screen(Screen::Handoff), "");
+        command(&mut c, Command::HandoffSelected("sim-3".into()), "");
+        assert_eq!(c.ui.current_task().unwrap().state(), TaskState::Interrupted);
+        assert_eq!(c.ui.last_handoff.as_ref().unwrap().to_agent, "sim-3");
+        command(&mut c, Command::Action(Action::Start), "");
+        command(&mut c, Command::Action(Action::Complete), "");
+        let saved = c.store().unwrap().load(c.project().unwrap().id()).unwrap();
+        for kind in [
+            ActivityKind::Assigned,
+            ActivityKind::HandedOff,
+            ActivityKind::Released,
+        ] {
+            assert!(saved.workflow().events().iter().any(|e| e.kind == kind));
+        }
+        command(&mut c, Command::Screen(Screen::NewTask), "");
+        command(&mut c, Command::CreateTask, "Reuse");
+        command(&mut c, Command::Action(Action::SelectTask(1)), "");
+        command(&mut c, Command::Screen(Screen::Assignment), "");
+        command(&mut c, Command::AssignSelected("sim-3".into()), "");
+        assert_eq!(
+            c.project().unwrap().agents().assignee("task-2"),
+            Some("sim-3")
+        );
+    }
+
     #[test]
     fn dependency_draft_stale_save_keeps_other_writer() {
         let tmp = tempfile::tempdir().unwrap();

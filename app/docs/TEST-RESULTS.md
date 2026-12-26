@@ -81,3 +81,10 @@
 - JVM layout/motion policy: 53 + 36 cases pass. Browser-rendered 3 new editor views from actual controller fixtures were inspected; this is not a native Android render.
 - QA13 signed debug APK, package dev.agentrescue.mobile.qa13 version 13/0.1.12, 2,355,797 bytes. SHA256 efcf1b706fc2786fa754560d9ea6ad03ba4f64dca665a35a1e203e35ba4aa9e6. ARM64, DEX/native payload, v2/v3 signatures and 16KiB alignment verified by build script.
 - Physical device, TalkBack, IME and motion performance still pending; no real provider connected. The existing simulated handoff still selects an idle recipient automatically; explicit recipient picker and complete assignment history remain follow-up. Earlier QA installs remain intact.
+
+## QA14 — explicit handoff and history
+- 127 locked Rust test entries passed, zero failures/skips. Host and ARM64 Clippy passed. Existing QA13 layout/motion tests unchanged.
+- New end-to-end host test selects a non-first recipient, checks cancel preserves original ownership, saves the selected recipient's durable receipt without automatically resuming, completes the simulation, persists ownership event types and reuses a completed agent.
+- Assignment, release and handoff events contain no agent name/ID in the public reviewed metadata export. Older snapshots lacking these new events remain readable; old builds cannot necessarily read the new event variants. No historical ownership events invented.
+- QA14 package dev.agentrescue.mobile.qa13, version 14/0.1.13, 2,359,893 bytes. SHA256 1d8ea233d7351ce06a5b3662a32480b1177a96d1f9042ed49fc142931f04e11a. Same signing identity as QA13 so it can update without deleting existing data. Signed ARM64 build and package checks passed.
+- Device acceptance remains pending; no actual phone or emulator execution.

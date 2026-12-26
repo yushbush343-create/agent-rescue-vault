@@ -275,7 +275,12 @@ impl Project {
             .iter()
             .find(|t| t.id == id)
             .ok_or(RescueError::Invalid("unknown task"))?;
-        self.agents.assign(t, agent)
+        let mut agents = self.agents.clone();
+        agents.assign(t, agent)?;
+        self.workflow
+            .record_ownership(id, tasks::ActivityKind::Assigned)?;
+        self.agents = agents;
+        Ok(())
     }
     pub fn handoff_stopped(&mut self, id: &str, from: &str, to: &str) -> Result<()> {
         let t = self
@@ -283,7 +288,12 @@ impl Project {
             .iter()
             .find(|t| t.id == id)
             .ok_or(RescueError::Invalid("unknown task"))?;
-        self.agents.handoff(t, from, to)
+        let mut agents = self.agents.clone();
+        agents.handoff(t, from, to)?;
+        self.workflow
+            .record_ownership(id, tasks::ActivityKind::HandedOff)?;
+        self.agents = agents;
+        Ok(())
     }
     pub fn release_stopped(&mut self, id: &str, agent: &str) -> Result<()> {
         let t = self
@@ -291,7 +301,12 @@ impl Project {
             .iter()
             .find(|t| t.id == id)
             .ok_or(RescueError::Invalid("unknown task"))?;
-        self.agents.release(t, agent)
+        let mut agents = self.agents.clone();
+        agents.release(t, agent)?;
+        self.workflow
+            .record_ownership(id, tasks::ActivityKind::Released)?;
+        self.agents = agents;
+        Ok(())
     }
     pub fn record_simulated_status(&mut self, id: &str, status: agents::AgentStatus) -> Result<()> {
         self.agents

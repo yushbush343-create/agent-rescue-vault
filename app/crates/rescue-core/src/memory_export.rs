@@ -161,6 +161,9 @@ pub fn render_task_history(project: &Project) -> Result<ReviewedMarkdown> {
         )
         .unwrap();
         match event.kind {
+            ActivityKind::Assigned => out.push_str("Assigned\n"),
+            ActivityKind::Released => out.push_str("Assignment released\n"),
+            ActivityKind::HandedOff => out.push_str("Recovery handoff\n"),
             ActivityKind::Created => out.push_str("Created\n"),
             ActivityKind::Renamed => out.push_str("Renamed\n"),
             ActivityKind::ProgressReset => out.push_str("Progress estimate reset on retry\n"),

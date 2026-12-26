@@ -136,3 +136,15 @@ QA13 13/0.1.12, dev.agentrescue.mobile.qa13; SHA256
 efcf1b706fc2786fa754560d9ea6ad03ba4f64dca665a35a1e203e35ba4aa9e6.
 Phase 2 in progress; physical Phase 1/2 acceptance, explicit handoff recipient,
 and complete assignment/history logging remain open. No production-ready claim.
+
+## QA14 — task ownership and recovery handoff
+Explicit recipient selection with revision-safe transactional receipt, no automatic
+resume; assignment, release and handoff activity types persisted. Completed idle
+simulators can be reused. QA13 and QA14 share package dev.agentrescue.mobile.qa13
+and signing identity for in-place update. 127 Rust entries pass, host/ARM64
+Clippy and signed APK verification pass. SHA256
+1d8ea233d7351ce06a5b3662a32480b1177a96d1f9042ed49fc142931f04e11a.
+Phase 2 implementation checklist covered in the local MVP; actual device
+acceptance remains open, as does richer provider workflow. Phase 1 is not
+fully device-verified. Next: improve durable recovery context and explicit
+recovery workflow in Phase 3 while preserving local security and data.

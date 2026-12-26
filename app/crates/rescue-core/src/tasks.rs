@@ -31,6 +31,9 @@ pub enum ActivityKind {
     Renamed,
     ProgressReported { percent: u8 },
     ProgressReset,
+    Assigned,
+    Released,
+    HandedOff,
 }
 
 impl TaskWorkflow {
@@ -140,6 +143,10 @@ impl TaskWorkflow {
 
     pub(crate) fn record_progress(&mut self, id: &str, percent: u8) -> Result<()> {
         self.record(id, ActivityKind::ProgressReported { percent })
+    }
+
+    pub(crate) fn record_ownership(&mut self, id: &str, kind: ActivityKind) -> Result<()> {
+        self.record(id, kind)
     }
 
     pub(crate) fn record_progress_reset(&mut self, id: &str) -> Result<()> {
@@ -286,6 +293,23 @@ impl TaskWorkflow {
                         return Err(RescueError::Invalid("progress reset outside pending task"));
                     }
                     progress.insert(id, None);
+                }
+                ActivityKind::Assigned | ActivityKind::Released | ActivityKind::HandedOff => {
+                    if historical_states
+                        .get(id)
+                        .is_some_and(|state| match event.kind {
+                            ActivityKind::Assigned => {
+                                !matches!(state, TaskState::Pending | TaskState::Interrupted)
+                            }
+                            ActivityKind::Released => *state == TaskState::Running,
+                            ActivityKind::HandedOff => *state != TaskState::Interrupted,
+                            _ => false,
+                        })
+                    {
+                        return Err(RescueError::Invalid(
+                            "ownership activity during invalid task state",
+                        ));
+                    }
                 }
                 ActivityKind::DependenciesChanged | ActivityKind::Renamed => {
                     if historical_states
