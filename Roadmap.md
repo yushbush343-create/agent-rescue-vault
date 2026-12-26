@@ -75,6 +75,9 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [x] Selected Git Markdown retrieval, exact reviewed private copy, durable origin-bound provenance and local snapshot/plain/provider distinctions (QA25 host/CLI live evidence, Android runtime pending)
 - [x] Read-only verified snapshot path comparison, explicit three-copy native private reconciliation review and bounded CLI observations (QA26; no apply/merge)
 - [x] Exact private-note review and explicit SAF document export with stale copy, size and cancellation guards (QA26 host/build; physical destination parity pending)
+- [x] Bounded read-only local checkout/index observations and count-first CLI (QA27 host real Git; raw bytes are not Git clean status)
+- [x] Explicit historical Git snapshot association with a project-linked verified private provider copy, and exact per-note plan review/metadata receipt (QA27 host controller; original vault attachment not proven)
+- [x] Scoped exact existing-note replacement draft and deterministic Git object/pack generation; local temporary receive-pack rehearsal accepts exact update and rejects stale branch lease (QA27; no real remote writes)
 - [ ] Native checkout, authenticated synchronization/commit/push, live local status and actual shared agent memory; Android runtime verification
 - [ ] UI accessibility/large-text and lifecycle acceptance on Android
 
