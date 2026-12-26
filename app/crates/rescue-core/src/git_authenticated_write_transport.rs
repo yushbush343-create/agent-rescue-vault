@@ -297,6 +297,32 @@ impl AuthenticatedGitWriteOutcome {
     }
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn journal_fixture_outcome(
+    intent: &ApprovedGitWriteIntent,
+    report: GitWriteReport,
+    observation: GitWriteRefObservation,
+) -> AuthenticatedGitWriteOutcome {
+    let update = intent.intent();
+    AuthenticatedGitWriteOutcome {
+        scope: BoundScope {
+            owner: update.owner().into(),
+            repo: update.repo().into(),
+            branch: update.branch().into(),
+            path: intent.path().into(),
+            old_oid: update.old_oid().into(),
+            new_oid: update.new_oid().into(),
+            digest: intent.digest().into(),
+            reference: update.reference().into(),
+            ad_url: String::new(),
+            receive_url: String::new(),
+        },
+        report,
+        observation,
+    }
+}
+
 fn verify_intent(
     grant: &AuthorizedGitNoteWrite,
     intent: &ApprovedGitWriteIntent,

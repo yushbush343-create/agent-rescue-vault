@@ -78,3 +78,18 @@ None of this is a live authenticated GitHub write or actual authorization
 proof. Real credential acquisition, protected UI, explicit user permission,
 production branch-protection verification and outcome persistence remain
 separate work.
+
+### Separately authorized reconciliation read
+
+An uncertain POST is not permission to retry. After review of the original
+destination, branch, selected path, old/new SHA-1 IDs and approval digest, the
+caller can create a new consuming `authorize_github_write_reconciliation` grant
+using ephemeral **read** credentials. `reconcile_authenticated_git_write` makes
+one fixed GitHub upload-pack advertisement GET, never a POST; it validates the
+bounded SHA-1 response, rejects credential echoes and unsafe ref labels, and
+returns sealed metadata for that exact reviewed identity. New/old/different
+tip and missing branch are observational classifications; access denial, bad
+framing, unsupported object format and network failure are all unavailable.
+A matching new tip is not evidence of who updated it, and an old or missing
+tip does not authorize another write. No real credential or remote request was
+used in the mock tests.

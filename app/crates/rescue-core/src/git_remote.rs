@@ -77,13 +77,13 @@ fn valid_ref(name: &str) -> bool {
         && gix_validate::reference::name(name.as_bytes().into()).is_ok()
 }
 pub fn parse_advertisement(data: &[u8]) -> io::Result<RemoteRefs> {
-    parse_advertisement_capabilities(data, &|_| false).map(|(refs, _)| refs)
+    parse_advertisement_capabilities(data, &|_| false).map(|(refs, _, _)| refs)
 }
 
 /// Validate the entire advertisement and require exactly the shallow
 /// capability token; do not infer shallow support from deepen-* or text.
 pub(crate) fn parse_shallow_advertisement(data: &[u8]) -> io::Result<RemoteRefs> {
-    let (refs, shallow) = parse_advertisement_capabilities(data, &|_| false)?;
+    let (refs, shallow, _) = parse_advertisement_capabilities(data, &|_| false)?;
     if !shallow {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -100,13 +100,25 @@ pub(crate) fn parse_guarded_advertisement(
     data: &[u8],
     reject_label: &impl Fn(&str) -> bool,
 ) -> io::Result<RemoteRefs> {
-    parse_advertisement_capabilities(data, reject_label).map(|(refs, _)| refs)
+    parse_advertisement_capabilities(data, reject_label).map(|(refs, _, _)| refs)
+}
+
+#[cfg(feature = "authenticated-git")]
+pub(crate) fn parse_guarded_sha1_advertisement(
+    data: &[u8],
+    reject_label: &impl Fn(&str) -> bool,
+) -> io::Result<RemoteRefs> {
+    let (refs, _, hash_len) = parse_advertisement_capabilities(data, reject_label)?;
+    if hash_len != 40 {
+        return Err(invalid());
+    }
+    Ok(refs)
 }
 
 fn parse_advertisement_capabilities(
     mut data: &[u8],
     reject_label: &impl Fn(&str) -> bool,
-) -> io::Result<(RemoteRefs, bool)> {
+) -> io::Result<(RemoteRefs, bool, usize)> {
     if data.len() > MAX_ADVERTISEMENT_BYTES {
         return Err(invalid());
     }
@@ -225,6 +237,7 @@ fn parse_advertisement_capabilities(
             branches,
         },
         shallow,
+        hash_len,
     ))
 }
 #[cfg(feature = "remote-https")]

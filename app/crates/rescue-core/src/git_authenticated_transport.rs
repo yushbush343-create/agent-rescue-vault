@@ -20,7 +20,7 @@ use crate::{
     },
     git_remote::{
         MAX_ADVERTISEMENT_BYTES, RemoteRefs, is_credential_shaped_git_label,
-        parse_guarded_advertisement, public_github_endpoint,
+        parse_guarded_advertisement, parse_guarded_sha1_advertisement, public_github_endpoint,
     },
     git_tree::{VerifiedTreeSnapshot, validate_wanted_tree},
 };
@@ -296,6 +296,164 @@ pub fn authorize_github_shallow_fetch(
         reviewed_oid: reviewed_oid.to_owned(),
         credentials,
     })
+}
+
+/// Separate one-shot read grant for a previously reviewed write identity.
+pub struct AuthorizedGitWriteReconciliation {
+    scope: ReconciliationScope,
+    credentials: GitReadCredentials,
+}
+
+struct ReconciliationScope {
+    repo_scope: RepoScope,
+    branch: String,
+    path: String,
+    old_oid: String,
+    new_oid: String,
+    digest: String,
+}
+
+/// Sealed branch-tip observation. Matching the reviewed new commit does not
+/// establish who updated the branch, nor permission to retry a write.
+pub struct AuthenticatedGitReconciliation {
+    scope: ReconciliationScope,
+    observation: crate::git_authenticated_write_transport::GitWriteRefObservation,
+}
+
+impl AuthenticatedGitReconciliation {
+    pub fn owner(&self) -> &str {
+        &self.scope.repo_scope.owner
+    }
+    pub fn repo(&self) -> &str {
+        &self.scope.repo_scope.repo
+    }
+    pub fn branch(&self) -> &str {
+        &self.scope.branch
+    }
+    pub fn path(&self) -> &str {
+        &self.scope.path
+    }
+    pub fn old_oid(&self) -> &str {
+        &self.scope.old_oid
+    }
+    pub fn new_oid(&self) -> &str {
+        &self.scope.new_oid
+    }
+    pub fn approved_digest(&self) -> &str {
+        &self.scope.digest
+    }
+    pub fn observation(&self) -> crate::git_authenticated_write_transport::GitWriteRefObservation {
+        self.observation
+    }
+}
+
+/// Authorize only a fresh upload-pack advertisement read with ephemeral read
+/// credentials. The caller must bind these labels to the original journaled
+/// write review; this function validates the envelope, not journal history.
+pub fn authorize_github_write_reconciliation(
+    scope: crate::git_authenticated_write_transport::GitWriteScope<'_>,
+    credentials: GitReadCredentials,
+) -> Result<AuthorizedGitWriteReconciliation, GitAuthError> {
+    if scope.owner.len() > 100
+        || scope.repo.len() > 100
+        || !valid_branch(scope.branch)
+        || crate::memory_library::validate_source_path(scope.path).is_err()
+        || !valid_oid(scope.reviewed_old_oid)
+        || !valid_oid(scope.reviewed_new_oid)
+        || scope.reviewed_old_oid == scope.reviewed_new_oid
+        || scope.approved_digest.len() != 64
+        || !scope
+            .approved_digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || [
+            scope.owner,
+            scope.repo,
+            scope.branch,
+            scope.path,
+            scope.reviewed_old_oid,
+            scope.reviewed_new_oid,
+            scope.approved_digest,
+        ]
+        .iter()
+        .any(|label| sensitive_metadata(label, &credentials))
+    {
+        return Err(GitAuthError::InvalidScope);
+    }
+    let repo_scope = RepoScope::new(scope.owner, scope.repo)?;
+    if echoed_secret(repo_scope.discovery_url.as_bytes(), &credentials) {
+        return Err(GitAuthError::InvalidScope);
+    }
+    Ok(AuthorizedGitWriteReconciliation {
+        scope: ReconciliationScope {
+            repo_scope,
+            branch: scope.branch.into(),
+            path: scope.path.into(),
+            old_oid: scope.reviewed_old_oid.into(),
+            new_oid: scope.reviewed_new_oid.into(),
+            digest: scope.approved_digest.into(),
+        },
+        credentials,
+    })
+}
+
+fn reconcile_with_transport(
+    grant: AuthorizedGitWriteReconciliation,
+    transport: &mut impl Transport,
+) -> AuthenticatedGitReconciliation {
+    use crate::git_authenticated_write_transport::GitWriteRefObservation::*;
+    let authorization = grant.credentials.authorization();
+    let observed =
+        get_advertisement(&grant.scope.repo_scope, &authorization, transport).and_then(|ad| {
+            if echoed_secret(&ad, &grant.credentials) {
+                return Err(GitAuthError::UnsafeResponse);
+            }
+            parse_guarded_sha1_advertisement(&ad, &|label| {
+                sensitive_metadata(label, &grant.credentials)
+            })
+            .map_err(|_| GitAuthError::UnsupportedAdvertisement)
+        });
+    let observation = match observed {
+        Ok(refs) => match refs.branches.get(&grant.scope.branch) {
+            Some(oid) if oid == &grant.scope.new_oid => MatchesReviewedNew,
+            Some(oid) if oid == &grant.scope.old_oid => MatchesReviewedOld,
+            Some(_) => DifferentTip,
+            None => MissingBranch,
+        },
+        Err(_) => Unavailable,
+    };
+    AuthenticatedGitReconciliation {
+        scope: grant.scope,
+        observation,
+    }
+}
+
+/// One read-only GET. All failed or unsafe reads are unavailable, never
+/// evidence of a missing branch. No POST, retry, or write authorization.
+pub fn reconcile_authenticated_git_write(
+    grant: AuthorizedGitWriteReconciliation,
+) -> AuthenticatedGitReconciliation {
+    reconcile_with_transport(grant, &mut HardenedHttps)
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn journal_fixture_reconciliation(
+    intent: &crate::git_write_plan::ApprovedGitWriteIntent,
+    observation: crate::git_authenticated_write_transport::GitWriteRefObservation,
+) -> AuthenticatedGitReconciliation {
+    let update = intent.intent();
+    AuthenticatedGitReconciliation {
+        scope: ReconciliationScope {
+            repo_scope: RepoScope::new(update.owner(), update.repo()).unwrap(),
+            branch: update.branch().into(),
+            path: intent.path().into(),
+            old_oid: update.old_oid().into(),
+            new_oid: update.new_oid().into(),
+            digest: intent.digest().into(),
+        },
+        observation,
+    }
 }
 
 /// Repository-labelled observation from an explicit credentialed request.
@@ -722,6 +880,142 @@ mod tests {
             content_type: Some(kind.result_type().into()),
             content_encoding: None,
             body: body.to_vec(),
+        }
+    }
+
+    const OTHER: &str = "1111111111111111111111111111111111111111";
+    const NEW: &str = "2222222222222222222222222222222222222222";
+    const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    fn reconciliation_scope() -> crate::git_authenticated_write_transport::GitWriteScope<'static> {
+        crate::git_authenticated_write_transport::GitWriteScope {
+            owner: OWNER,
+            repo: REPO,
+            branch: "main",
+            path: "Note.md",
+            reviewed_old_oid: tip(),
+            reviewed_new_oid: NEW,
+            approved_digest: DIGEST,
+        }
+    }
+    fn reconciliation_grant() -> AuthorizedGitWriteReconciliation {
+        authorize_github_write_reconciliation(reconciliation_scope(), credentials()).unwrap()
+    }
+    fn reconcile_ad(oid: &str, reference: &str, format: &str) -> Vec<u8> {
+        let mut ad = b"001e# service=git-upload-pack\n0000".to_vec();
+        let line = format!("{oid} {reference}\0object-format={format}\n");
+        ad.extend(format!("{:04x}{line}", line.len() + 4).as_bytes());
+        ad.extend(b"0000");
+        ad
+    }
+    #[test]
+    fn independent_reconciliation_is_one_read_with_exact_review_identity() {
+        use crate::git_authenticated_write_transport::GitWriteRefObservation::*;
+        for (ad, expected) in [
+            (AD.to_vec(), MatchesReviewedOld),
+            (
+                reconcile_ad(NEW, "refs/heads/main", "sha1"),
+                MatchesReviewedNew,
+            ),
+            (reconcile_ad(OTHER, "refs/heads/main", "sha1"), DifferentTip),
+            (
+                reconcile_ad(OTHER, "refs/heads/Main", "sha1"),
+                MissingBranch,
+            ),
+            (
+                reconcile_ad(&"0".repeat(40), "capabilities^{}", "sha1"),
+                MissingBranch,
+            ),
+            (
+                reconcile_ad(&"0".repeat(64), "capabilities^{}", "sha256"),
+                Unavailable,
+            ),
+            (
+                reconcile_ad(OTHER, "refs/heads/ghp_fixture", "sha1"),
+                Unavailable,
+            ),
+            (
+                reconcile_ad(OTHER, &format!("refs/heads/{TOKEN}"), "sha1"),
+                Unavailable,
+            ),
+            (b"malformed".to_vec(), Unavailable),
+        ] {
+            let mut fake = Fake::new([Ok(reply(RequestKind::Advertisement, &ad))]);
+            let result = reconcile_with_transport(reconciliation_grant(), &mut fake);
+            assert_eq!(result.observation(), expected);
+            assert_eq!(result.owner(), OWNER);
+            assert_eq!(result.repo(), REPO);
+            assert_eq!(result.branch(), "main");
+            assert_eq!(result.path(), "Note.md");
+            assert_eq!(result.old_oid(), tip());
+            assert_eq!(result.new_oid(), NEW);
+            assert_eq!(result.approved_digest(), DIGEST);
+            assert_eq!(fake.calls, [RequestKind::Advertisement]);
+        }
+    }
+    #[test]
+    fn reconciliation_denied_or_unsafe_reads_never_imply_missing_or_retry() {
+        use crate::git_authenticated_write_transport::GitWriteRefObservation::Unavailable;
+        for status in [302, 401, 403, 404, 429, 500] {
+            let mut bad = reply(RequestKind::Advertisement, AD);
+            bad.status = status;
+            let mut fake = Fake::new([Ok(bad)]);
+            assert_eq!(
+                reconcile_with_transport(reconciliation_grant(), &mut fake).observation(),
+                Unavailable
+            );
+            assert_eq!(fake.calls, [RequestKind::Advertisement]);
+        }
+        for bad in [
+            Err(GitAuthError::Transport),
+            Ok(reply(
+                RequestKind::Advertisement,
+                &vec![0; MAX_ADVERTISEMENT_BYTES + 1],
+            )),
+            Ok(HttpReply {
+                status: 200,
+                content_type: Some("text/html".into()),
+                content_encoding: None,
+                body: AD.to_vec(),
+            }),
+        ] {
+            let mut fake = Fake::new([bad]);
+            assert_eq!(
+                reconcile_with_transport(reconciliation_grant(), &mut fake).observation(),
+                Unavailable
+            );
+            assert_eq!(fake.calls, [RequestKind::Advertisement]);
+        }
+    }
+    #[test]
+    fn reconciliation_rejects_scope_confusion_before_request() {
+        let scope = reconciliation_scope();
+        for bad in [
+            crate::git_authenticated_write_transport::GitWriteScope {
+                owner: "evil.invalid/x",
+                ..scope
+            },
+            crate::git_authenticated_write_transport::GitWriteScope {
+                branch: "ghp_fixture",
+                ..scope
+            },
+            crate::git_authenticated_write_transport::GitWriteScope {
+                path: "../Note.md",
+                ..scope
+            },
+            crate::git_authenticated_write_transport::GitWriteScope {
+                path: TOKEN,
+                ..scope
+            },
+            crate::git_authenticated_write_transport::GitWriteScope {
+                reviewed_new_oid: tip(),
+                ..scope
+            },
+            crate::git_authenticated_write_transport::GitWriteScope {
+                approved_digest: "not-a-digest",
+                ..scope
+            },
+        ] {
+            assert!(authorize_github_write_reconciliation(bad, credentials()).is_err());
         }
     }
 
