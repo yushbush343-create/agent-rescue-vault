@@ -552,3 +552,12 @@ credential entry; no live credentialed request has occurred. Mock-tested
 authenticated one-note write transport and durable sync-attempt journal
 separately distinguish unknown, accepted report, and observed ref. No write
 UI is exposed; native checkout/physical GitSync and real agents remain open.
+
+### QA28 wave 5
+459 all-feature and 416 default Rust tests, 542 JVM checks (+104 opt-in
+reruns and 15 build cases). Authenticated refs and exact reviewed shallow-tree
+metadata UI/ARM64 build ready for disposable device/account verification.
+Journaled write-ahead uncertainty and exact sealed outcome/inconclusive read
+reconciliation now exist as core software; no real live write or auth test
+and no native execution control. Phase 4 still open for device, actual vault
+checkout/synchronization, and shared agent delivery.

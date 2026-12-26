@@ -275,3 +275,20 @@ manifest identity passed. Debug preview only; no device/runtime claim.
   No live request or actual user repository push, and no write UI.
 - Local journal binds attempts by exact branch, draft and digest; unresolved
   states block future plans. Local rehearsal cannot forge remote verification.
+
+## QA28 integrated wave 5
+- 459 locked workspace Rust all-feature and 416 default tests passed,
+  zero failures/ignored. Strict host Clippy, fmt and diff checks passed.
+- 542 default JVM checks, 104 enabled-variant credential checks rerun,
+  15 shell build-policy checks; both actual API35 Java variants compiled.
+- Feature-on native refs → exact branch/tip → fresh masked credentials
+  → bounded shallow tree metadata workflow built for ARM64, with JNI
+  symbols/alignment/signatures verified. This is not a live account test.
+- Sealed independent reconciliation uses one explicit read-only GET,
+  no retry or causal attribution. Journal writes Uncertain before
+  possible dispatch, only accepts exact sealed outcomes in current scope,
+  and only a matching independently observed new ref can establish
+  VerifiedRef; other observations remain blocked. No real POST or
+  credential access used; no native push UI.
+- Read-only bounded CLI journal summary uses existing private data only;
+  does not initialize missing state or migrate/open unsafe DB sidecars.
