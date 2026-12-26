@@ -203,3 +203,41 @@ and actual native lifecycle remain physical-device gates. The credential
 renderer is not called anywhere in the Rust UI this wave; do not surface it
 until the native review/controller/token registry and JNI symbols are
 integrated, tested and guarded. No actual credential or account was used.
+
+## QA27 wave 4: opt-in package and native lifecycle gate
+
+Authenticated Git is disabled in the default Java **and** Rust build.
+The committed AuthGitBuildConfig.java sets ENABLED=false; its private
+credential-entry method compiles to a no-op. The normal APK build does not
+enable the Rust authenticated-git feature. Use the explicit APK_AUTH_GIT=1
+build option only for an approved credentialed-read preview:
+it enables the Rust feature and generates an ENABLED=true Java class only in
+the disposable build staging directory, never modifying the committed source.
+The native package symbol gate requires exact fetch, result, and lifecycle
+discard JNI exports in an enabled build; default builds reject either
+credential fetch/result export (an inert discard-only stub is optional).
+The host runner compiles both Java variants, inspects the default no-op and
+opt-in credential-entry bytecode, tests the reflected enabled flag, repeats
+credential policies in the opt-in variant, and exercises synthetic symbol
+inventories. These checks do not perform real credentialed HTTP.
+
+The new nativeDiscardAuthenticatedGitState(long session) is called only in
+the enabled Java build on OS onPause/onConfigurationChanged, after clearing
+Java entry and canceling its request. This synchronous lifecycle callback runs
+outside native renderer re-entry; the native side must retire the exact
+session's registered request and any completed credentialed results before
+renewed presentation. A running network slot remains occupied until the
+native worker actually returns. User Back/navigation still uses exact Rust
+controller cancellation and the silent Java discard helper.
+
+The reviewed private target, one-time-read review, credential entry and
+credentialed refs result screens are protected by the secure-window policy.
+The owner/repository draft is exact nonsecret metadata, not a credential
+field; UI does not restore this draft after lifecycle refresh and refuses a
+known GitHub token-prefix paste without turning it into a generic JNI String.
+This is a conservative accidental-paste guard, not a general credential
+scanner. Rust must independently reject invalid targets and require a fresh
+explicit review after lifecycle invalidation.
+
+No real credential, account, repository mutation, synchronization or
+physical Android runtime verification is implied by the opt-in build gates.

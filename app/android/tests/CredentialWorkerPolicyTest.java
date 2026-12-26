@@ -34,6 +34,18 @@ public final class CredentialWorkerPolicyTest {
             ok(CredentialWorkerPolicy.Review.refs(1,1,"owner",tokenLabel)==null);
             ok(CredentialWorkerPolicy.Review.tree(1,1,"owner","repo","feature/"+tokenLabel,"a".repeat(40))==null);
         }
+        ok(!CredentialWorkerPolicy.looksCredentialLikeTarget(null));
+        ok(!CredentialWorkerPolicy.looksCredentialLikeTarget("owner/repo"));
+        ok(CredentialWorkerPolicy.looksCredentialLikeTarget(" owner/GHP_mock "));
+        ok(CredentialWorkerPolicy.looksCredentialLikeTarget("prefix github_PAT_mock"));
+        CharSequence noStringTarget=new CharSequence(){
+            private final String fake="owner/GHO_mock";
+            public int length(){return fake.length();}
+            public char charAt(int i){return fake.charAt(i);}
+            public CharSequence subSequence(int a,int b){throw new AssertionError();}
+            public String toString(){throw new AssertionError();}
+        };
+        ok(CredentialWorkerPolicy.looksCredentialLikeTarget(noStringTarget));
         CredentialWorkerPolicy.Review first=refs(1,1);
         ok(gate.begin(first));
         ok(!gate.begin(refs(1,2)));
@@ -125,6 +137,13 @@ public final class CredentialWorkerPolicyTest {
                 &&callback.getReturnType()==void.class);
         Method discard=activity.getDeclaredMethod("discardAuthenticatedGit");
         ok(Modifier.isPrivate(discard.getModifiers())&&discard.getReturnType()==void.class);
+        Method lifecycle=activity.getDeclaredMethod("nativeDiscardAuthenticatedGitState",long.class);
+        ok(Modifier.isPrivate(lifecycle.getModifiers())&&Modifier.isNative(lifecycle.getModifiers())
+                &&lifecycle.getReturnType()==void.class);
+        Class<?> buildConfig=Class.forName("dev.agentrescue.mobile.AuthGitBuildConfig",false,
+                CredentialWorkerPolicyTest.class.getClassLoader());
+        Field enabled=buildConfig.getDeclaredField("ENABLED");enabled.setAccessible(true);
+        ok(enabled.getBoolean(null)==Boolean.parseBoolean(System.getProperty("agentrescue.auth.expected","false")));
         // Compose the exact shared-network reservation token with credential
         // cancellation: a canceled queued task cannot release a new operation.
         CredentialWorkerPolicy.Review reserved=refs(1,10);

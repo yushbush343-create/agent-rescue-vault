@@ -39,7 +39,8 @@ public class LayoutPolicyTest {
                 "Choose vault association anchor","Review vault association","Vault association saved",
                 "Reconciliation label","Choose reconciliation copies","Local reconciliation result",
                 "Choose sync comparison copies","Review local sync plan","Sync plan receipt","Sync plan history",
-                "Review authenticated access","Authenticated Git credential entry","Authenticated Git read"};
+                "Review authenticated access","Authenticated Git credential entry","Authenticated Git read",
+                "Review credentialed Git target","Review one-time Git read","One-time Git credential entry","Credentialed Git refs result"};
         for(String title:privateScreens){
             if(!LayoutPolicy.secureWindow(title))throw new AssertionError("private screen unprotected: "+title);
             checked++;
@@ -58,6 +59,12 @@ public class LayoutPolicyTest {
         if(!LayoutPolicy.exactPrivateInput("Vault source path")||!LayoutPolicy.exactPrivateInput("Import with path label")
                 ||!LayoutPolicy.exactPrivateInput("Reconciliation label")||LayoutPolicy.exactPrivateInput("New task")||LayoutPolicy.exactPrivateInput(null))
             throw new AssertionError("exact path inputs");
+        checked++;
+        if(!LayoutPolicy.exactPrivateInput("Review credentialed Git target")
+                ||!LayoutPolicy.credentialTargetInput("Review credentialed Git target")
+                ||LayoutPolicy.credentialTargetInput("One-time Git credential entry")
+                ||LayoutPolicy.preserveInputDraft(true,true,"Review credentialed Git target"))
+            throw new AssertionError("credential target input must not restore after lifecycle");
         checked++;
         if(!LayoutPolicy.preserveInputDraft(true,true,"Vault source path")
                 ||LayoutPolicy.preserveInputDraft(false,true,"Vault source path")

@@ -420,6 +420,7 @@ public final class RescueActivity extends Activity {
     private native boolean nativeFetchAuthenticatedGit(long session,long requestId,String owner,String repo,
             String branch,String reviewedOid,int purpose,byte[] username,byte[] token);
     private native void nativeAuthenticatedGitResult(long session,long requestId,int status);
+    private native void nativeDiscardAuthenticatedGitState(long session);
     private final CredentialWorkerPolicy credentialWorker=new CredentialWorkerPolicy();
     private CredentialWorkerPolicy.Review credentialReview;
     private SecureCredentialFields credentialFields;
@@ -655,8 +656,11 @@ public final class RescueActivity extends Activity {
      */
     private void addCredentialFields(long requestId,String repoOwner,String repo,String branch,
             String reviewedOid,int purpose){
+        // The default APK has neither this capability nor its native symbols.
+        if(!AuthGitBuildConfig.ENABLED)return;
         final long owner=session;
         if(owner==0||isDestroyed()||requestId<=lastCredentialRequest)return;
+        if(credentialReview!=null)cancelCredentialReview(credentialReview,0,false);
         // A new reviewed attempt supersedes only a cleared or idle previous
         // request. Even immediate failures are delivered asynchronously.
         lastCredentialRequest=requestId;
@@ -829,13 +833,22 @@ public final class RescueActivity extends Activity {
         if(review!=null)cancelCredentialReview(review,0,true);
     }
 
+    // Only OS lifecycle callbacks call this synchronously, never a renderer
+    // invoked while the native controller is borrowed. Rust also clears any
+    // completed credentialed result even when no Java worker is active.
+    private void clearAuthenticatedLifecycleState(){
+        cancelAuthenticatedForLifecycle();
+        if(AuthGitBuildConfig.ENABLED&&session!=0&&!isDestroyed())
+            nativeDiscardAuthenticatedGitState(session);
+    }
+
     private void postAuthenticatedStatus(long owner,long requestId,int status){
         new Handler(Looper.getMainLooper()).post(new Runnable(){@Override public void run(){
             if(lastCredentialRequest==requestId)reportAuthenticatedStatus(owner,requestId,status);
         }});
     }
     private void reportAuthenticatedStatus(long owner,long requestId,int status){
-        if(owner!=0&&session==owner&&!isDestroyed()&&lastCredentialRequest==requestId)
+        if(AuthGitBuildConfig.ENABLED&&owner!=0&&session==owner&&!isDestroyed()&&lastCredentialRequest==requestId)
             nativeAuthenticatedGitResult(owner,requestId,status==1?1:status==0?0:2);
     }
     private long session;
@@ -867,7 +880,7 @@ public final class RescueActivity extends Activity {
         if(state!=null&&state.getBoolean("markdown_export_pending"))Toast.makeText(this,"Previous export status unavailable; check the chosen file before retrying.",Toast.LENGTH_LONG).show();
     }
     @Override public void onConfigurationChanged(Configuration configuration) {
-        cancelAuthenticatedForLifecycle();
+        clearAuthenticatedLifecycleState();
         super.onConfigurationChanged(configuration);
         if(session!=0){
             lifecycleRefresh=true;
@@ -888,7 +901,7 @@ public final class RescueActivity extends Activity {
         animateNext=false;
     }
     private void resetMotion(View view){if(view!=null){view.animate().cancel();view.setAlpha(1);view.setTranslationY(0);}}
-    @Override public void onPause(){cancelAuthenticatedForLifecycle();resetMotion(content);resetMotion(feedbackTarget);super.onPause();}
+    @Override public void onPause(){clearAuthenticatedLifecycleState();resetMotion(content);resetMotion(feedbackTarget);super.onPause();}
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putBoolean("markdown_export_pending",markdownExport.busy());
@@ -1185,10 +1198,24 @@ public final class RescueActivity extends Activity {
         return new View.OnClickListener(){@Override public void onClick(View view){
             if(session!=0){
                 animateNext=true;pageNavigationRequested=reviewPageControl;
-                try{nativeAction(session,action,input==null?"":input.getText().toString());}
+                try{nativeAction(session,action,ordinaryActionValue());}
                 finally{animateNext=false;pageNavigationRequested=false;}
             }
         }};
+    }
+    private String ordinaryActionValue(){
+        if(input==null)return "";
+        android.text.Editable text=input.getText();
+        if(LayoutPolicy.credentialTargetInput(displayedTitle)
+                &&CredentialWorkerPolicy.looksCredentialLikeTarget(text)){
+            // A known token-shaped paste does not belong in target metadata.
+            // Clear and pass no credential text to the generic JNI route.
+            try{text.clear();input.setText("");}catch(RuntimeException ignored){}
+            Toast.makeText(this,"Enter only the repository owner/name; use the masked token field after review.",
+                    Toast.LENGTH_LONG).show();
+            return "";
+        }
+        return text.toString();
     }
     private void addRow(int action,String title,String detail,String badge) {
         metricRow=null;metricCount=0;

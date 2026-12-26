@@ -61,6 +61,26 @@ final class CredentialWorkerPolicy {
         }
     }
 
+    /** Conservative accidental-token-paste guard for generic target input, without String conversion. */
+    static boolean looksCredentialLikeTarget(CharSequence value){
+        if(value==null)return false;
+        String[] prefixes={"ghp_","gho_","ghu_","ghs_","ghr_","github_pat_"};
+        int length=value.length();
+        for(int i=0;i<length;i++){
+            for(String prefix:prefixes){
+                if(length-i<prefix.length())continue;
+                boolean equal=true;
+                for(int n=0;n<prefix.length();n++){
+                    char c=value.charAt(i+n);
+                    if(c>='A'&&c<='Z')c=(char)(c+('a'-'A'));
+                    if(c!=prefix.charAt(n)){equal=false;break;}
+                }
+                if(equal)return true;
+            }
+        }
+        return false;
+    }
+
     interface Operation {
         /** One synchronous Rust worker call; never log, copy for later or retain credentials. */
         boolean run(Review review,byte[] username,byte[] token);

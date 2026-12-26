@@ -4,6 +4,9 @@ set -euo pipefail
 umask 077
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE="$(cd "$HERE/.." && pwd)"
+source "$HERE/auth-build-policy.sh"
+: "${APK_AUTH_GIT:=0}"
+apk_auth_git_configure "$APK_AUTH_GIT"
 : "${ANDROID_NDK_HOME:?Set ANDROID_NDK_HOME to the r27d NDK directory}"
 : "${ANDROID_PLATFORM:?Set ANDROID_PLATFORM to the API 35 directory containing android.jar}"
 : "${ANDROID_BUILD_TOOLS:?Set ANDROID_BUILD_TOOLS to SDK build-tools 35.0.0}"
@@ -43,12 +46,14 @@ cd "$WORKSPACE"
 # Explicit target dir supports safe builds without assuming Cargo config paths.
 : "${CARGO_TARGET_DIR:=$WORKSPACE/target}"
 export CARGO_TARGET_DIR="$(realpath -m "$CARGO_TARGET_DIR")"
-cargo build --locked -p rescue-android --target aarch64-linux-android
+cargo build --locked -p rescue-android --target aarch64-linux-android "${APK_AUTH_GIT_CARGO_ARGS[@]}"
 NATIVE="$CARGO_TARGET_DIR/aarch64-linux-android/debug/librescue_android.so"
 test -f "$NATIVE"
 "$BIN/llvm-readelf" -h "$NATIVE" | grep -q AArch64
-mapfile -d '' JAVA_SOURCES < <(find "$HERE/src" -type f -name '*.java' -print0)
+mapfile -d '' JAVA_SOURCES < <(find "$HERE/src" -type f -name '*.java' ! -name AuthGitBuildConfig.java -print0)
 (("${#JAVA_SOURCES[@]}" > 0))
+apk_auth_git_write_java "$STAGE/AuthGitBuildConfig.java"
+JAVA_SOURCES+=("$STAGE/AuthGitBuildConfig.java")
 # Java is only Android platform lifecycle/widget glue; application logic is Rust.
 if command -v javac >/dev/null; then
     JAVAC=(javac)
@@ -68,6 +73,7 @@ SYMBOLS="$("$BIN/llvm-nm" -D --defined-only "$PACKAGED_NATIVE")"
 for symbol in nativeCreate nativeAction nativeConfiguration nativeDestroy nativeBack nativeResume nativeApprovedMarkdown nativeExportResult nativeImportedMarkdown nativeImportedGitIndex nativeImportedVaultSource nativeFetchPublicRemote nativePublicRemoteResult nativeFetchPublicTree nativePublicTreeResult nativeFetchPublicNote nativePublicNoteResult; do
     grep -F "Java_dev_agentrescue_mobile_RescueActivity_$symbol" <<<"$SYMBOLS" >/dev/null
 done
+apk_auth_git_verify_symbols "$APK_AUTH_GIT" "$SYMBOLS"
 # Every load segment must have at least 16 KiB p_align and be congruent.
 "$BIN/llvm-readelf" -lW "$PACKAGED_NATIVE" | python3 -c 'import sys
 loads=[l.split() for l in sys.stdin if l.strip().startswith("LOAD ")]

@@ -5,6 +5,7 @@
 set -euo pipefail
 umask 077
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$HERE/auth-build-policy.sh"
 if [[ $# != 1 || ! -f "$1" || ! -r "$1" ]]; then
     echo "Usage: $0 /path/to/android-35/android.jar" >&2
     exit 64
@@ -21,6 +22,11 @@ if command -v javac >/dev/null; then
 else
     JAVAC=(java -m jdk.compiler/com.sun.tools.javac.Main)
 fi
+if command -v javap >/dev/null; then
+    JAVAP=(javap)
+else
+    JAVAP=(java -m jdk.jdeps/com.sun.tools.javap.Main)
+fi
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/agent-rescue-policy.XXXXXX")"
 trap 'rm -rf -- "$STAGE"' EXIT
 mkdir -p "$STAGE/bridge" "$STAGE/tests"
@@ -33,11 +39,24 @@ mapfile -d '' JAVA_SOURCES < <(find "$HERE/src" -type f -name '*.java' -print0 |
     -d "$STAGE/bridge" "${JAVA_SOURCES[@]}"
 test -f "$STAGE/bridge/dev/agentrescue/mobile/RescueActivity.class"
 echo "Android Java bridge compiled against supplied SDK jar (API 35 expected)."
+credential_entry_code() {
+    "${JAVAP[@]}" -c -p -classpath "$1" dev.agentrescue.mobile.RescueActivity | awk '
+        /^  private void addCredentialFields\(/ { capture=1; next }
+        capture && /^  [^ ]/ { capture=0 }
+        capture && /^[[:space:]]+[0-9]+:/ { sub(/^[[:space:]]+/,""); print }
+    '
+}
+off_code="$(credential_entry_code "$STAGE/bridge")"
+if [[ "$off_code" != "0: return" ]]; then
+    echo "Default Java artifact unexpectedly exposes credential-entry code." >&2
+    exit 65
+fi
+echo "Default credential-entry method bytecode is a no-op."
 
 # Explicit inventory keeps omitted or renamed tests from silently disappearing.
 # Minimum case counts are an additional regression guard; adding cases is fine.
 HARNESS=(LayoutPolicyTest MotionPolicyTest PublicTreeGateTest VaultImportGateTest VaultTreePolicyTest MarkdownExportPolicyTest CredentialEntryPolicyTest VaultAssociationPolicyTest CredentialWorkerPolicyTest)
-MINIMUM=(104 36 46 39 44 47 47 67 69)
+MINIMUM=(109 36 46 39 44 47 47 67 76)
 SOURCES=()
 for name in "${HARNESS[@]}"; do
     test -f "$HERE/tests/$name.java"
@@ -71,3 +90,17 @@ for i in "${!HARNESS[@]}"; do
     total=$((total+count))
 done
 printf 'Android host policy total: %d cases across %d harnesses; device verification pending.\n' "$total" "${#HARNESS[@]}"
+
+# Compile the actual opt-in Java variant from the same sources, using only
+# the staging-generated flag. Reflection checks both default/off and on
+# without initializing RescueActivity or loading native libraries.
+mkdir -p "$STAGE/auth-bridge"
+apk_auth_git_configure 1
+apk_auth_git_write_java "$STAGE/AuthGitBuildConfig.java"
+mapfile -d '' AUTH_SOURCES < <(find "$HERE/src" -type f -name '*.java' ! -name AuthGitBuildConfig.java -print0 | sort -z)
+AUTH_SOURCES+=("$STAGE/AuthGitBuildConfig.java")
+"${JAVAC[@]}" -encoding UTF-8 -source 8 -target 8 -bootclasspath "$ANDROID_JAR"     -d "$STAGE/auth-bridge" "${AUTH_SOURCES[@]}"
+printf 'Opt-in Android Java bridge compiled; repeating credential ABI/ownership policy with enabled flag.
+'
+java -Dagentrescue.auth.expected=true -cp "$STAGE/tests:$STAGE/auth-bridge:$ANDROID_JAR"     dev.agentrescue.mobile.CredentialWorkerPolicyTest
+bash "$HERE/test-auth-build-policy.sh"

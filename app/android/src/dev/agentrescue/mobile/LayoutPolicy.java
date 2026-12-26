@@ -36,7 +36,8 @@ final class LayoutPolicy {
             case "Reconciliation label": case "Choose reconciliation copies": case "Local reconciliation result":
             case "Choose sync comparison copies": case "Review local sync plan": case "Sync plan receipt":
             case "Sync plan history": case "Review authenticated access": case "Authenticated Git credential entry":
-            case "Authenticated Git read":
+            case "Authenticated Git read": case "Review credentialed Git target":
+            case "Review one-time Git read": case "One-time Git credential entry": case "Credentialed Git refs result":
                 return true;
             default:return false;
         }
@@ -45,12 +46,14 @@ final class LayoutPolicy {
         return sameMountedRoot&&attached&&drawn&&!secureWindow(title);
     }
     static boolean exactPrivateInput(String title) {
-        return "Vault source path".equals(title)||"Import with path label".equals(title)||"Reconciliation label".equals(title);
+        return "Vault source path".equals(title)||"Import with path label".equals(title)||"Reconciliation label".equals(title)
+                ||credentialTargetInput(title);
     }
+    static boolean credentialTargetInput(String title){return "Review credentialed Git target".equals(title);}
     static boolean preserveInputDraft(boolean lifecycleRefresh,boolean sameDestination,String title) {
         // Preserve only an in-memory draft across a configuration/resume redraw;
         // never override a new destination or a normal Rust action's field value.
-        return lifecycleRefresh&&sameDestination&&exactPrivateInput(title);
+        return lifecycleRefresh&&sameDestination&&exactPrivateInput(title)&&!credentialTargetInput(title);
     }
     static boolean pagedReview(String title) {
         return "Review exact context".equals(title)||"Review vault source".equals(title)
