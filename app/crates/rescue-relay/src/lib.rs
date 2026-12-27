@@ -81,5 +81,5 @@ mod operator_provisioning;
 ))]
 pub use operator_provisioning::{
     ApprovedOperatorProvisioning, OperatorProvisioningReview, OperatorProvisioningSummary,
-    ProvisioningExportError, exercise_operator_provisioning_fixture,
+    ProvisioningExportError, ReviewedInvitationDestination, exercise_operator_provisioning_fixture,
 };

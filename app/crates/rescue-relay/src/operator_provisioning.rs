@@ -9,7 +9,7 @@ use std::{
     fmt, fs,
     io::Write,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,7 +101,7 @@ fn check_root(root: &Path, expected: &fs::Metadata) -> Result<()> {
     }
     Ok(())
 }
-impl ApprovedOperatorProvisioning<'_> {
+impl<'a> ApprovedOperatorProvisioning<'a> {
     /// Caller deliberately selects a sink for only the bounded nonsecret
     /// metadata. The fingerprint/project review must remain separate.
     /// The caller owns sink lifetime, access policy and any partial writes.
@@ -111,12 +111,14 @@ impl ApprovedOperatorProvisioning<'_> {
     ) -> Result<()> {
         sink(&self.0.bytes).map_err(|_| ProvisioningExportError::ExportFailed)
     }
-    /// Create exactly one direct child of an effective-owner0700 directory.
-    /// Build and sync 0600 data privately, atomically persist without replacing
-    /// any existing path, and sync the directory. No ambient path/discovery.
-    /// Same-owner concurrent replacement of ancestors is outside the local
-    /// trusted-root boundary; recheck root identity and no-follow descriptors.
-    pub fn write_new_file(self, private_root: &Path, path: &Path) -> Result<()> {
+    /// Select and bind an exact private destination without writing. The
+    /// one-shot plan retains the reviewed directory descriptor and identity;
+    /// a later path substitution cannot authorize the replacement.
+    pub fn review_file_destination(
+        self,
+        private_root: &Path,
+        path: &Path,
+    ) -> Result<ReviewedInvitationDestination<'a>> {
         if !private_root.is_absolute()
             || !path.is_absolute()
             || path.parent() != Some(private_root)
@@ -149,6 +151,61 @@ impl ApprovedOperatorProvisioning<'_> {
             return Err(ProvisioningExportError::UnsafeDestination);
         }
         check_root(private_root, &root)?;
+        Ok(ReviewedInvitationDestination {
+            approved: self,
+            private_root: private_root.to_owned(),
+            path: path.to_owned(),
+            root,
+            directory,
+        })
+    }
+
+    /// Immediate exact selection and no-clobber export. Use a destination
+    /// review when UI separates file selection and execution.
+    pub fn write_new_file(self, private_root: &Path, path: &Path) -> Result<()> {
+        self.review_file_destination(private_root, path)?.write()
+    }
+}
+
+/// One selected destination; no bytes written until consuming write.
+/// The owner may inspect the selected path, but cannot alter the plan.
+pub struct ReviewedInvitationDestination<'a> {
+    approved: ApprovedOperatorProvisioning<'a>,
+    private_root: PathBuf,
+    path: PathBuf,
+    root: fs::Metadata,
+    directory: fs::File,
+}
+impl ReviewedInvitationDestination<'_> {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    /// Build and sync 0600 data privately, persist without overwriting,
+    /// and sync the retained directory. Same-owner concurrent ancestry
+    /// replacement outside the trusted-root boundary remains unsupported.
+    pub fn write(self) -> Result<()> {
+        let Self {
+            approved,
+            private_root,
+            path,
+            root,
+            directory,
+        } = self;
+        let private_root = private_root.as_path();
+        let path = path.as_path();
+        check_root(private_root, &root)?;
+        if !same_root(
+            &root,
+            &directory
+                .metadata()
+                .map_err(|_| ProvisioningExportError::UnsafeDestination)?,
+        ) {
+            return Err(ProvisioningExportError::UnsafeDestination);
+        }
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(ProvisioningExportError::UnsafeDestination),
+        }
         let mut temp = tempfile::NamedTempFile::new_in(private_root)
             .map_err(|_| ProvisioningExportError::ExportFailed)?;
         let meta = temp
@@ -162,7 +219,7 @@ impl ApprovedOperatorProvisioning<'_> {
         {
             return Err(ProvisioningExportError::UnsafeDestination);
         }
-        temp.write_all(&self.0.bytes)
+        temp.write_all(&approved.0.bytes)
             .map_err(|_| ProvisioningExportError::ExportFailed)?;
         temp.as_file()
             .sync_all()
@@ -186,7 +243,7 @@ impl ApprovedOperatorProvisioning<'_> {
             || current.uid() != root.uid()
             || current.mode() & 0o7777 != 0o600
             || current.nlink() != 1
-            || current.len() != self.0.bytes.len() as u64
+            || current.len() != approved.0.bytes.len() as u64
             || check_root(private_root, &root).is_err()
         {
             return Err(ProvisioningExportError::CreatedDurabilityUnknown);
@@ -203,6 +260,8 @@ pub struct OperatorProvisioningSummary {
     pub exported_metadata_bytes: usize,
     pub pairing_responses: usize,
     pub catalog_responses: usize,
+    pub local_review_denials: usize,
+    pub spent_code_replay_denied: bool,
     pub revocation_audited: bool,
 }
 
@@ -219,13 +278,13 @@ pub fn exercise_operator_provisioning_fixture(
 ) -> std::result::Result<OperatorProvisioningSummary, &'static str> {
     use crate::{OperatorRunLimits, OperatorRunStop};
     use rescue_core::{
-        relay_https_client::RelayEnrollmentMetadata, relay_pairing_protocol::PairingCode,
+        relay_https_client::{NativePairingStaging, RelayClientError},
         relay_protocol::RelayCatalogStatus,
     };
     use std::{io::Read, sync::mpsc, thread, time::Duration};
     const FAILED: &str = "Local TLS provisioning fixture failed";
     const PROJECT: &str = "fixture-project";
-    let limits = OperatorRunLimits::new(8, 2).map_err(|_| FAILED)?;
+    let limits = OperatorRunLimits::new(8, 3).map_err(|_| FAILED)?;
     let review = OperatorRunReview::prepare_material(root, ca, cert, key, PROJECT, limits)
         .map_err(|_| FAILED)?;
     let expected = review.endpoint_digest().to_owned(); // separate local trust channel in fixture
@@ -256,13 +315,20 @@ pub fn exercise_operator_provisioning_fixture(
     if bytes.len() != count {
         return Err(FAILED);
     }
-    let imported = RelayEnrollmentMetadata::parse(&bytes)
-        .map_err(|_| FAILED)?
-        .into_config()
-        .map_err(|_| FAILED)?
-        .review(&expected, PROJECT)
-        .map_err(|_| FAILED)?;
-    drop(bytes);
+    // Fresh client import: the native stage requires independently supplied
+    // trust. The file itself cannot supply the expected fingerprint.
+    let make_stage =
+        |ttl| NativePairingStaging::review(&bytes, &expected, PROJECT, ttl).map_err(|_| FAILED);
+    if !matches!(
+        NativePairingStaging::review(&bytes, &"0".repeat(64), PROJECT, Duration::from_secs(3)),
+        Err(RelayClientError::ReviewMismatch)
+    ) || !matches!(
+        NativePairingStaging::review(&bytes, &expected, "other-project", Duration::from_secs(3)),
+        Err(RelayClientError::ReviewMismatch)
+    ) {
+        return Err(FAILED);
+    }
+    let imported = make_stage(Duration::from_secs(8))?;
     let authorized = review
         .confirm(&expected, PROJECT, limits)
         .map_err(|_| FAILED)?;
@@ -274,20 +340,94 @@ pub fn exercise_operator_provisioning_fixture(
             let transfer = rx
                 .recv_timeout(Duration::from_secs(2))
                 .map_err(|_| FAILED)?;
-            let pairing = imported
-                .prepare_pairing(
-                    "11111111111111111111111111111111",
-                    PairingCode::from_transfer(transfer.as_str().to_owned()).map_err(|_| FAILED)?,
-                    Duration::from_secs(3),
-                )
+            // Adversarial synthetic checks only: each copied code allocation
+            // is consumed/zeroized by the native stage. They cannot dispatch.
+            let code = || transfer.as_str().as_bytes().to_vec();
+            let imported_token = imported.digest().to_owned();
+            let changed = make_stage(Duration::from_secs(3))?;
+            if !matches!(
+                changed.prepare_code(&imported_token, PROJECT, code()),
+                Err(RelayClientError::ReviewMismatch)
+            ) {
+                return Err(FAILED);
+            }
+            let wrong_project = make_stage(Duration::from_secs(3))?;
+            let token = wrong_project.digest().to_owned();
+            if !matches!(
+                wrong_project.prepare_code(&token, "other-project", code()),
+                Err(RelayClientError::ReviewMismatch)
+            ) {
+                return Err(FAILED);
+            }
+            let expired = make_stage(Duration::from_millis(200))?;
+            let token = expired.digest().to_owned();
+            thread::sleep(Duration::from_millis(230));
+            if !matches!(
+                expired.prepare_code(&token, PROJECT, code()),
+                Err(RelayClientError::Expired)
+            ) {
+                return Err(FAILED);
+            }
+            let second = make_stage(Duration::from_millis(200))?;
+            let token = second.digest().to_owned();
+            let second = second
+                .prepare_code(&token, PROJECT, code())
                 .map_err(|_| FAILED)?;
-            drop(transfer);
+            let pair_digest = second.digest().to_owned();
+            thread::sleep(Duration::from_millis(230));
+            if !matches!(second.confirm(&pair_digest), Err(RelayClientError::Expired)) {
+                return Err(FAILED);
+            }
+            let stale = make_stage(Duration::from_secs(3))?;
+            let token = stale.digest().to_owned();
+            let stale = stale
+                .prepare_code(&token, PROJECT, code())
+                .map_err(|_| FAILED)?;
+            if !matches!(
+                stale.confirm("wrong"),
+                Err(RelayClientError::ReviewMismatch)
+            ) {
+                return Err(FAILED);
+            }
+            let cancelled = make_stage(Duration::from_secs(3))?;
+            let token = cancelled.digest().to_owned();
+            let cancelled = cancelled
+                .prepare_code(&token, PROJECT, code())
+                .map_err(|_| FAILED)?;
+            let pair_digest = cancelled.digest().to_owned();
+            let cancelled = cancelled.confirm(&pair_digest).map_err(|_| FAILED)?;
+            if !cancelled.cancellation().cancel()
+                || !matches!(cancelled.send(), Err(RelayClientError::Cancelled))
+            {
+                return Err(FAILED);
+            }
+            // Positive path uses the originally independently reviewed stage.
+            let pairing = imported
+                .prepare_code(&imported_token, PROJECT, code())
+                .map_err(|_| FAILED)?;
             let pair_digest = pairing.digest().to_owned();
             let session = pairing
                 .confirm(&pair_digest)
                 .map_err(|_| FAILED)?
                 .send()
                 .map_err(|_| FAILED)?;
+            // Deliberate synthetic replay with a fresh stage must be denied by
+            // the actual server. Never retry a production operation.
+            let replay = make_stage(Duration::from_secs(3))?;
+            let token = replay.digest().to_owned();
+            let replay = replay
+                .prepare_code(&token, PROJECT, code())
+                .map_err(|_| FAILED)?;
+            drop(transfer);
+            let pair_digest = replay.digest().to_owned();
+            if replay
+                .confirm(&pair_digest)
+                .map_err(|_| FAILED)?
+                .send()
+                .is_ok()
+            {
+                return Err(FAILED);
+            }
             let catalog = session
                 .review_fresh_catalog(Duration::from_secs(3))
                 .map_err(|_| FAILED)?;
@@ -306,6 +446,7 @@ pub fn exercise_operator_provisioning_fixture(
     })?;
     if observed.catalog_status() != Some(RelayCatalogStatus::MockOnly)
         || summary.handled != 2
+        || summary.rejected != 1
         || summary.paired != 1
         || summary.stop != OperatorRunStop::Budget
         || !summary.cleanup_audited
@@ -316,6 +457,8 @@ pub fn exercise_operator_provisioning_fixture(
         exported_metadata_bytes: count,
         pairing_responses: 1,
         catalog_responses: 1,
+        local_review_denials: 8,
+        spent_code_replay_denied: true,
         revocation_audited: true,
     })
 }
@@ -460,6 +603,46 @@ mod tests {
         assert!(approved().write_to_sink(|_| Err(())).is_err());
     }
     #[test]
+    fn reviewed_destination_rejects_root_swap_and_late_existing_file() {
+        let r = root();
+        let reviewed = review(r.path());
+        let approved = || {
+            OperatorProvisioningReview::prepare(&reviewed)
+                .unwrap()
+                .confirm(reviewed.endpoint_digest(), "fixture-project")
+                .unwrap()
+        };
+        let parent = root();
+        let selected = parent.path().join("destination");
+        fs::create_dir(&selected).unwrap();
+        fs::set_permissions(&selected, fs::Permissions::from_mode(0o700)).unwrap();
+        let target = selected.join("invitation.json");
+        let plan = approved()
+            .review_file_destination(&selected, &target)
+            .unwrap();
+        let original = parent.path().join("original");
+        fs::rename(&selected, &original).unwrap();
+        fs::create_dir(&selected).unwrap();
+        fs::set_permissions(&selected, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            plan.write().err(),
+            Some(ProvisioningExportError::UnsafeDestination)
+        );
+        assert_eq!(fs::read_dir(&selected).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&original).unwrap().count(), 0);
+        let plan = approved()
+            .review_file_destination(&selected, &target)
+            .unwrap();
+        fs::write(&target, b"existing").unwrap();
+        assert_eq!(
+            plan.write().err(),
+            Some(ProvisioningExportError::UnsafeDestination)
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"existing");
+        assert_eq!(fs::read_dir(&selected).unwrap().count(), 1);
+    }
+
+    #[test]
     fn racing_exports_create_exactly_one_private_artifact() {
         let r = root();
         let reviewed = review(r.path());
@@ -498,6 +681,102 @@ mod tests {
     }
 
     #[test]
+    fn native_paired_catalog_cancel_then_operator_revokes_without_dispatch() {
+        use rescue_core::relay_enrollment_journal::{EnrollmentAction, EnrollmentObservation};
+        use rescue_core::relay_https_client::{NativePairingStaging, RelayClientError};
+        use std::{sync::mpsc, thread, time::Duration};
+        let r = root();
+        let reviewed = review(r.path());
+        let limits = reviewed.limits();
+        let expected = reviewed.endpoint_digest().to_owned();
+        let destination = r.path().join("cancel.json");
+        let plan = OperatorProvisioningReview::prepare(&reviewed)
+            .unwrap()
+            .confirm(&expected, "fixture-project")
+            .unwrap()
+            .review_file_destination(r.path(), &destination)
+            .unwrap();
+        assert_eq!(plan.path(), destination);
+        plan.write().unwrap();
+        let metadata = fs::read(&destination).unwrap();
+        // An independently prepared live operator necessarily uses a different
+        // ephemeral port; old exported metadata cannot self-certify for it.
+        let other = root();
+        let new_review = review(other.path());
+        assert_ne!(new_review.endpoint_digest(), expected);
+        assert!(matches!(
+            NativePairingStaging::review(
+                &metadata,
+                new_review.endpoint_digest(),
+                "fixture-project",
+                Duration::from_secs(5)
+            ),
+            Err(RelayClientError::ReviewMismatch)
+        ));
+        let staging = NativePairingStaging::review(
+            &metadata,
+            &expected,
+            "fixture-project",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let authorized = reviewed
+            .confirm(&expected, "fixture-project", limits)
+            .unwrap();
+        let cancellation = authorized.cancellation();
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                authorized
+                    .run(|code| tx.send(code).map_err(|_| ()))
+                    .unwrap()
+            });
+            let transferred = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let stage_token = staging.digest().to_owned();
+            let pairing = staging
+                .prepare_code(
+                    &stage_token,
+                    "fixture-project",
+                    transferred.as_str().as_bytes().to_vec(),
+                )
+                .unwrap();
+            drop(transferred);
+            let digest = pairing.digest().to_owned();
+            let session = pairing.confirm(&digest).unwrap().send().unwrap();
+            let catalog = session
+                .review_fresh_catalog(Duration::from_secs(3))
+                .unwrap();
+            let digest = catalog.digest().to_owned();
+            let grant = catalog.confirm(&digest).unwrap();
+            assert!(grant.cancellation().cancel());
+            assert!(matches!(grant.send(), Err(RelayClientError::Cancelled)));
+            cancellation.cancel();
+            let summary = worker.join().unwrap();
+            assert_eq!(summary.stop, crate::OperatorRunStop::Cancelled);
+            assert_eq!(summary.handled, 1);
+            assert_eq!(summary.paired, 1);
+            assert_eq!(summary.rejected, 0);
+            assert!(summary.cleanup_audited);
+        });
+        let rows = RelayEnrollmentJournal::open(r.path())
+            .unwrap()
+            .list()
+            .unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.last().unwrap().action(), EnrollmentAction::Revoke);
+        assert_eq!(
+            rows.last().unwrap().observation(),
+            EnrollmentObservation::LocalActionObserved
+        );
+        assert!(
+            rescue_core::relay_attempt_journal::RelayAttemptJournal::new(r.path())
+                .list()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn exported_metadata_reimport_and_actual_tls_pair_catalog_revoke() {
         let r = root();
         let dest = r.path().join("invitation.json");
@@ -511,6 +790,8 @@ mod tests {
         .unwrap();
         assert_eq!(summary.pairing_responses, 1);
         assert_eq!(summary.catalog_responses, 1);
+        assert_eq!(summary.local_review_denials, 8);
+        assert!(summary.spent_code_replay_denied);
         assert!(summary.revocation_audited);
         let raw = fs::read(&dest).unwrap();
         assert_eq!(raw.len(), summary.exported_metadata_bytes);

@@ -98,6 +98,11 @@ pub fn run(ca: &Path, cert: &Path, key: &Path, kind: DemoKind) -> Result<(), &'s
         );
         println!("Pairing responses: {}", summary.pairing_responses);
         println!("Mock catalog responses: {}", summary.catalog_responses);
+        println!("Native review denials: {}", summary.local_review_denials);
+        println!(
+            "Spent code replay denied: {}",
+            summary.spent_code_replay_denied
+        );
         println!("Local revocation audited: {}", summary.revocation_audited);
         println!("Temporary fixture removed");
         println!("No live provider request, actual usage, or production connection.");

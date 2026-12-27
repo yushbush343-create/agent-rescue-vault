@@ -160,6 +160,8 @@ fn provisioning_cli_fixture_exports_and_reimports_then_removes_private_state() {
         "Exported metadata bytes:",
         "Pairing responses: 1",
         "Mock catalog responses: 1",
+        "Native review denials: 8",
+        "Spent code replay denied: true",
         "Local revocation audited: true",
         "Temporary fixture removed",
         "No live provider",
