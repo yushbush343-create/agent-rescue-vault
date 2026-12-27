@@ -42,12 +42,12 @@ public class LayoutPolicyTest {
                 "Review authenticated access","Authenticated Git credential entry","Authenticated Git read",
                 "Review credentialed Git target","Review one-time Git read","One-time Git credential entry","Credentialed Git refs result",
                 "Credentialed Git tree result","Replacement commit details","Review offline replacement",
-                "Local replacement planned","Sync attempt journal","Review cancel planned attempt","Credentialed Git note review","Credentialed Git note reviewed","Sync readiness","Memory","Git conflict snapshot","Confirm keep private Git note","Credentialed Git note kept","Review historical checkout plan"};
+                "Local replacement planned","Sync attempt journal","Review cancel planned attempt","Credentialed Git note review","Credentialed Git note reviewed","Sync readiness","Memory","Git conflict snapshot","Confirm keep private Git note","Credentialed Git note kept","Review historical checkout plan","Git tree result"};
         for(String title:privateScreens){
             if(!LayoutPolicy.secureWindow(title))throw new AssertionError("private screen unprotected: "+title);
             checked++;
         }
-        for(String title:new String[]{"Overview","Settings","Git tree result","Public Git remote",null}){
+        for(String title:new String[]{"Overview","Settings","Public Git remote",null}){
             if(LayoutPolicy.secureWindow(title))throw new AssertionError("unexpected private screen");
             checked++;
         }
@@ -103,6 +103,7 @@ public class LayoutPolicyTest {
             throw new AssertionError("durable private reader is not transient credential state");
         checked++;
         if(!LayoutPolicy.detachTransientReview("Review historical checkout plan")
+                ||!LayoutPolicy.detachTransientReview("Git tree result")
                 ||!LayoutPolicy.detachTransientReview("Confirm keep private Git note")
                 ||LayoutPolicy.transientCredentialedScreen("Review historical checkout plan")
                 ||LayoutPolicy.detachTransientReview("Read note")

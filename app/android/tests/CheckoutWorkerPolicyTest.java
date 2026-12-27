@@ -1,0 +1,122 @@
+package dev.agentrescue.mobile;
+
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/** Synthetic policy transitions only: no checkout, document or IO. */
+public final class CheckoutWorkerPolicyTest {
+    private static int checked;
+    private static void ok(boolean pass){
+        if(!pass)throw new AssertionError("case "+checked);
+        checked++;
+    }
+    public static void main(String[] args) throws Exception{
+        CheckoutWorkerPolicy first=new CheckoutWorkerPolicy(),other=new CheckoutWorkerPolicy();
+        ok(first.begin(0,1,1,true)==null);
+        ok(first.begin(1,0,1,true)==null);
+        ok(first.begin(1,1,0,true)==null);
+        ok(first.begin(1,1,1,false)==null);
+        ok(!first.busy()&&!CheckoutWorkerPolicy.workerBusy());
+        CheckoutWorkerPolicy.Ticket queued=first.begin(1,1,1,true);
+        ok(queued!=null&&first.busy()&&CheckoutWorkerPolicy.workerBusy());
+        ok(queued.session==1&&queued.request==1&&queued.generation==1);
+        ok(first.begin(1,2,1,true)==null);
+        ok(other.begin(2,1,1,true)==null);
+        ok(!first.dispatch(queued,1,1,1,false));
+        ok(!first.dispatch(queued,2,1,1,true));
+        ok(!first.dispatch(queued,1,2,1,true));
+        ok(!first.dispatch(queued,1,1,2,true));
+        ok(!first.complete(queued,1,1,1,true));
+        ok(!CheckoutWorkerPolicy.finish(queued));
+        ok(first.cancel(queued)==CheckoutWorkerPolicy.CancelResult.BEFORE_DISPATCH);
+        ok(!first.busy()&&!CheckoutWorkerPolicy.workerBusy());
+        ok(first.cancel(queued)==CheckoutWorkerPolicy.CancelResult.NOT_CURRENT);
+        ok(!first.dispatch(queued,1,1,1,true));
+        ok(!first.complete(queued,1,1,1,true));
+        ok(first.begin(1,1,1,true)==null);
+        ok(first.begin(2,2,2,true)==null);
+        CheckoutWorkerPolicy.Ticket running=first.begin(1,2,2,true);
+        ok(running!=null);
+        ok(first.dispatch(running,1,2,2,true));
+        ok(!first.dispatch(running,1,2,2,true));
+        ok(!CheckoutWorkerPolicy.finish(queued)&&CheckoutWorkerPolicy.workerBusy());
+        ok(!first.complete(running,1,2,2,true)&&first.busy());
+        CountDownLatch entered=new CountDownLatch(1),release=new CountDownLatch(1);
+        AtomicBoolean finished=new AtomicBoolean();
+        Thread mock=new Thread(()->{
+            entered.countDown();
+            try{release.await();}catch(InterruptedException interrupted){throw new AssertionError(interrupted);}
+            finished.set(CheckoutWorkerPolicy.finish(running));
+        });
+        mock.setDaemon(true);mock.start();entered.await();
+        ok(first.cancel(running)==CheckoutWorkerPolicy.CancelResult.AFTER_DISPATCH);
+        ok(!first.busy()&&CheckoutWorkerPolicy.workerBusy());
+        ok(other.begin(2,1,1,true)==null);
+        ok(first.begin(1,3,3,true)==null);
+        release.countDown();mock.join();
+        ok(finished.get()&&!CheckoutWorkerPolicy.workerBusy());
+        ok(!first.complete(running,1,2,2,true));
+        ok(!CheckoutWorkerPolicy.finish(running));
+        ok(first.begin(1,3,1,true)==null);
+        CheckoutWorkerPolicy.Ticket active=first.begin(1,3,3,true);
+        ok(active!=null&&first.dispatch(active,1,3,3,true));
+        ok(first.cancel(running)==CheckoutWorkerPolicy.CancelResult.NOT_CURRENT);
+        ok(!first.complete(running,1,2,2,true));
+        ok(CheckoutWorkerPolicy.workerBusy());
+        ok(CheckoutWorkerPolicy.finish(active));
+        ok(first.busy()&&!CheckoutWorkerPolicy.workerBusy());
+        ok(first.complete(active,1,3,3,true));
+        ok(!first.busy()&&!first.complete(active,1,3,3,true));
+        CheckoutWorkerPolicy.Ticket background=first.begin(1,4,4,true);
+        ok(background!=null&&first.dispatch(background,1,4,4,true));
+        ok(CheckoutWorkerPolicy.finish(background));
+        ok(!first.complete(background,1,4,4,false));
+        ok(!first.busy()&&!first.complete(background,1,4,4,true));
+        CheckoutWorkerPolicy.Ticket wrongGeneration=first.begin(1,5,5,true);
+        ok(wrongGeneration!=null&&first.dispatch(wrongGeneration,1,5,5,true));
+        ok(CheckoutWorkerPolicy.finish(wrongGeneration));
+        ok(!first.complete(wrongGeneration,1,5,6,true));
+        ok(!first.busy()&&!first.complete(wrongGeneration,1,5,5,true));
+        CheckoutWorkerPolicy.Ticket returned=first.begin(1,6,6,true);
+        ok(returned!=null&&first.dispatch(returned,1,6,6,true));
+        ok(CheckoutWorkerPolicy.finish(returned));
+        ok(first.cancel(returned)==CheckoutWorkerPolicy.CancelResult.AFTER_DISPATCH);
+        ok(!first.complete(returned,1,6,6,true));
+        CheckoutWorkerPolicy.Ticket dead=first.begin(1,7,7,true);
+        ok(dead!=null&&first.dispatch(dead,1,7,7,true));
+        ok(first.destroy()==CheckoutWorkerPolicy.CancelResult.AFTER_DISPATCH);
+        ok(!first.busy()&&CheckoutWorkerPolicy.workerBusy());
+        ok(first.begin(1,8,8,true)==null);
+        ok(other.begin(2,1,1,true)==null);
+        ok(CheckoutWorkerPolicy.finish(dead));
+        CheckoutWorkerPolicy.Ticket newActivity=other.begin(2,1,1,true);
+        ok(newActivity!=null&&other.dispatch(newActivity,2,1,1,true));
+        ok(!CheckoutWorkerPolicy.finish(dead)&&CheckoutWorkerPolicy.workerBusy());
+        ok(!first.complete(dead,1,7,7,true)&&!other.complete(dead,1,7,7,true));
+        ok(CheckoutWorkerPolicy.finish(newActivity)&&other.complete(newActivity,2,1,1,true));
+        CheckoutWorkerPolicy.Ticket preDestroy=other.begin(2,2,2,true);
+        ok(preDestroy!=null);
+        ok(other.destroy()==CheckoutWorkerPolicy.CancelResult.BEFORE_DISPATCH);
+        ok(!CheckoutWorkerPolicy.workerBusy());
+        ok(!other.dispatch(preDestroy,2,2,2,true));
+        ok(other.destroy()==CheckoutWorkerPolicy.CancelResult.NOT_CURRENT);
+        CheckoutWorkerPolicy third=new CheckoutWorkerPolicy();
+        CheckoutWorkerPolicy.Ticket wrongOwner=third.begin(3,1,1,true);
+        ok(wrongOwner!=null&&third.dispatch(wrongOwner,3,1,1,true));
+        ok(CheckoutWorkerPolicy.finish(wrongOwner));
+        ok(!third.complete(wrongOwner,4,1,1,true)&&!third.busy());
+        CheckoutWorkerPolicy.Ticket wrongRequest=third.begin(3,2,1,true);
+        ok(wrongRequest!=null&&third.dispatch(wrongRequest,3,2,1,true));
+        ok(CheckoutWorkerPolicy.finish(wrongRequest));
+        ok(!third.complete(wrongRequest,3,3,1,true)&&!third.busy());
+        CheckoutWorkerPolicy.Ticket reserved=third.begin(3,3,2,true);
+        ok(reserved!=null);
+        ok(third.cancel(reserved)==CheckoutWorkerPolicy.CancelResult.BEFORE_DISPATCH);
+        CheckoutWorkerPolicy.Ticket fresh=third.begin(3,4,2,true);
+        ok(fresh!=null&&!CheckoutWorkerPolicy.finish(reserved));
+        ok(CheckoutWorkerPolicy.workerBusy());
+        ok(third.cancel(fresh)==CheckoutWorkerPolicy.CancelResult.BEFORE_DISPATCH);
+        ok(!CheckoutWorkerPolicy.workerBusy()&&!third.busy());
+        System.out.println("Checkout worker policy: "+checked+" cases passed");
+    }
+}

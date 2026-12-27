@@ -25,7 +25,7 @@ final class LayoutPolicy {
     static boolean secureWindow(String title) {
         if(title==null)return false;
         switch(title){
-            case "Sync readiness": case "Memory": case "Git conflict snapshot":
+            case "Sync readiness": case "Memory": case "Git conflict snapshot": case "Git tree result":
             case "Select context notes": case "Review exact context": case "Local review approved":
             case "Context preparation history": case "Vault source path": case "Vault source selection":
             case "Review vault source": case "Review Git note request": case "Public Git note retrieval":
@@ -67,7 +67,7 @@ final class LayoutPolicy {
         return "Review historical checkout plan".equals(title);
     }
     static boolean detachTransientReview(String title){
-        return transientCredentialedScreen(title)||historicalCheckoutReview(title);
+        return transientCredentialedScreen(title)||historicalCheckoutReview(title)||"Git tree result".equals(title);
     }
     static boolean canClearSecureWindow(boolean sameMountedRoot,boolean attached,boolean drawn,String title) {
         return canClearSecureWindow(sameMountedRoot,attached,drawn,title,false);

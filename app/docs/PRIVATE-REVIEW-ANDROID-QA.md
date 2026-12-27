@@ -291,3 +291,45 @@ Return from an ordinary SAF import/export picker and confirm a valid
 result still reaches its own existing ticket, while a delayed stale
 checkout control cannot execute. No actual network, checkout publication
 or external write is authorized by this preview.
+
+## QA30 wave 1: multi-note historical checkout planning
+
+The historical public Git tree result is now itself a secure screen. QA29's
+policy explicitly classified it as nonprivate; QA30 can render selected
+paths, blob IDs and selection state there even before the body review.
+Both tree selection and exact historical checkout plan hierarchy detach on
+OS pause/configuration while keeping FLAG_SECURE active until replacement
+draw. Rust discards the selection/preview before existing resume/configuration
+redraw; no new JNI involved. The exact role-2 Review page X of Y heading and
+Previous/Next controls remain distinct from inert role-6 Markdown text.
+Existing ordinary SAF picker callbacks are not affected.
+
+A separate pure JVM CheckoutWorkerPolicy establishes an internal one-shot
+ownership contract for potential future checkout execution. It is not
+connected to RescueActivity, JNI, Rust storage, filesystem or network. Each
+policy instance admits only a positive session/request/generation, same
+session and monotone request/generation; one process-wide ticket reserves
+the checkout slot. Foreground exact dispatch is required before any future
+work. Cancellation before dispatch frees the slot immediately; cancellation
+after dispatch (including after worker return but before callback) suppresses
+delivery only, never claims no write occurred and cannot free the actual
+running worker slot. The worker alone finishes its exact dispatched ticket;
+old tickets cannot release a newer owner. Delivery consumes the finished
+active ticket only if still foreground and exact current session/request/
+generation. Destroy retires the old UI but retains a dispatched reservation
+until actual worker return.
+
+Future adapter integration must compose the existing shared storage/network
+gates and Rust's reviewed-plan/publication constraints. This policy alone
+does not authorize publication, cancellation of IO, receipt authenticity
+or rollback. A thread-scheduling failure after dispatch must settle through
+the exact finish path, not claim proven pre-dispatch cancellation.
+
+Physical acceptance (pending): choose multiple synthetic historical notes,
+inspect exact selected metadata and pages at normal and 200% font/TalkBack,
+verify private view capture/assist/autofill/Recents and split-screen
+lifecycle behavior. Rotation/background must not reauthorize an old
+selection; stale page actions cannot target a replacement screen. There
+is no live checkout worker or write route to exercise during wave 1.
+Synthetic JVM tests exercise policy state transitions, worker return races
+and recreated owners only, not real IO or an Android device.
