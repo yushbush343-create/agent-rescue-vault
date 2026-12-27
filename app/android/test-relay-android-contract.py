@@ -154,6 +154,10 @@ operator_run_path = server_manifest.parent / "src/operator_run.rs"
 if operator_run_path.is_file():
     expected_edges.add("dep:libc")
     expected_deps.add("libc")
+private_plan = server_manifest.parent / "src/private_deployment.rs"
+if private_plan.is_file():
+    expected_edges.update({"dep:serde", "dep:serde_json"})
+    expected_deps.update({"serde", "serde_json"})
 require(set(server_features.get(host_feature, [])) == expected_edges,
         "server auth and optional demo route explicitly opt-in through host feature")
 require(host_feature not in server_features.get("default", []), "server auth transport not default")
@@ -192,7 +196,7 @@ if operator_tls.is_file():
             "operator TLS exports remain desktop-only opt-in")
     require("TlsLoopbackRelay::bind(" in compact(operator_tls.read_text())
             and "TcpListener::bind" not in operator_tls.read_text(),
-            "operator TLS uses fixed loopback transport without alternative bind")
+            "operator TLS retains fixed loopback path; no raw socket binding")
 operator_demo = server_manifest.parent / "src/operator_demo.rs"
 if operator_demo.is_file():
     require(demo_cfg + "modoperator_demo;" in server_lib
@@ -207,7 +211,7 @@ if operator_run.is_file():
             "bounded private operator runner desktop-only opt-in")
     runner = operator_run.read_text().split("#[cfg(test)]", 1)[0]
     require("OperatorTlsRelay::bind(" in compact(runner) and "TcpListener::bind" not in runner,
-            "operator runner delegates fixed-loopback bind")
+            "operator runner retains explicit loopback bind; no raw socket binding")
     require("libc::O_NOFOLLOW" in runner and "libc::O_NONBLOCK" in runner,
             "private DER open rejects links and nonblocking special-file races")
     require("implFnOnce(PairingCodeTransfer)->std::result::Result<(),()>" in compact(runner),
@@ -223,6 +227,17 @@ if provisioning.is_file():
             and 'ifargs[0]=="demo-provisioning-tls"{tls_demo_cli::DemoKind::Provisioning}' in demo_main
             and demo_cfg + "{usestd::path::Path;returnmatchtls_demo_cli::run(" in demo_main,
             "new provisioning CLI uses same explicit gated fixture entry point")
+if private_plan.is_file():
+    require(demo_cfg + "modprivate_deployment;" in server_lib
+            and demo_cfg + "pubuseprivate_deployment" in server_lib,
+            "private deployment review is Unix host-only")
+    require("pubstructPrivateRelayNetwork" in compact(tls.read_text())
+            and "pub(crate)fnbind_private(" in compact(tls.read_text())
+            and "TcpListener::bind(network.local())" in compact(tls.read_text()),
+            "private listener must consume typed private network; loopback unchanged")
+    require("accept_reviewed_until(" in compact(tls.read_text())
+            and "peer.ip()!=std::net::IpAddr::V4(reviewed_peer)" in compact((server_manifest.parent / "src/transport.rs").read_text()),
+            "exact peer admitted before TLS dispatch")
 transport = compact((server_manifest.parent / "src/transport.rs").read_text())
 require("TcpListener::bind((Ipv4Addr::LOCALHOST,0))" in transport
         and '#[cfg(feature="provider-openai-host")]pubfnserve_mock_once(' in transport,
@@ -259,6 +274,8 @@ for marker in ("relay_session", "relay_attempt_journal", "relay_mock_backend", "
                "PairingSessionRevocation", "OperatorServeOutcome", "operator_demo",
                "exercise_operator_tls_fixture", "OperatorMockSummary", "demo-pairing-tls",
                "operator_run", "OperatorRunReview", "AuthorizedOperatorRun", "OperatorRunCancellation", "OperatorRunSummary",
+               "private_deployment", "PrivateDeploymentPlan", "PrivateRelayNetwork", "PrivateOperatorRunReview",
+               "AuthorizedPrivateOperatorRun", "private_preflight_cli", "review-private",
                "operator_provisioning", "OperatorProvisioningReview", "ApprovedOperatorProvisioning", "ProvisioningExportError",
                "OperatorProvisioningSummary", "exercise_operator_provisioning_fixture", "demo-provisioning-tls"):
     require(marker not in android_source and marker not in JAVA,
