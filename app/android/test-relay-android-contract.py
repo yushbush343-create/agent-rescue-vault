@@ -112,6 +112,21 @@ if pairing_client.is_file():
             and '#[cfg(feature="relay-pairing-client")]pubusepairing::*;' in client_root,
             "pairing client exclusively optional independent feature")
     client_source = compact(pairing_client.read_text())
+    native_stage = pairing_client.parent / "pairing/native_staging.rs"
+    if native_stage.is_file():
+        native_stage_source = compact(native_stage.read_text())
+        require("SocketAddr::V4(address)" in native_stage_source
+                and "ip==Ipv4Addr::LOCALHOST||private" in native_stage_source
+                and "ip.is_private()" in native_stage_source
+                and "endpoint.server_name()!=ip.to_string()" in native_stage_source,
+                "native pairing scope permits only exact local or private numeric IPv4")
+        require("native_config(&RelayEnrollmentMetadata::parse(metadata)?)?" in native_stage_source
+                and "validate_native_endpoint(self.endpoint())?" in native_stage_source,
+                "native stage validates metadata and repeats validation before code-bearing review")
+        picker_condition = compact(ACCESSIBLE)
+        validation = picker_condition.index("NativePairingStaging::validate_metadata(bytes).is_err()")
+        fingerprint = picker_condition.index("self.pairing_provision=Some(PairingProvisionState::Fingerprint", validation)
+        require(validation < fingerprint, "private scope checked before fingerprint entry")
     require("pubstructReviewedRelayEnrollment(RelayEnrollmentConfig);" in client_source
             and "implRelayPairingReview{fnprepare(" in client_source
             and "self.endpoint.digest()!=expected_endpoint_digest||self.project!=expected_project" in client_source,
