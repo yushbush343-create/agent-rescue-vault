@@ -132,10 +132,10 @@ impl ProviderDispatchBridge {
         bearer: &RelayBearer,
         preview: RelayTextPreview,
     ) -> Result<ProviderDispatchReview<'a, 's>> {
-        deny_bearer_echo(sessions, &preview)?;
         let binding = sessions
             .binding_for(bearer, preview.project_id(), RelayScope::TextApproval)
             .map_err(|_| ProviderBridgeError::SessionDenied)?;
+        deny_bearer_echo(sessions, &preview)?;
         let provider = self.policy.review(&preview)?;
         Ok(ProviderDispatchReview {
             bridge: self,
@@ -222,7 +222,6 @@ impl<'a, 's> ProviderDispatchReview<'a, 's> {
         {
             return Err(ProviderBridgeError::ReviewMismatch);
         }
-        deny_bearer_echo(self.sessions, &self.preview)?;
         let binding = self
             .sessions
             .binding_for(bearer, self.project_id(), RelayScope::TextApproval)
@@ -230,6 +229,7 @@ impl<'a, 's> ProviderDispatchReview<'a, 's> {
         if binding != self.binding {
             return Err(ProviderBridgeError::SessionDenied);
         }
+        deny_bearer_echo(self.sessions, &self.preview)?;
         self.sessions
             .approve_text(
                 bearer,
@@ -258,7 +258,6 @@ impl<'a, 's> ApprovedProviderDispatch<'a, 's> {
         if !confirmation.matches_preview(&review.preview) {
             return Err(ProviderBridgeError::ReviewMismatch);
         }
-        deny_bearer_echo(review.sessions, &review.preview)?;
         let (binding, expires) = review
             .sessions
             .binding_for_with_deadline(bearer, review.project_id(), RelayScope::TextApproval)
@@ -266,6 +265,7 @@ impl<'a, 's> ApprovedProviderDispatch<'a, 's> {
         if binding != review.binding {
             return Err(ProviderBridgeError::SessionDenied);
         }
+        deny_bearer_echo(review.sessions, &review.preview)?;
         let grant = review
             .sessions
             .consume_text(
@@ -339,15 +339,18 @@ pub struct ReadyProviderDispatch<'a, 's> {
     prepared: PreparedProviderDispatch<'a, 's>,
     approved_digest: String,
 }
-impl<'a> ReadyProviderDispatch<'a, '_> {
+impl<'a, 's> ReadyProviderDispatch<'a, 's> {
     /// The caller must independently supply its authorized scoped backend
     /// credential. This method never discovers a key or retries. The journal
     /// owns the fixed adapter invocation and proof from its exact outcome.
+    /// Revocation before its atomic begin boundary denies invocation; after
+    /// begin, revocation cannot retroactively cancel potentially sent work.
     /// Unknown or any error is not permission to retry a spent request.
     pub fn execute(self, credential: OpenAiHostCredential) -> Result<ProviderDispatchObservation> {
-        let (journal, authorization, grant, deadline) = self.into_authorized(credential)?;
+        let (journal, authorization, grant, deadline, sessions) =
+            self.into_authorized(credential)?;
         journal
-            .execute_provider(authorization, grant, deadline)
+            .execute_provider(authorization, grant, deadline, sessions)
             .map_err(|_| ProviderBridgeError::JournalDenied)
     }
     fn into_authorized(
@@ -358,10 +361,12 @@ impl<'a> ReadyProviderDispatch<'a, '_> {
         RelayDispatchAuthorization,
         AuthorizedOpenAiText,
         Instant,
+        &'s RelaySessionRegistry,
     )> {
         let prepared = self.prepared;
-        // The consumed grant cannot be revoked retroactively, but never
-        // begin a held ready request after its original server deadline.
+        // The journal revalidates exact session liveness at irreversible
+        // begin, after current durable state and deadline checks. This
+        // earlier check also denies an expired held request before encoding.
         if Instant::now() >= prepared.expires {
             return Err(ProviderBridgeError::SessionDenied);
         }
@@ -387,6 +392,7 @@ impl<'a> ReadyProviderDispatch<'a, '_> {
             prepared.authorization,
             grant,
             prepared.expires,
+            prepared.sessions,
         ))
     }
     #[cfg(test)]
@@ -395,9 +401,10 @@ impl<'a> ReadyProviderDispatch<'a, '_> {
         credential: OpenAiHostCredential,
         status: crate::provider_openai_host::OpenAiTextStatus,
     ) -> Result<ProviderDispatchObservation> {
-        let (journal, authorization, grant, deadline) = self.into_authorized(credential)?;
+        let (journal, authorization, grant, deadline, sessions) =
+            self.into_authorized(credential)?;
         journal
-            .execute_provider_fixture(authorization, grant, status, deadline)
+            .execute_provider_fixture(authorization, grant, status, deadline, sessions)
             .map_err(|_| ProviderBridgeError::JournalDenied)
     }
 }
@@ -504,6 +511,47 @@ mod dispatch_tests {
         let disk = fs::read_to_string(r.path().join(".relay-attempts.json")).unwrap();
         assert!(
             !disk.contains("synthetic review text") && !disk.contains("fixture-only-not-real-key")
+        );
+    }
+    #[test]
+    fn revocation_after_cost_ack_before_invocation_denies_send() {
+        use crate::{
+            provider_openai_host::{OpenAiHostCredential, OpenAiTextStatus},
+            relay_attempt_journal::RelayAttemptState,
+        };
+        let r = root();
+        let bridge = ProviderDispatchBridge::new(
+            r.path(),
+            ProviderBudgetPolicy::new("fixture", 64, 32, 1, 16).unwrap(),
+        )
+        .unwrap();
+        let sessions = RelaySessionRegistry::new().unwrap();
+        let bearer = sessions
+            .issue("project", RelayScope::TextApproval, Duration::from_secs(60))
+            .unwrap();
+        let review = bridge
+            .prepare(&sessions, &bearer, preview(1, "synthetic text"))
+            .unwrap();
+        let digest = review.provider_digest().to_owned();
+        let relay = review.relay_digest().to_owned();
+        let confirm =
+            RelayTextConfirmation::new(review.project_id(), review.request_id(), &relay).unwrap();
+        let prepared = review
+            .approve(&bearer, &relay, &digest)
+            .unwrap()
+            .reserve(&bearer, confirm)
+            .unwrap();
+        let ready = prepared.acknowledge_paid_request(&digest).unwrap();
+        sessions.revoke(&bearer).unwrap();
+        let credential = OpenAiHostCredential::new("fixture-only-not-real-key".into()).unwrap();
+        assert!(
+            ready
+                .execute_fixture(credential, OpenAiTextStatus::Completed)
+                .is_err()
+        );
+        assert_eq!(
+            RelayAttemptJournal::new(r.path()).list().unwrap()[0].state(),
+            RelayAttemptState::ProviderUncertain
         );
     }
     #[test]
@@ -690,6 +738,17 @@ mod dispatch_tests {
         let echo = other.into_header();
         let raw = echo.as_str().strip_prefix("Bearer ").unwrap();
         assert!(bridge.prepare(&sessions, &bearer, preview(3, raw)).is_err());
+        let invalid_scope = sessions
+            .issue(
+                "other-project",
+                RelayScope::TextApproval,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        assert!(matches!(
+            bridge.prepare(&sessions, &invalid_scope, preview(4, raw)),
+            Err(ProviderBridgeError::SessionDenied)
+        ));
         assert_eq!(fs::read_dir(r.path()).unwrap().count(), 0);
     }
 }
