@@ -811,12 +811,10 @@ fn context_page_ranges(document: &str) -> Vec<std::ops::Range<usize>> {
 // Display potentially deceptive format characters via explicit, reversible
 // notation. Literal marker brackets are themselves escaped, so no text can
 // impersonate a marker. The underlying preview and digest stay unchanged.
-fn safe_context_text(text: &str) -> String {
-    let mut visible = String::new();
-    for ch in text.chars() {
-        let cp = ch as u32;
-        if (ch.is_control() && ch != '\n')
-            || matches!(cp,
+fn context_char_requires_escape(ch: char) -> bool {
+    let cp = ch as u32;
+    (ch.is_control() && ch != '\n')
+        || matches!(cp,
                 0x00ad | 0x034f | 0x0600..=0x0605 | 0x061c | 0x06dd | 0x070f |
                 0x0890..=0x0891 | 0x08e2 | 0x115f..=0x1160 | 0x17b4..=0x17b5 |
                 0x180b..=0x180f | 0x200b..=0x200f | 0x2028..=0x202e |
@@ -824,7 +822,12 @@ fn safe_context_text(text: &str) -> String {
                 0xfeff | 0xffa0 | 0xfff9..=0xfffb | 0x110bd | 0x110cd |
                 0x13430..=0x13455 | 0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a |
                 0xe0001 | 0xe0020..=0xe007f | 0xe0100..=0xe01ef)
-        {
+}
+fn safe_context_text(text: &str) -> String {
+    let mut visible = String::new();
+    for ch in text.chars() {
+        let cp = ch as u32;
+        if context_char_requires_escape(ch) {
             visible.push_str(&format!("⟦U+{cp:04X}⟧"));
         } else {
             visible.push(ch);
@@ -920,17 +923,105 @@ fn safe_auth_ref_label(value: &str) -> String {
 
 #[cfg(feature = "authenticated-git")]
 struct AuthNotePick {
+    owner: String,
+    repo: String,
+    branch: String,
+    commit: String,
     path: String,
     blob: String,
     root_tree: String,
     byte_count: usize,
 }
 #[cfg(feature = "authenticated-git")]
+impl AuthNotePick {
+    fn matches_target(
+        &self,
+        target: Option<&(String, String)>,
+        branch: Option<&(String, String)>,
+    ) -> bool {
+        target.is_some_and(|(owner, repo)| owner == &self.owner && repo == &self.repo)
+            && branch.is_some_and(|(name, tip)| name == &self.branch && tip == &self.commit)
+    }
+    fn matches_review(
+        &self,
+        review: &rescue_core::git_authenticated_transport::AuthenticatedGitNoteReview,
+    ) -> bool {
+        review.owner() == self.owner
+            && review.repo() == self.repo
+            && review.branch() == self.branch
+            && review.commit_id() == self.commit
+            && review.path() == self.path
+            && review.blob_id() == self.blob
+            && review.root_tree_id() == self.root_tree
+            && review.byte_count() == self.byte_count
+    }
+}
+#[cfg(feature = "authenticated-git")]
+struct AuthNoteCoverage {
+    ranges: Vec<std::ops::Range<usize>>,
+    viewed: Vec<bool>,
+}
+#[cfg(feature = "authenticated-git")]
+impl AuthNoteCoverage {
+    // Cap both raw and escaped page lengths. Bounds are UTF-8 byte offsets
+    // into the immutable source, not an alternate normalized document.
+    fn new(body: &str) -> Option<Self> {
+        if body.is_empty() || body.len() > rescue_core::memory_library::MAX_NOTE_BYTES {
+            return None;
+        }
+        let mut ranges = Vec::new();
+        let mut start = 0;
+        let mut emitted = 0;
+        for (offset, ch) in body.char_indices() {
+            let cp = ch as u32;
+            let cost = if context_char_requires_escape(ch) {
+                if cp <= 0xffff {
+                    12
+                } else if cp <= 0xfffff {
+                    13
+                } else {
+                    14
+                }
+            } else {
+                ch.len_utf8()
+            };
+            if offset + ch.len_utf8() - start > 600 || emitted + cost > 1200 {
+                ranges.push(start..offset);
+                start = offset;
+                emitted = 0;
+            }
+            emitted += cost;
+        }
+        ranges.push(start..body.len());
+        let mut viewed = vec![false; ranges.len()];
+        viewed[0] = true;
+        Some(Self { ranges, viewed })
+    }
+    fn visit(&mut self, page: usize, current: usize) -> bool {
+        if page.abs_diff(current) != 1
+            || current >= self.ranges.len()
+            || page >= self.ranges.len()
+            || self.viewed.len() != self.ranges.len()
+            || !self.viewed[current]
+        {
+            return false;
+        }
+        self.viewed[page] = true;
+        true
+    }
+    fn complete(&self, body: &str, page: usize) -> bool {
+        page.checked_add(1) == Some(self.ranges.len())
+            && !self.ranges.is_empty()
+            && self.viewed.len() == self.ranges.len()
+            && self.viewed.iter().all(|v| *v)
+            && Self::new(body).is_some_and(|fresh| fresh.ranges == self.ranges)
+    }
+}
+#[cfg(feature = "authenticated-git")]
 struct AuthNoteReview {
     review: rescue_core::git_authenticated_transport::AuthenticatedGitNoteReview,
     digest: String,
-    ranges: Vec<std::ops::Range<usize>>,
-    viewed: Vec<bool>,
+    coverage: AuthNoteCoverage,
 }
 struct Controller {
     ui: Ui,
@@ -1691,6 +1782,9 @@ impl Controller {
         match &self.auth_branch {
             Some((branch, oid)) => {
                 if let Some(pick) = &self.auth_note_pick {
+                    if !pick.matches_target(self.auth_target.as_ref(), self.auth_branch.as_ref()) {
+                        return None;
+                    }
                     crate::credential_read::ReadScope::note(
                         owner, repo, branch, oid, &pick.path, &pick.blob,
                     )
@@ -1698,7 +1792,10 @@ impl Controller {
                     crate::credential_read::ReadScope::tree(owner, repo, branch, oid)
                 }
             }
-            None => crate::credential_read::ReadScope::refs(owner, repo),
+            None if self.auth_note_pick.is_none() => {
+                crate::credential_read::ReadScope::refs(owner, repo)
+            }
+            None => None,
         }
     }
     fn discard_auth_state(&mut self) -> bool {
@@ -1743,10 +1840,12 @@ impl Controller {
                 self.auth_tree=Some(tree);
                 "Credentialed depth-one selected tree structurally validated at the reviewed commit. Historical observation only; no parent history, account connection, import or sync.".into()
             }
-            (1,Some(Ok(ReadObservation::Note(review)))) if self.auth_target.as_ref().is_some_and(|(owner,repo)|review.owner()==owner&&review.repo()==repo) && self.auth_branch.as_ref().is_some_and(|(branch,oid)|review.branch()==branch&&review.commit_id()==oid) && self.auth_note_pick.as_ref().is_some_and(|pick|review.path()==pick.path&&review.blob_id()==pick.blob&&review.root_tree_id()==pick.root_tree&&review.byte_count()==pick.byte_count)=>{
-                let ranges=context_page_ranges(review.body());let mut viewed=vec![false;ranges.len()];if let Some(first)=viewed.first_mut(){*first=true;}
-                let digest=review.digest().to_owned();self.auth_note_review=Some(AuthNoteReview{review,digest,ranges,viewed});
-                "Exact selected credentialed Markdown bytes retrieved for local ephemeral review only.".into()
+            (1,Some(Ok(ReadObservation::Note(review)))) if self.auth_note_pick.as_ref().is_some_and(|pick|pick.matches_target(self.auth_target.as_ref(),self.auth_branch.as_ref())&&pick.matches_review(&review))=>{
+                if let Some(coverage)=AuthNoteCoverage::new(review.body()){
+                    let digest=review.digest().to_owned();
+                    self.auth_note_review=Some(AuthNoteReview{review,digest,coverage});
+                    "Exact selected credentialed Markdown bytes retrieved for ephemeral review. No private copy has been saved.".into()
+                }else{"Credentialed note review exceeds safe display bounds; content discarded.".into()}
             }
             (1,Some(Err(GitAuthError::Unauthorized)))=>"Credentials rejected or access forbidden. No retry made; enter a fresh reviewed request.".into(),
             (1,Some(Err(GitAuthError::InvalidCredential|GitAuthError::InvalidScope)))=>"Credential or reviewed target was invalid. No account connection established.".into(),
@@ -2649,6 +2748,10 @@ impl Controller {
                     ));
                 }
                 self.auth_note_pick = Some(AuthNotePick {
+                    owner: tree.owner().into(),
+                    repo: tree.repo().into(),
+                    branch: tree.branch().into(),
+                    commit: tree.commit_id().into(),
                     path: row.path().into(),
                     blob: row.object_id().into(),
                     root_tree: tree.snapshot().root_tree_id().into(),
@@ -2665,9 +2768,19 @@ impl Controller {
                     .auth_note_review
                     .as_ref()
                     .ok_or(rescue_core::RescueError::Invalid("note review unavailable"))?;
-                if !r.viewed.iter().all(|v| *v) {
+                if !self.auth_note_pick.as_ref().is_some_and(|pick| {
+                    pick.matches_target(self.auth_target.as_ref(), self.auth_branch.as_ref())
+                        && pick.matches_review(&r.review)
+                }) || r.digest != r.review.digest()
+                {
+                    self.choose_screen(Screen::SyncReadiness);
                     return Err(rescue_core::RescueError::Invalid(
-                        "view every exact note page first",
+                        "credentialed note source changed; content discarded",
+                    ));
+                }
+                if !r.coverage.complete(r.review.body(), self.auth_page) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "view every exact note page and finish on the last page",
                     ));
                 }
                 let r = self.auth_note_review.take().unwrap();
@@ -2694,11 +2807,9 @@ impl Controller {
                     );
                 } else if self.screen == Screen::AuthNoteReview {
                     if let Some(r) = self.auth_note_review.as_mut()
-                        && page < r.ranges.len()
-                        && page.abs_diff(self.auth_page) == 1
+                        && r.coverage.visit(page, self.auth_page)
                     {
                         self.auth_page = page;
-                        r.viewed[page] = true;
                     }
                 } else if self.screen == Screen::AuthTreeResult {
                     self.auth_page = page.min(self.auth_tree.as_ref().map_or(0, |r| {
@@ -5154,17 +5265,31 @@ impl Controller {
                         Screen::AuthNoteReview => {
                             p.text(&self.auth_notice);
                             #[cfg(feature = "authenticated-git")]
-                            if let Some(r) = &self.auth_note_review {
-                                let pages = r.ranges.len().max(1);
+                            if let Some(r) = &self.auth_note_review
+                                && self.auth_note_pick.as_ref().is_some_and(|pick| {
+                                    pick.matches_target(
+                                        self.auth_target.as_ref(),
+                                        self.auth_branch.as_ref(),
+                                    ) && pick.matches_review(&r.review)
+                                })
+                            {
+                                let pages = r.coverage.ranges.len();
                                 p.heading(format!("Review page {} of {pages}", self.auth_page + 1));
-                                p.secondary("Untrusted exact Markdown shown as inert escaped text. Sensitive content remains in this screen's memory only.");
-                                if let Some(range) = r.ranges.get(self.auth_page) {
-                                    p.widgets.push(Widget::Text(
-                                        safe_context_text(&r.review.body()[range.clone()]),
-                                        6,
+                                p.secondary(format!(
+                                    "{} of {pages} pages viewed · review every page",
+                                    r.coverage.viewed.iter().filter(|v| **v).count()
+                                ));
+                                p.secondary("Credentialed historical snapshot only. This may contain sensitive content. Markdown is inert text; uncommon control/format characters are shown using explicit Unicode markers.");
+                                if let Some(range) = r.coverage.ranges.get(self.auth_page)
+                                    && let Some(body) = r.review.body().get(range.clone())
+                                {
+                                    p.secondary(format!(
+                                        "Exact source bytes {}–{} of {}",
+                                        range.start + 1,
+                                        range.end,
+                                        r.review.byte_count()
                                     ));
-                                } else {
-                                    p.text("(Empty note)");
+                                    p.widgets.push(Widget::Text(safe_context_text(body), 6));
                                 }
                                 if self.auth_page > 0 {
                                     p.button(
@@ -5178,7 +5303,9 @@ impl Controller {
                                         Command::AuthRefsPage(self.auth_page + 1),
                                     );
                                 }
-                                if r.viewed.iter().all(|v| *v) {
+                                if r.digest == r.review.digest()
+                                    && r.coverage.complete(r.review.body(), self.auth_page)
+                                {
                                     p.button(
                                         "Acknowledge exact review and discard",
                                         Command::ConfirmAuthenticatedNote,
@@ -10723,6 +10850,48 @@ mod tests {
 
     #[cfg(feature = "authenticated-git")]
     #[test]
+    fn credentialed_note_review_coverage_bounds_escaped_pages_and_rejects_skips() {
+        let body = format!(
+            "first\n{}{}\nlast",
+            "🧪".repeat(151),
+            "\u{202e}\u{034f}".repeat(200)
+        );
+        assert!(AuthNoteCoverage::new("").is_none());
+        assert!(
+            AuthNoteCoverage::new(&"x".repeat(rescue_core::memory_library::MAX_NOTE_BYTES + 1))
+                .is_none()
+        );
+        let mut coverage = AuthNoteCoverage::new(&body).unwrap();
+        assert!(coverage.ranges.len() > 2);
+        assert_eq!(
+            coverage
+                .ranges
+                .iter()
+                .map(|r| &body[r.clone()])
+                .collect::<String>(),
+            body
+        );
+        assert!(
+            coverage
+                .ranges
+                .iter()
+                .all(|r| r.len() <= 600 && safe_context_text(&body[r.clone()]).len() <= 1200)
+        );
+        assert!(!coverage.complete(&body, 0));
+        assert!(!coverage.visit(coverage.ranges.len() - 1, 0));
+        let mut page = 0;
+        for next in 1..coverage.ranges.len() {
+            assert!(coverage.visit(next, page));
+            page = next;
+        }
+        assert!(coverage.complete(&body, page));
+        assert!(!coverage.complete(&body, usize::MAX));
+        coverage.ranges[0].end = 0;
+        assert!(!coverage.complete(&body, page));
+    }
+
+    #[cfg(feature = "authenticated-git")]
+    #[test]
     fn credentialed_note_requires_fresh_exact_scope_and_discards_stale_results() {
         use crate::credential_read::{CredentialReadRegistry, ReadScope};
         let tmp = tempfile::tempdir().unwrap();
@@ -10742,12 +10911,20 @@ mod tests {
         let blob = "b".repeat(40);
         c.auth_branch = Some(("main".into(), tip.clone()));
         c.auth_note_pick = Some(AuthNotePick {
+            owner: "example".into(),
+            repo: "notes".into(),
+            branch: "main".into(),
+            commit: tip.clone(),
             path: "Notes/A.md".into(),
             blob: blob.clone(),
             root_tree: "c".repeat(40),
             byte_count: 123,
         });
         c.choose_screen(Screen::AuthReview);
+        c.auth_branch = Some(("other".into(), tip.clone()));
+        assert!(c.auth_scope().is_none());
+        c.auth_branch = Some(("main".into(), tip.clone()));
+        assert!(c.auth_scope().is_some());
         assert!(format!("{:?}", c.presentation().widgets).contains("Reviewed path"));
         assert!(
             !c.presentation()
