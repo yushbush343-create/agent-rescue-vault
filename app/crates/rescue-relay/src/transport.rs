@@ -400,6 +400,22 @@ pub(crate) fn accept_loopback_until(
     deadline: Instant,
     cancelled: impl Fn() -> bool,
 ) -> Result<Option<TcpStream>, RelayTransportError> {
+    accept_reviewed_until(listener, local, Ipv4Addr::LOCALHOST, deadline, cancelled)
+}
+
+/// Exact local address and IPv4 peer admission before TLS or HTTP. A caller
+/// must supply the independently reviewed listener scope; no DNS/proxy or
+/// forwarding-header substitution. Source IP is not user authentication.
+pub(crate) fn accept_reviewed_until(
+    listener: &TcpListener,
+    local: SocketAddr,
+    reviewed_peer: Ipv4Addr,
+    deadline: Instant,
+    cancelled: impl Fn() -> bool,
+) -> Result<Option<TcpStream>, RelayTransportError> {
+    if listener.local_addr().map_err(io_error)? != local {
+        return Err(RelayTransportError::Transport);
+    }
     let (stream, peer) = loop {
         if cancelled() {
             return Err(RelayTransportError::Deadline);
@@ -418,12 +434,19 @@ pub(crate) fn accept_loopback_until(
             Err(e) => return Err(io_error(e)),
         }
     };
-    stream.set_nonblocking(false).map_err(io_error)?;
-    if peer.ip() != std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
+    // Check exact admission before switching socket mode or constructing TLS.
+    // Dropping a rejected socket emits no application or TLS response.
+    if peer.ip() != std::net::IpAddr::V4(reviewed_peer)
+        || stream.peer_addr().map_err(io_error)? != peer
         || stream.local_addr().map_err(io_error)? != local
     {
         return Ok(None);
     }
+    // Cancellation winning after accept must not proceed to handshake.
+    if cancelled() || remaining(deadline).is_err() {
+        return Err(RelayTransportError::Deadline);
+    }
+    stream.set_nonblocking(false).map_err(io_error)?;
     Ok(Some(stream))
 }
 /// Local-only fixture. Binding is fixed and cannot be configured to a
@@ -488,5 +511,66 @@ impl LoopbackRelay {
         let _ = stream.shutdown(Shutdown::Both);
         result?;
         Ok(outcome)
+    }
+}
+
+#[cfg(test)]
+mod reviewed_admission_tests {
+    use super::*;
+
+    #[test]
+    fn exact_local_and_peer_admit_only_matching_loopback_connection() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let local = listener.local_addr().unwrap();
+        let mut wrong_local = local;
+        wrong_local.set_port(if local.port() == 65535 {
+            65534
+        } else {
+            local.port() + 1
+        });
+        assert!(matches!(
+            accept_reviewed_until(
+                &listener,
+                wrong_local,
+                Ipv4Addr::LOCALHOST,
+                Instant::now() + IO_DEADLINE,
+                || false
+            ),
+            Err(RelayTransportError::Transport)
+        ));
+        let client = TcpStream::connect(local).unwrap();
+        let admitted = accept_reviewed_until(
+            &listener,
+            local,
+            Ipv4Addr::LOCALHOST,
+            Instant::now() + IO_DEADLINE,
+            || false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(admitted.peer_addr().unwrap(), client.local_addr().unwrap());
+        assert_eq!(admitted.local_addr().unwrap(), local);
+
+        let client = TcpStream::connect(local).unwrap();
+        assert!(
+            accept_reviewed_until(
+                &listener,
+                local,
+                Ipv4Addr::new(127, 0, 0, 2),
+                Instant::now() + IO_DEADLINE,
+                || false
+            )
+            .unwrap()
+            .is_none()
+        );
+        client.set_read_timeout(Some(IO_DEADLINE)).unwrap();
+        let mut client = client;
+        let mut byte = [0];
+        match client.read(&mut byte) {
+            Ok(0) => (),
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => (),
+            other => panic!("unexpected bytes after denied admission: {other:?}"),
+        }
     }
 }
