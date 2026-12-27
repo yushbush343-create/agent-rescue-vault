@@ -32,6 +32,9 @@ HOST_MARKERS = (
     b"relay_pairing.rs", b"RelayPairingRegistry", b"PairingCancellation",
     b"OperatorTlsRelay", b"operator_tls", b"relay_enrollment_journal",
     b"RelayEnrollmentJournal", b".relay-enrollments",
+    b"RelaySessionRevocationHandle", b"agent-rescue/relay-pairing-code/v1",
+    b"PairingSessionRevocation", b"OperatorServeOutcome", b"operator_demo",
+    b"exercise_operator_tls_fixture", b"OperatorMockSummary", b"demo-pairing-tls",
     b"ProviderDispatchBridge", b"ProviderDispatchReview", b"PreparedProviderDispatch",
     b"ApprovedProviderDispatch", b"ProviderBudgetPolicy",
     b"Agent Rescue Loopback Test", b"Agent Rescue Test Root",
@@ -44,7 +47,7 @@ HOST_MARKERS = (
 # build. Current preview APKs never enable this option.
 CLIENT_MARKERS = (
     b"relay_https_client", b"RelayClientBearer", b"ApprovedRelayEndpoint",
-    b"agent-rescue/relay-https-endpoint/v1", b"/v1/relay", b"/v1/pair", b"relay_pairing_protocol", b"relay-pairing", b"relay_https_client::RelayPairingReview",
+    b"agent-rescue/relay-https-endpoint/v1", b"/v1/relay", b"/v1/pair", b"relay_pairing_protocol", b"relay-pairing", b"relay_https_client::RelayPairingReview", b"agent-rescue/pair-consent/v1",
 )
 FIXTURE_DIRS = (
     Path(__file__).resolve().parent.parent / "crates/rescue-relay/tests/fixtures/tls",
