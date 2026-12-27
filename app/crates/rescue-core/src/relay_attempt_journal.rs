@@ -4,6 +4,9 @@
 //! finalization accepts only sealed local mock proof. Provider reservations
 //! persist keyed opaque tags; terminal provider proof is minted only inside
 //! the exact consuming adapter invocation, never from a caller supplied outcome.
+//! The issuing session registry atomically revalidates and spends invocation
+//! authority after durable reservation checks; later revocation cannot undo
+//! an invocation already admitted.
 //! The trusted private root and MAC cannot prevent a hostile same-UID actor
 //! rolling back/deleting both files.
 use crate::{
@@ -14,7 +17,7 @@ use crate::{
     },
     relay_mock_backend::RelayMockCompletion,
     relay_protocol::{RelayMockTextStatus, catalog_review_digest},
-    relay_session::{ConsumedRelayGrant, RelayScope},
+    relay_session::{ConsumedRelayGrant, RelayScope, RelaySessionRegistry},
 };
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -566,7 +569,7 @@ impl RelayAttemptJournal {
             provider_digest: Some(provider_digest.to_owned()),
         })
     }
-    /// Recheck exact write-ahead Uncertain state before local mock work.
+    /// Recheck exact write-ahead uncertainty before mock or provider work.
     /// This read-only check does not create or repair a lost journal/lock.
     pub(crate) fn check_reserved(&self, authorization: &RelayDispatchAuthorization) -> Result<()> {
         let identity = &authorization.identity;
@@ -624,8 +627,9 @@ impl RelayAttemptJournal {
         auth: RelayDispatchAuthorization,
         grant: AuthorizedOpenAiText,
         deadline: std::time::Instant,
+        sessions: &RelaySessionRegistry,
     ) -> Result<ProviderDispatchObservation> {
-        self.execute_provider_with(auth, grant, deadline, execute_openai_text)
+        self.execute_provider_with(auth, grant, deadline, sessions, execute_openai_text)
     }
 
     #[cfg(test)]
@@ -635,8 +639,9 @@ impl RelayAttemptJournal {
         grant: AuthorizedOpenAiText,
         status: OpenAiTextStatus,
         deadline: std::time::Instant,
+        sessions: &RelaySessionRegistry,
     ) -> Result<ProviderDispatchObservation> {
-        self.execute_provider_with(auth, grant, deadline, |grant| {
+        self.execute_provider_with(auth, grant, deadline, sessions, |grant| {
             crate::provider_openai_host::execute_openai_text_fixture(grant, status)
         })
     }
@@ -648,6 +653,7 @@ impl RelayAttemptJournal {
         auth: RelayDispatchAuthorization,
         grant: AuthorizedOpenAiText,
         deadline: std::time::Instant,
+        sessions: &RelaySessionRegistry,
         invoke: impl FnOnce(
             AuthorizedOpenAiText,
         ) -> std::result::Result<OpenAiTextOutcome, OpenAiResponseError>,
@@ -661,6 +667,17 @@ impl RelayAttemptJournal {
         // The reservation check may wait on another process's lock. The
         // retained operator deadline must still be valid immediately before
         // the irreversible adapter invocation.
+        if std::time::Instant::now() >= deadline {
+            return Err(invalid());
+        }
+        // Revalidate only the sealed consumed grant against its issuing
+        // registry. The mutex transition is the one-shot invocation boundary;
+        // revocation before it denies dispatch, afterwards cannot undo it.
+        sessions
+            .begin_provider_invocation(&auth.grant)
+            .map_err(|_| invalid())?;
+        // Registry access may also wait. Never invoke after the retained
+        // operator deadline, even if the one-shot boundary was already spent.
         if std::time::Instant::now() >= deadline {
             return Err(invalid());
         }
@@ -1345,7 +1362,7 @@ mod grant_tests {
 #[cfg(all(test, unix))]
 mod provider_tests {
     use super::*;
-    use crate::relay_session::RelaySessionRegistry;
+    use crate::relay_session::{RelayBearer, RelaySessionRegistry};
     use std::time::Duration;
     fn private_temp() -> tempfile::TempDir {
         use std::os::unix::fs::PermissionsExt;
@@ -1355,6 +1372,9 @@ mod provider_tests {
     }
     fn grant(id: &str) -> ConsumedRelayGrant {
         let registry = RelaySessionRegistry::new().unwrap();
+        grant_from(&registry, id).0
+    }
+    fn grant_from(registry: &RelaySessionRegistry, id: &str) -> (ConsumedRelayGrant, RelayBearer) {
         let bearer = registry
             .issue(
                 "private-project-label",
@@ -1366,9 +1386,10 @@ mod provider_tests {
         registry
             .approve_text(&bearer, "private-project-label", id, &digest)
             .unwrap();
-        registry
+        let grant = registry
             .consume_text(&bearer, "private-project-label", id, &digest)
-            .unwrap()
+            .unwrap();
+        (grant, bearer)
     }
     fn fresh_deadline() -> std::time::Instant {
         std::time::Instant::now() + Duration::from_secs(60)
@@ -1386,6 +1407,7 @@ mod provider_tests {
     }
     #[test]
     fn fixed_adapter_fixture_seals_only_exact_consumed_invocation() {
+        let registry = RelaySessionRegistry::new().unwrap();
         let dir = private_temp();
         let journal = RelayAttemptJournal::new(dir.path());
         for (i, status, state) in [
@@ -1413,9 +1435,11 @@ mod provider_tests {
             let id = format!("{i:032x}");
             let grant_auth = authorized("private synthetic prompt");
             let digest = grant_auth.review_digest().to_owned();
-            let auth = journal.reserve_provider(grant(&id), &digest).unwrap();
+            let auth = journal
+                .reserve_provider(grant_from(&registry, &id).0, &digest)
+                .unwrap();
             let result = journal
-                .execute_provider_fixture(auth, grant_auth, status, fresh_deadline())
+                .execute_provider_fixture(auth, grant_auth, status, fresh_deadline(), &registry)
                 .unwrap();
             assert_eq!(result.state(), state);
             assert_eq!(result.attempt().state(), state);
@@ -1442,12 +1466,13 @@ mod provider_tests {
     }
     #[test]
     fn wrong_review_root_and_pre_dispatch_tampering_never_invoke_adapter() {
+        let registry = RelaySessionRegistry::new().unwrap();
         let dir = private_temp();
         let other = private_temp();
         let journal = RelayAttemptJournal::new(dir.path());
         let digest = authorized("exact fixture").review_digest().to_owned();
         let a = journal
-            .reserve_provider(grant(&"1".repeat(32)), &digest)
+            .reserve_provider(grant_from(&registry, &"1".repeat(32)).0, &digest)
             .unwrap();
         assert!(
             journal
@@ -1455,12 +1480,13 @@ mod provider_tests {
                     a,
                     authorized("changed fixture"),
                     fresh_deadline(),
+                    &registry,
                     |_| panic!("wrong digest dispatched")
                 )
                 .is_err()
         );
         let b = journal
-            .reserve_provider(grant(&"2".repeat(32)), &digest)
+            .reserve_provider(grant_from(&registry, &"2".repeat(32)).0, &digest)
             .unwrap();
         assert!(
             RelayAttemptJournal::new(other.path())
@@ -1468,13 +1494,14 @@ mod provider_tests {
                     b,
                     authorized("exact fixture"),
                     fresh_deadline(),
+                    &registry,
                     |_| panic!("wrong root dispatched")
                 )
                 .is_err()
         );
         assert_eq!(journal.summary().unwrap().provider_uncertain_count(), 2);
         let c = journal
-            .reserve_provider(grant(&"3".repeat(32)), &digest)
+            .reserve_provider(grant_from(&registry, &"3".repeat(32)).0, &digest)
             .unwrap();
         fs::write(dir.path().join(FILE_NAME), b"tampered").unwrap();
         assert!(
@@ -1483,6 +1510,7 @@ mod provider_tests {
                     c,
                     authorized("exact fixture"),
                     fresh_deadline(),
+                    &registry,
                     |_| panic!("corrupt journal dispatched")
                 )
                 .is_err()
@@ -1491,15 +1519,18 @@ mod provider_tests {
     }
     #[test]
     fn expired_retained_deadline_after_journal_gate_never_dispatches() {
+        let registry = RelaySessionRegistry::new().unwrap();
         let dir = private_temp();
         let journal = RelayAttemptJournal::new(dir.path());
         let g = authorized("exact fixture");
         let digest = g.review_digest().to_owned();
         let id = "1".repeat(32);
-        let a = journal.reserve_provider(grant(&id), &digest).unwrap();
+        let a = journal
+            .reserve_provider(grant_from(&registry, &id).0, &digest)
+            .unwrap();
         assert!(
             journal
-                .execute_provider_with(a, g, std::time::Instant::now(), |_| panic!(
+                .execute_provider_with(a, g, std::time::Instant::now(), &registry, |_| panic!(
                     "expired grant dispatched"
                 ))
                 .is_err()
@@ -1510,14 +1541,17 @@ mod provider_tests {
 
     #[test]
     fn corruption_during_dispatch_refuses_observation_and_replay() {
+        let registry = RelaySessionRegistry::new().unwrap();
         let dir = private_temp();
         let journal = RelayAttemptJournal::new(dir.path());
         let id = "1".repeat(32);
         let g = authorized("exact fixture");
         let digest = g.review_digest().to_owned();
-        let a = journal.reserve_provider(grant(&id), &digest).unwrap();
+        let a = journal
+            .reserve_provider(grant_from(&registry, &id).0, &digest)
+            .unwrap();
         let mut calls = 0;
-        let result = journal.execute_provider_with(a, g, fresh_deadline(), |g| {
+        let result = journal.execute_provider_with(a, g, fresh_deadline(), &registry, |g| {
             calls += 1;
             let outcome = crate::provider_openai_host::execute_openai_text_fixture(
                 g,
@@ -1537,14 +1571,17 @@ mod provider_tests {
     }
     #[test]
     fn interrupted_after_adapter_return_never_reconstructs_dispatch_authority() {
+        let registry = RelaySessionRegistry::new().unwrap();
         let dir = private_temp();
         let journal = RelayAttemptJournal::new(dir.path());
         let id = "1".repeat(32);
         let g = authorized("exact fixture");
         let digest = g.review_digest().to_owned();
-        let a = journal.reserve_provider(grant(&id), &digest).unwrap();
+        let a = journal
+            .reserve_provider(grant_from(&registry, &id).0, &digest)
+            .unwrap();
         let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = journal.execute_provider_with(a, g, fresh_deadline(), |g| {
+            let _ = journal.execute_provider_with(a, g, fresh_deadline(), &registry, |g| {
                 let result = crate::provider_openai_host::execute_openai_text_fixture(
                     g,
                     OpenAiTextStatus::Completed,
@@ -1563,6 +1600,7 @@ mod provider_tests {
 
     #[test]
     fn concurrent_distinct_adapter_outcomes_are_root_bound_and_not_lost() {
+        let registry = RelaySessionRegistry::new().unwrap();
         let dir = private_temp();
         let journal = RelayAttemptJournal::new(dir.path());
         let digest = authorized("same fixture").review_digest().to_owned();
@@ -1570,9 +1608,10 @@ mod provider_tests {
             let jobs = (1..=8)
                 .map(|i| {
                     let auth = journal
-                        .reserve_provider(grant(&format!("{i:032x}")), &digest)
+                        .reserve_provider(grant_from(&registry, &format!("{i:032x}")).0, &digest)
                         .unwrap();
                     let journal = &journal;
+                    let registry = &registry;
                     scope.spawn(move || {
                         journal
                             .execute_provider_fixture(
@@ -1580,6 +1619,7 @@ mod provider_tests {
                                 authorized("same fixture"),
                                 OpenAiTextStatus::Completed,
                                 fresh_deadline(),
+                                registry,
                             )
                             .unwrap()
                             .state()
@@ -1595,6 +1635,166 @@ mod provider_tests {
         assert_eq!(counts.provider_observed_count(), 8);
         assert_eq!(counts.total_count(), 8);
     }
+    #[test]
+    fn revoked_or_foreign_registry_after_reservation_never_invokes_adapter() {
+        let dir = private_temp();
+        let journal = RelayAttemptJournal::new(dir.path());
+        let registry = RelaySessionRegistry::new().unwrap();
+        let foreign = RelaySessionRegistry::new().unwrap();
+        let digest = authorized("exact fixture").review_digest().to_owned();
+        let id1 = "1".repeat(32);
+        let id2 = "2".repeat(32);
+        let (g, bearer) = grant_from(&registry, &id1);
+        let a = journal.reserve_provider(g, &digest).unwrap();
+        registry.revoke(&bearer).unwrap();
+        assert!(
+            journal
+                .execute_provider_with(
+                    a,
+                    authorized("exact fixture"),
+                    fresh_deadline(),
+                    &registry,
+                    |_| panic!("revoked grant dispatched")
+                )
+                .is_err()
+        );
+        let (g, _) = grant_from(&registry, &id2);
+        let b = journal.reserve_provider(g, &digest).unwrap();
+        // Foreign registry has its own consumed exact same request, scope and digest.
+        let (_foreign_grant, _foreign_bearer) = grant_from(&foreign, &id2);
+        assert!(
+            journal
+                .execute_provider_with(
+                    b,
+                    authorized("exact fixture"),
+                    fresh_deadline(),
+                    &foreign,
+                    |_| panic!("foreign registry dispatched")
+                )
+                .is_err()
+        );
+        let summary = journal.summary().unwrap();
+        assert_eq!(summary.provider_uncertain_count(), 2);
+        assert_eq!(summary.provider_observed_count(), 0);
+        assert!(journal.reserve_provider(grant(&id1), &digest).is_err());
+        assert!(journal.reserve_provider(grant(&id2), &digest).is_err());
+    }
+    #[test]
+    fn revocation_while_durable_gate_waits_never_invokes_adapter() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        };
+        let dir = private_temp();
+        let journal = RelayAttemptJournal::new(dir.path());
+        let registry = RelaySessionRegistry::new().unwrap();
+        let id = "3".repeat(32);
+        let g = authorized("exact fixture");
+        let digest = g.review_digest().to_owned();
+        let (session_grant, bearer) = grant_from(&registry, &id);
+        let auth = journal.reserve_provider(session_grant, &digest).unwrap();
+        let lock = open_existing(dir.path(), LOCK, true).unwrap().unwrap();
+        FileExt::lock_exclusive(&lock).unwrap();
+        let calls = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let (started, wait) = mpsc::channel();
+            let (done, finished) = mpsc::channel();
+            let journal = &journal;
+            let registry = &registry;
+            let calls = &calls;
+            let job = scope.spawn(move || {
+                started.send(()).unwrap();
+                let result =
+                    journal.execute_provider_with(auth, g, fresh_deadline(), registry, |g| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        crate::provider_openai_host::execute_openai_text_fixture(
+                            g,
+                            OpenAiTextStatus::Completed,
+                        )
+                    });
+                done.send(result.is_err()).unwrap();
+            });
+            wait.recv().unwrap();
+            let blocked = finished.recv_timeout(Duration::from_millis(50)).is_err();
+            let revoked = registry.revoke(&bearer).is_ok();
+            drop(lock);
+            let result = finished.recv_timeout(Duration::from_secs(5));
+            job.join().unwrap();
+            assert!(blocked && revoked && result == Ok(true));
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let summary = RelayAttemptJournal::new(dir.path()).summary().unwrap();
+        assert_eq!(summary.provider_uncertain_count(), 1);
+        assert_eq!(summary.provider_observed_count(), 0);
+        assert!(journal.reserve_provider(grant(&id), &digest).is_err());
+    }
+
+    #[test]
+    fn provider_observation_disk_schema_is_metadata_only_and_bearer_free() {
+        let dir = private_temp();
+        let journal = RelayAttemptJournal::new(dir.path());
+        let registry = RelaySessionRegistry::new().unwrap();
+        let id = "4".repeat(32);
+        let g = authorized("private schema fixture");
+        let digest = g.review_digest().to_owned();
+        let (session_grant, bearer) = grant_from(&registry, &id);
+        let auth = journal.reserve_provider(session_grant, &digest).unwrap();
+        let observed = journal
+            .execute_provider_fixture(
+                auth,
+                g,
+                OpenAiTextStatus::Completed,
+                fresh_deadline(),
+                &registry,
+            )
+            .unwrap();
+        assert_eq!(
+            observed.state(),
+            RelayAttemptState::ProviderObservedCompleted
+        );
+        let text = fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        assert!(!bearer.contains_presented_value(&text));
+        for forbidden in [
+            id.as_str(),
+            digest.as_str(),
+            &"a".repeat(64),
+            "private schema fixture",
+            "fixture-model",
+            "fixture-only-not-real-key",
+            "synthetic private response",
+            "private-project-label",
+        ] {
+            assert!(!text.contains(forbidden));
+        }
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let keys = |value: &serde_json::Value| {
+            value
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let exact = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(keys(&json), exact(&["version", "attempts", "mac"]));
+        let row = &json["attempts"][0];
+        assert_eq!(keys(row), exact(&["sequence", "binding", "state"]));
+        let binding = &row["binding"];
+        assert_eq!(
+            keys(binding),
+            exact(&["request_id", "review_digest", "operation"])
+        );
+        assert!(hex(binding["request_id"].as_str().unwrap(), 32));
+        assert!(hex(binding["review_digest"].as_str().unwrap(), 64));
+        assert_eq!(binding["operation"], "provider_text");
+        assert_eq!(row["state"], "provider_observed_completed");
+    }
+
     #[test]
     fn provider_crash_restart_cross_mode_replay_and_private_binding() {
         let dir = private_temp();
