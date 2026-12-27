@@ -21,12 +21,18 @@ HOST_MARKERS = (
     b".relay-attempts.json", b".relay-attempts-key", b".relay-attempts.lock",
     b"agent-rescue/relay-session-bearer/v1", b"agent-rescue/relay-attempt-journal/v1",
     b"agent-rescue/relay-retained-preview-binding/v1", b"/v1/relay", b"LoopbackRelay", b"serve_mock_once",
-    b"MockRelayBackend", b"approve_retained_text",
+    b"MockRelayBackend", b"approve_retained_text", b"RelayBearerHeader", b"RelaySessionBinding",
+    b"HttpRelayRequest", b"RelayTransportError", b"loopback relay transport failure",
+    b"loopback relay deadline exceeded", b"invalid bounded relay response",
+    b"usage: rescue-relay demo", b"Mock-only local demo", b"Durable mock attempts verified:",
 )
 KEY_SHAPES = (
     re.compile(rb"(?<![A-Za-z0-9_-])sk[-_](?:(?:proj|svcacct|ant|or)-[A-Za-z0-9_-]{16,}|[A-Za-z0-9]{32,})", re.I),
     re.compile(rb"(?<![A-Za-z0-9_-])AIza[A-Za-z0-9_-]{35}"),
     re.compile(rb"(?<![A-Za-z0-9_-])(?:gh[pousr]_|github_pat_|glpat-|xox[abprs]-|xapp-)[A-Za-z0-9_-]{20,}", re.I),
+    # Relay authority is an exact bearer header with 64 lowercase hex chars.
+    # Do not reject generic headers, standalone digests or Git networking.
+    re.compile(rb"(?<![A-Za-z0-9_])Bearer [0-9a-f]{64}(?![0-9A-Fa-f])"),
 )
 
 
@@ -36,7 +42,7 @@ def violation(payload):
         if marker.lower() in lower or marker.decode("ascii").lower().encode("utf-16-le") in lower:
             return "host provider/relay route or authority marker"
     if any(pattern.search(payload) for pattern in KEY_SHAPES):
-        return "known provider key shape"
+        return "known provider/relay key shape"
     return None
 
 
@@ -61,6 +67,11 @@ def self_test():
         (b"Backend relay readiness", False),
         (b"Local relay scope rehearsal", False),
         (b"Fixed synthetic scope review; no server contact or credential", False),
+        (b"Host mock relay tested (not this device or live server)", False),
+        (b"Authorization: Basic synthetic-test", False),
+        (b"Bearer ", False),
+        (b"review digest: " + b"a" * 64, False),
+        (b"Authorization: Bearer " + b"a" * 64 + b"\x00", True),
         (b"relay_protocol project_id request_id review_digest status mock_usage", False),
         (b"Relay session not established; no network or token entry", False),
         (b"short sk-test-only label", False),
@@ -91,7 +102,10 @@ def self_test():
         for sample in (b"sk-" + b"X" * 40, b".provider-usage.json", b".relay-attempts-key",
                        b"agent-rescue/relay-session-bearer/v1", b"agent-rescue/relay-attempt-journal/v1",
     b"agent-rescue/relay-retained-preview-binding/v1", b"/v1/relay", b"LoopbackRelay", b"serve_mock_once",
-    b"MockRelayBackend", b"approve_retained_text", b""):
+    b"MockRelayBackend", b"approve_retained_text", b"RelayBearerHeader", b"RelaySessionBinding",
+    b"HttpRelayRequest", b"RelayTransportError", b"loopback relay transport failure",
+    b"loopback relay deadline exceeded", b"invalid bounded relay response",
+    b"usage: rescue-relay demo", b"Mock-only local demo", b"Durable mock attempts verified:", b""):
             path.write_bytes(sample)
             try:
                 check_file(path)

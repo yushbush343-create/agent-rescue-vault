@@ -3,6 +3,7 @@
 from pathlib import Path
 import re
 import tomllib
+from itertools import permutations
 
 HERE = Path(__file__).resolve().parent
 APP = HERE.parent
@@ -72,35 +73,52 @@ for module in ("relay_session", "relay_attempt_journal", "relay_mock_backend"):
 
 server_manifest = APP / "crates/rescue-relay/Cargo.toml"
 member = "crates/rescue-relay" in WORKSPACE["workspace"]["members"]
-require(member == server_manifest.is_file(), "relay server workspace package consistency")
-if server_manifest.is_file():
-    server = tomllib.loads(server_manifest.read_text())
-    require(server["package"]["name"] == "rescue-relay", "separate host server package identity")
-    server_features = server.get("features", {})
-    if host_feature in server_features:
-        require(set(server_features[host_feature]) == {
-            "dep:rescue-core", "rescue-core/provider-openai-host", "dep:zeroize",
-        }, "server auth route explicitly opt-in through host feature")
-        require(host_feature not in server_features.get("default", []), "server auth transport not default")
-        require("rescue-core" not in server.get("dependencies", {})
-                and "zeroize" not in server.get("dependencies", {}),
-                "server host auth dependencies not unconditional")
-        found = {}
-        for cfg, target in server.get("target", {}).items():
-            deps = target.get("dependencies", {})
-            for dep in ("rescue-core", "zeroize"):
-                if dep in deps:
-                    require(compact(cfg).startswith("cfg(any(")
-                            and set(re.findall(r'target_os\s*=\s*"([^"]+)"', cfg))
-                                == {"linux", "windows", "macos"}
-                            and isinstance(deps[dep], dict) and deps[dep].get("optional") is True,
-                            "server auth dependency optional and desktop-only")
-                    found[dep] = True
-        require(set(found) == {"rescue-core", "zeroize"}, "both server auth dependencies desktop-bound")
-    else:
-        require(host_feature not in server_features, "standalone server lacks auth route before integration")
+require(member and server_manifest.is_file(), "relay server workspace package present")
+server = tomllib.loads(server_manifest.read_text())
+require(server["package"]["name"] == "rescue-relay", "separate host server package identity")
+server_features = server.get("features", {})
+demo = server_manifest.parent / "src/demo.rs"
+server_main = server_manifest.parent / "src/main.rs"
+require(demo.is_file() == server_main.is_file(), "demo module/executable consistency")
+expected_edges = {"dep:rescue-core", "rescue-core/provider-openai-host", "dep:zeroize"}
+expected_deps = {"rescue-core", "zeroize"}
+if demo.is_file():
+    expected_edges.add("dep:tempfile")
+    expected_deps.add("tempfile")
+    demo_main = compact(server_main.read_text()).replace(",)", ")")
+    demo_cfg = '#[cfg(all(feature="provider-openai-host",any(target_os="linux",target_os="macos")))]'
+    require(demo_cfg + "moddemo;" in demo_main and demo_main.count(demo_cfg) >= 2,
+            "host demo module and execution gated to opted-in Unix desktop")
 else:
-    require(not member, "no server dependency or package before host integration")
+    require(not demo.is_file(), "standalone baseline before host demo integration")
+require(set(server_features.get(host_feature, [])) == expected_edges,
+        "server auth and optional demo route explicitly opt-in through host feature")
+require(host_feature not in server_features.get("default", []), "server auth transport not default")
+require(not expected_deps.intersection(server.get("dependencies", {})),
+        "server host auth/demo dependencies not unconditional")
+found = {}
+for cfg, target in server.get("target", {}).items():
+    deps = target.get("dependencies", {})
+    for dep in expected_deps:
+        if dep in deps:
+            require(compact(cfg).startswith("cfg(any(")
+                    and set(re.findall(r'target_os\s*=\s*"([^"]+)"', cfg))
+                        == {"linux", "windows", "macos"}
+                    and isinstance(deps[dep], dict) and deps[dep].get("optional") is True,
+                    "server auth/demo dependency optional and desktop-only")
+            found[dep] = True
+require(set(found) == expected_deps, "all server auth/demo dependencies desktop-bound")
+server_lib = compact((server_manifest.parent / "src/lib.rs").read_text()).replace(",)", ")")
+transport_cfg = '#[cfg(any(target_os="linux",target_os="macos",target_os="windows"))]'
+require(transport_cfg + "modtransport;" in server_lib and transport_cfg + "pubusetransport::*;" in server_lib,
+        "actual local TCP module and exports desktop-only")
+transport = compact((server_manifest.parent / "src/transport.rs").read_text())
+require("TcpListener::bind((Ipv4Addr::LOCALHOST,0))" in transport
+        and '#[cfg(feature="provider-openai-host")]pubfnserve_mock_once(' in transport,
+        "host local TCP and authenticated mock router gated")
+require("RelayBearer::from_header(value)" in transport
+        and '#[cfg(feature="provider-openai-host")]ifname.eq_ignore_ascii_case("authorization")' in transport,
+        "host bearer parse path remains behind feature")
 
 # A pure relay_protocol module may be linked as bounded wire metadata. Do
 # not reject generic words such as relay/session/readiness or pure fields.
@@ -109,11 +127,17 @@ for marker in ("relay_session", "relay_attempt_journal", "relay_mock_backend", "
                ".relay-attempts.json", ".relay-attempts-key", ".relay-attempts.lock",
                "agent-rescue/relay-session-bearer/v1", "agent-rescue/relay-attempt-journal/v1",
                "agent-rescue/relay-retained-preview-binding/v1", "/v1/relay", "LoopbackRelay", "serve_mock_once",
-               "MockRelayBackend", "approve_retained_text"):
+               "MockRelayBackend", "approve_retained_text", "RelayBearerHeader", "RelaySessionBinding",
+               "HttpRelayRequest", "RelayTransportError", "loopback relay transport failure",
+               "loopback relay deadline exceeded", "invalid bounded relay response", "usage: rescue-relay demo",
+               "Mock-only local demo", "Durable mock attempts verified:"):
     require(marker not in android_source and marker not in JAVA,
             "Android has no host relay module/authority/filename route")
 require("nativeBeginRelay" not in JAVA and "nativeRelayResult" not in JAVA,
         "no relay execution JNI")
+require("TcpListener" not in android_source and "TcpListener::bind" not in android_source
+        and "ServerSocket" not in JAVA and "ServerSocketChannel" not in JAVA,
+        "no Android local TCP listener implementation")
 layout = compact(LAYOUT)
 require('case"Backendrelayreadiness":' in layout, "backend readiness secure root title")
 require('backendRelayReadinessScreen(screen)||localRelayScopeRehearsalScreen(screen)||"Providerreadiness".equals(screen)' in layout,
@@ -155,6 +179,14 @@ if '"Local relay scope rehearsal"' in ACCESSIBLE:
                 native + " discards local rehearsal before provider redraw")
 else:
     require("RelayScopeRehearsal" not in ACCESSIBLE, "standalone controller lacks partial rehearsal title")
+for title, following in (("BackendRelayReadiness", "RelayScopeRehearsal"),
+                         ("RelayScopeRehearsal", "ProviderProfileKind")):
+    # Match the renderer arm, not Back/title or lifecycle variants.
+    start = ACCESSIBLE.index("Screen::" + title + " => {")
+    end = ACCESSIBLE.index("Screen::" + following + " => {", start)
+    body = compact(ACCESSIBLE[start:end])
+    require(not any(marker in body for marker in ("p.input(", "p.context_input(", "Widget::Input", "Widget::CredentialFields")),
+            title + " actual offline renderer has no input or credential widget")
 require("apk_provider_host_verify_feature_tree" in BUILD and "apk_android_verify_jni_inventory" in BUILD
         and "check-provider-apk-payload.py" in BUILD, "packaging invokes graph, symbol and payload exclusion")
 print(f"Relay Android source contract: {checked} cases passed")

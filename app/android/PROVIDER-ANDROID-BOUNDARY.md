@@ -210,3 +210,43 @@ background/rotate and Back; verify protected screen capture/autofill,
 no input field or stale mounted action, no retained authorized scope,
 and safe redraw. The fixed synthetic review must never imply a live
 server, provider request, usage, session, or deployed authentication.
+
+## QA32 wave 3: final host demo/transport exclusion audit
+
+No Android screen, input field, credential, JNI or network route was
+added. Backend relay readiness and Local relay scope rehearsal retain
+their existing protected, read-only transient policies. An informative
+statement that a host mock was tested is allowed; it is not device or
+live-server evidence. The source contract now checks both actual Rust
+renderer arms contain no input or credential widget and keeps the
+existing stale Back/resume/configuration checks.
+
+The separate host package's actual TCP transport module and exports must
+stay behind the desktop-only target cfg. Its authenticated mock handler
+and strict bearer parse path remain behind the opt-in provider-openai-host
+feature. The optional demo executable/module additionally requires the
+Linux/macOS host cfg and optional host-only tempfile dependency when it
+lands. Source checks reject any Android-level local TCP listener and
+host-specific auth/router/demo identifiers while leaving existing
+outbound Git transport, generic HTTP header names, standalone review
+digests and pure synthetic relay_protocol metadata intact.
+
+The payload gate additionally rejects exact host transport/authority type
+names, static loopback transport diagnostics, demo-specific usage/output
+markers, and the actual relay bearer shape (Bearer followed by exactly
+64 lowercase hexadecimal characters). Its failure messages never print
+the match. Synthetic tests intentionally allow generic Authorization:
+Basic, the word Bearer without a value, standalone digests, and truthful
+host-mock-tested UI text.
+
+Both locked Android target graphs passed on the integrated wave-2 baseline
+with session, journal, mock backend and optional server auth present.
+Both actual API35 Java variants compiled, and actual D8-generated DEX
+payloads for both variants passed the final host-marker/key-shape scan
+without signing or native execution. The root integrated APK packaging
+must independently run the same scan on the generated DEX and stripped
+native library and verify the exact JNI inventory. The strict existing
+provider source gate also caught a host receipt filename literal in an
+Android negative test; the controller owner removes that literal without
+weakening the gate. No physical device, public listener, deployed TLS,
+real provider request, token or usage evidence follows from these checks.
