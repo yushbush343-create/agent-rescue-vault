@@ -43,7 +43,7 @@ final class LayoutPolicy {
             case "Confirm keep private Git note": case "Credentialed Git note kept":
             case "Credentialed Git tree result": case "Replacement commit details":
             case "Review offline replacement": case "Local replacement planned": case "Sync attempt journal":
-            case "Review cancel planned attempt":
+            case "Review cancel planned attempt": case "Review historical checkout plan":
                 return true;
             default:return false;
         }
@@ -62,6 +62,12 @@ final class LayoutPolicy {
                 return true;
             default:return false;
         }
+    }
+    static boolean historicalCheckoutReview(String title){
+        return "Review historical checkout plan".equals(title);
+    }
+    static boolean detachTransientReview(String title){
+        return transientCredentialedScreen(title)||historicalCheckoutReview(title);
     }
     static boolean canClearSecureWindow(boolean sameMountedRoot,boolean attached,boolean drawn,String title) {
         return canClearSecureWindow(sameMountedRoot,attached,drawn,title,false);
@@ -104,11 +110,11 @@ final class LayoutPolicy {
                 ||"Context preparation history".equals(title)||"Review private note export".equals(title)
                 ||"Review local sync plan".equals(title)||"Credentialed Git refs result".equals(title)
                 ||"Credentialed Git tree result".equals(title)||"Credentialed Git note review".equals(title)||"Review offline replacement".equals(title)
-                ||"Sync attempt journal".equals(title);
+                ||"Sync attempt journal".equals(title)||historicalCheckoutReview(title);
     }
     static boolean reviewPageButton(String screen,String button) {
         if("Review exact context".equals(screen)||"Review vault source".equals(screen)||"Review local sync plan".equals(screen)
-                ||"Review offline replacement".equals(screen)||"Credentialed Git note review".equals(screen))
+                ||"Review offline replacement".equals(screen)||"Credentialed Git note review".equals(screen)||historicalCheckoutReview(screen))
             return "Next review page".equals(button)||"Previous review page".equals(button);
         if("Review downloaded Git note".equals(screen))
             return "Next note page".equals(button)||"Previous note page".equals(button);
@@ -148,6 +154,8 @@ final class LayoutPolicy {
             return (role==1||role==2)&&text.matches("Review page [1-9][0-9]* of [1-9][0-9]*");
         if("Credentialed Git note review".equals(screen))
             return role==1&&text.matches("Review page [1-9][0-9]* of [1-9][0-9]*");
+        if(historicalCheckoutReview(screen))
+            return role==2&&text.matches("Review page [1-9][0-9]* of [1-9][0-9]*");
         if("Sync attempt journal".equals(screen))
             return (role==1||role==2)&&text.matches("Attempts page [1-9][0-9]* of [1-9][0-9]*");
         return false;

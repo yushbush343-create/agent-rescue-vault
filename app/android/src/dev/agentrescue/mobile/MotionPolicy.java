@@ -33,7 +33,7 @@ final class MotionPolicy {
         // Local offline intent/review/journal status is deliberately static; it
         // must not look like a remote-write success animation. Page focus jumps
         // must also remain still, including on other long review screens.
-        if(pageJump||LayoutPolicy.offlineReplacementScreen(title))return NONE;
+        if(pageJump||LayoutPolicy.offlineReplacementScreen(title)||LayoutPolicy.historicalCheckoutReview(title))return NONE;
         return plan(requested,systemEnabled,touchExploration,previousKey,nextKey,confirmedStateChange);
     }
 

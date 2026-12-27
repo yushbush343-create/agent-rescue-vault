@@ -851,16 +851,18 @@ public final class RescueActivity extends Activity {
     // Only OS lifecycle callbacks call this synchronously, never a renderer
     // invoked while the native controller is borrowed. Rust also clears any
     // completed credentialed result even when no Java worker is active.
-    private void clearAuthenticatedLifecycleState(){
+    private void clearTransientLifecycleState(){
         // OS lifecycle invalidates even an immediate failure queued before the
         // pause. Rust is synchronously informed, so no delayed cancel callback.
         ++authLifecycleEpoch;
         CredentialWorkerPolicy.Review review=credentialReview;
         if(review!=null)cancelCredentialReview(review,0,false);
         // Paused activities may still be visible in split-screen. Remove the
-        // old transient body/consent hierarchy now; retain FLAG_SECURE until
-        // the actual native replacement has been drawn.
-        if(root!=null&&LayoutPolicy.transientCredentialedScreen(displayedTitle))
+        // transient body/consent or historical checkout review hierarchy now;
+        // retain FLAG_SECURE until the actual native replacement is drawn.
+        // Noncredentialed checkout state is revalidated/discarded by Rust's
+        // existing resume/configuration entry points, not a new JNI call.
+        if(root!=null&&LayoutPolicy.detachTransientReview(displayedTitle))
             root.removeAllViews();
         if(AuthGitBuildConfig.ENABLED&&session!=0&&!isDestroyed())
             nativeDiscardAuthenticatedGitState(session);
@@ -910,7 +912,7 @@ public final class RescueActivity extends Activity {
     }
     @Override public void onConfigurationChanged(Configuration configuration) {
         clearPrivateMetadataInput();
-        clearAuthenticatedLifecycleState();
+        clearTransientLifecycleState();
         super.onConfigurationChanged(configuration);
         if(session!=0){
             lifecycleRefresh=true;
@@ -933,7 +935,7 @@ public final class RescueActivity extends Activity {
         animateNext=false;
     }
     private void resetMotion(View view){if(view!=null){view.animate().cancel();view.setAlpha(1);view.setTranslationY(0);}}
-    @Override public void onPause(){authForeground=false;clearPrivateMetadataInput();clearAuthenticatedLifecycleState();resetMotion(content);resetMotion(feedbackTarget);super.onPause();}
+    @Override public void onPause(){authForeground=false;clearPrivateMetadataInput();clearTransientLifecycleState();resetMotion(content);resetMotion(feedbackTarget);super.onPause();}
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putBoolean("markdown_export_pending",markdownExport.busy());

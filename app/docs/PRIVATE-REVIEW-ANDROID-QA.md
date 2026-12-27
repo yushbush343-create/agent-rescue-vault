@@ -257,3 +257,37 @@ Physical acceptance (pending):
   A previously saved private copy is distinct from transient credentials;
   do not auto-export, share, write or link it. Test persistence and egress
   restrictions separately in the Rust controller/store suites.
+
+## QA29 wave 3: historical checkout plan preview
+
+Review historical checkout plan is an inert, read-only plan screen. The
+title explicitly activates FLAG_SECURE and the protected root, independently
+of any role-6 exact body content. Only the role-2 heading with the exact
+Review page X of Y form anchors Previous/Next review page. Other text,
+malformed counters, body lines and approval-like buttons do not anchor
+navigation. No success/confirmation animation is shown. Java adds no
+checkout worker, destination picker, write API, JNI symbol or permission.
+
+On OS pause/configuration the transient plan hierarchy is detached before
+redraw, retaining FLAG_SECURE. The existing nativeResume/nativeConfiguration
+callbacks invalidate the Rust plan before rendering the next destination;
+destroy releases its session. During pause, the transient Rust plan can
+remain in memory until resume or destroy; this is not synchronous
+zeroization. The mounted-root/attached-view gate makes delayed old page
+actions invalid. This gate does not alter existing activity-result
+dispatch for SAF import/export: valid picker returns still use their
+existing session/ticket/permission gates independent of the mount or
+foreground status, and those awaiting-picker screens are not classified
+as transient checkout/credential views.
+
+Physical acceptance (pending): review a synthetic historical plan with
+long lines, Unicode and a body line resembling a page counter; at 200%
+font and TalkBack, Previous/Next must focus the true page heading and
+keep all metadata/body readable and inert. Test screenshot, Recents,
+system assist/autofill and split-screen pause/configuration while the
+plan is visible; the old view must detach without publication. Resume
+must not restore old plan authorization; rerender a safe destination.
+Return from an ordinary SAF import/export picker and confirm a valid
+result still reaches its own existing ticket, while a delayed stale
+checkout control cannot execute. No actual network, checkout publication
+or external write is authorized by this preview.

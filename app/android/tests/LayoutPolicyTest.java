@@ -42,7 +42,7 @@ public class LayoutPolicyTest {
                 "Review authenticated access","Authenticated Git credential entry","Authenticated Git read",
                 "Review credentialed Git target","Review one-time Git read","One-time Git credential entry","Credentialed Git refs result",
                 "Credentialed Git tree result","Replacement commit details","Review offline replacement",
-                "Local replacement planned","Sync attempt journal","Review cancel planned attempt","Credentialed Git note review","Credentialed Git note reviewed","Sync readiness","Memory","Git conflict snapshot","Confirm keep private Git note","Credentialed Git note kept"};
+                "Local replacement planned","Sync attempt journal","Review cancel planned attempt","Credentialed Git note review","Credentialed Git note reviewed","Sync readiness","Memory","Git conflict snapshot","Confirm keep private Git note","Credentialed Git note kept","Review historical checkout plan"};
         for(String title:privateScreens){
             if(!LayoutPolicy.secureWindow(title))throw new AssertionError("private screen unprotected: "+title);
             checked++;
@@ -102,6 +102,22 @@ public class LayoutPolicyTest {
                 ||LayoutPolicy.transientCredentialedScreen(null))
             throw new AssertionError("durable private reader is not transient credential state");
         checked++;
+        if(!LayoutPolicy.detachTransientReview("Review historical checkout plan")
+                ||!LayoutPolicy.detachTransientReview("Confirm keep private Git note")
+                ||LayoutPolicy.transientCredentialedScreen("Review historical checkout plan")
+                ||LayoutPolicy.detachTransientReview("Read note")
+                ||LayoutPolicy.detachTransientReview("Vault source selection")
+                ||LayoutPolicy.detachTransientReview("Review private note export")
+                ||LayoutPolicy.detachTransientReview(null))
+            throw new AssertionError("checkout lifecycle and independent picker workflows");
+        checked++;
+        if(LayoutPolicy.reviewPageAnchor("Review historical checkout plan","Review page 2 of 4",1)
+                ||LayoutPolicy.reviewPageAnchor("Review historical checkout plan","Review page 0 of 4",2)
+                ||LayoutPolicy.reviewPageAnchor("Review historical checkout plan","Review page 2 of 4 extra",2)
+                ||LayoutPolicy.reviewPageButton("Review historical checkout plan","Publish checkout")
+                ||LayoutPolicy.reviewPageButton("Review historical checkout plan","Keep note"))
+            throw new AssertionError("checkout exact page heading and nonapproval controls");
+        checked++;
         if(!LayoutPolicy.exactPrivateInput("Vault source path")||!LayoutPolicy.exactPrivateInput("Import with path label")
                 ||!LayoutPolicy.exactPrivateInput("Reconciliation label")||LayoutPolicy.exactPrivateInput("New task")||LayoutPolicy.exactPrivateInput(null))
             throw new AssertionError("exact path inputs");
@@ -150,6 +166,7 @@ public class LayoutPolicyTest {
                 {"Credentialed Git refs result","Next branches","Previous branches","Branches page 2 of 4","1"},
                 {"Credentialed Git tree result","Next paths","Previous paths","Markdown paths page 3 of 6","2"},
                 {"Credentialed Git note review","Next review page","Previous review page","Review page 2 of 4","1"},
+                {"Review historical checkout plan","Next review page","Previous review page","Review page 2 of 4","2"},
                 {"Review offline replacement","Next review page","Previous review page","Review page 2 of 4","2"},
                 {"Sync attempt journal","Next attempts","Previous attempts","Attempts page 2 of 5","1"}};
         for(String[] page:pages){

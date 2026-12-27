@@ -32,7 +32,7 @@ public class MotionPolicyTest {
         // Locally planned/receipt views never animate as if a remote action
         // succeeded; explicit paging remains still for the focus jump.
         for(String title:new String[]{"Replacement commit details","Review offline replacement",
-                "Local replacement planned","Sync attempt journal","Review cancel planned attempt"}){
+                "Local replacement planned","Sync attempt journal","Review cancel planned attempt","Review historical checkout plan"}){
             expect(MotionPolicy.planForScreen(true,true,false,"old","new",true,title,false),
                     MotionPolicy.Target.NONE,0,0,1f);
             expect(MotionPolicy.planForScreen(true,true,false,"same","same",true,title,false),
