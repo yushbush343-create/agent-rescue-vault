@@ -18,19 +18,23 @@ public final class RelayEnrollmentPolicyTest {
     public static void main(String[] args) throws Exception {
         RelayEnrollmentPolicy gate=new RelayEnrollmentPolicy();
         ok(!gate.busy());
-        ok(!gate.pending());
+        ok(!gate.pending(9,1));
         ok(gate.begin(0,1)==null);
         ok(gate.begin(9,0)==null);
         RelayEnrollmentPolicy.Ticket a=gate.begin(9,1);
         ok(a!=null&&gate.busy()&&a.request==1&&a.owner==9);
-        ok(gate.pending());
+        ok(gate.pending(9,1));
+        ok(!gate.pending(10,1));
+        ok(!gate.pending(9,2));
         ok(gate.begin(9,2)==null);
-        ok(gate.expectedPickerPause());
-        ok(!gate.expectedPickerPause());
+        ok(gate.expectedPickerPause(9,1));
+        ok(!gate.expectedPickerPause(9,1));
         ok(gate.claim(8,a.androidRequest)==null);
         ok(gate.claim(9,a.androidRequest+1)==null);
         ok(gate.claim(9,a.androidRequest)==a);
-        ok(!gate.expectedPickerPause());
+        ok(gate.resumeAfterPicker(9,1));
+        ok(!gate.resumeAfterPicker(9,2));
+        ok(!gate.expectedPickerPause(9,1));
         ok(gate.claim(9,a.androidRequest)==null);
         ok(gate.complete(a,9));
         ok(!gate.complete(a,9)&&!gate.busy());
@@ -38,7 +42,7 @@ public final class RelayEnrollmentPolicyTest {
         RelayEnrollmentPolicy.Ticket b=gate.begin(9,2);
         ok(b.androidRequest>a.androidRequest);
         ok(gate.discard()&&gate.busy());
-        ok(!gate.pending());
+        ok(!gate.pending(9,2));
         ok(!gate.discard());
         ok(gate.claim(9,b.androidRequest)==b&&b.discarded());
         ok(!gate.complete(b,9)&&!gate.busy());
@@ -68,6 +72,27 @@ public final class RelayEnrollmentPolicyTest {
         ok(exhausted.begin(12,2)==null);
         ok(exhausted.mountField(12,2,64)!=null);
 
+        RelayEnrollmentPolicy background=new RelayEnrollmentPolicy();
+        RelayEnrollmentPolicy.Ticket unreturned=background.begin(31,5);
+        ok(!background.expectedPickerPause(30,5));
+        ok(!background.expectedPickerPause(31,6));
+        ok(background.expectedPickerPause(31,5));
+        ok(!background.resumeAfterPicker(31,5));
+        ok(unreturned.discarded()&&background.busy());
+        ok(!background.pending(31,5));
+        ok(background.claim(31,unreturned.androidRequest)==unreturned);
+        ok(!background.complete(unreturned,31));
+        RelayEnrollmentPolicy.Ticket read=background.begin(31,6);
+        ok(background.expectedPickerPause(31,6));
+        ok(background.claim(31,read.androidRequest)==read);
+        ok(background.resumeAfterPicker(31,6));
+        ok(background.complete(read,31));
+        ok(RelayEnrollmentPolicy.exactResult(read,31,6,true,true));
+        ok(!RelayEnrollmentPolicy.exactResult(read,32,6,true,true));
+        ok(!RelayEnrollmentPolicy.exactResult(read,31,7,true,true));
+        ok(!RelayEnrollmentPolicy.exactResult(read,31,6,false,true));
+        ok(!RelayEnrollmentPolicy.exactResult(read,31,6,true,false));
+        ok(!RelayEnrollmentPolicy.exactResult(unreturned,31,5,true,true));
         RelayEnrollmentPolicy fields=new RelayEnrollmentPolicy();
         ok(fields.mountField(0,1,32)==null);
         ok(fields.mountField(8,1,33)==null);
@@ -88,17 +113,46 @@ public final class RelayEnrollmentPolicyTest {
         ok(newField!=null);
         fields.destroy();
         ok(!fields.consumeField(newField,8));
+        ok(RelayEnrollmentPolicy.selectedDocument("content","provider",true,false,true,true,false,-1,false));
+        ok(RelayEnrollmentPolicy.selectedDocument("content","provider",true,false,true,true,false,1,true));
+        ok(!RelayEnrollmentPolicy.selectedDocument("file","provider",true,false,true,true,false,-1,false));
+        ok(!RelayEnrollmentPolicy.selectedDocument("content","",true,false,true,true,false,-1,false));
+        ok(!RelayEnrollmentPolicy.selectedDocument("content",null,true,false,true,true,false,-1,false));
+        ok(!RelayEnrollmentPolicy.selectedDocument("content","provider",false,false,true,true,false,-1,false));
+        ok(!RelayEnrollmentPolicy.selectedDocument("content","provider",true,true,true,true,false,-1,false));
+        ok(!RelayEnrollmentPolicy.selectedDocument("content","provider",true,false,false,true,false,-1,false));
+        ok(!RelayEnrollmentPolicy.selectedDocument("content","provider",true,false,true,false,false,-1,false));
+        ok(!RelayEnrollmentPolicy.selectedDocument("content","provider",true,false,true,true,true,0,false));
+        ok(!RelayEnrollmentPolicy.selectedDocument("content","provider",true,false,true,true,false,1,false));
+        ok(!RelayEnrollmentPolicy.selectedDocument("content","provider",true,false,true,true,false,2,true));
+        ok(!RelayEnrollmentPolicy.selectedDocument("content","provider",true,false,true,true,false,0,false));
+        ok(!RelayEnrollmentPolicy.selectedDocument("content","provider",true,false,true,true,false,-2,false));
         byte[] metadata="{\"version\":1}".getBytes(StandardCharsets.UTF_8);
         ok(Arrays.equals(metadata,RelayEnrollmentPolicy.readMetadata(new ByteArrayInputStream(metadata))));
         ok(rejected(new byte[0]));
         ok(rejected("[]".getBytes(StandardCharsets.UTF_8)));
         ok(rejected(new byte[]{'{',(byte)0xff,'}'}));
+        ok(rejected(new byte[]{'{',(byte)0xc0,(byte)0xaf,'}'})); // overlong UTF-8
+        ok(rejected(new byte[]{'{',(byte)0xed,(byte)0xa0,(byte)0x80,'}'})); // surrogate
+        ok(rejected(new byte[]{'{',(byte)0xf4,(byte)0x90,(byte)0x80,(byte)0x80,'}'})); // > U+10FFFF
+        ok(rejected(new byte[]{'{',(byte)0xe2,(byte)0x82})); // truncated
+        ok(rejected(new byte[]{(byte)0xef,(byte)0xbb,(byte)0xbf,'{','}'})); // BOM prohibited
+        byte[] unicode="{\"x\":\"é漢🙂\"}".getBytes(StandardCharsets.UTF_8);
+        ok(Arrays.equals(unicode,RelayEnrollmentPolicy.readMetadata(new InputStream(){
+            int at;public int read(){return at<unicode.length?unicode[at++]&255:-1;}
+            @Override public int read(byte[] target,int off,int len){int next=read();if(next<0)return -1;target[off]=(byte)next;return 1;}
+        })));
+
         ok(rejected(new byte[]{'{',0,'}'}));
         ok(rejected(new byte[RelayEnrollmentPolicy.MAX_METADATA_BYTES+1]));
         byte[] max=new byte[RelayEnrollmentPolicy.MAX_METADATA_BYTES];
         Arrays.fill(max,(byte)' ');max[0]='{';max[max.length-1]='}';
         ok(RelayEnrollmentPolicy.readMetadata(new ByteArrayInputStream(max)).length==max.length);
         try{RelayEnrollmentPolicy.readMetadata(new InputStream(){public int read(){return 0;}public int read(byte[] x,int off,int len){return 0;}});ok(false);}
+        catch(IOException expected){ok(true);}
+        try{RelayEnrollmentPolicy.readMetadata(new InputStream(){public int read(){return -1;}public int read(byte[] x,int off,int len){return len+1;}});ok(false);}
+        catch(IOException expected){ok(true);}
+        try{RelayEnrollmentPolicy.readMetadata(new InputStream(){public int read(){return -1;}public int read(byte[] x,int off,int len){return -2;}});ok(false);}
         catch(IOException expected){ok(true);}
         byte[] fp=RelayEnrollmentPolicy.exactHex(repeat('a',64),64);
         ok(fp!=null&&fp.length==64&&fp[0]=='a');

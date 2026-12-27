@@ -118,7 +118,9 @@ final class LayoutPolicy {
     static boolean relayEnrollmentReviewScreen(String title){
         return "Review backend connection".equals(title)||"Backend catalog observation".equals(title)
                 ||"Review backend pairing".equals(title)||"Backend pairing observation".equals(title)
-                ||"Review paired catalog read".equals(title);
+                ||"Review paired catalog read".equals(title)
+                ||"Choose backend enrollment metadata".equals(title)
+                ||"Verify backend fingerprint".equals(title)||"Enter one-time pairing code".equals(title);
     }
     static boolean ordinaryInputAllowed(String screen,String field,boolean numeric,boolean multiline){
         if(relayEnrollmentReviewScreen(screen)||backendRelayReadinessScreen(screen)||localRelayScopeRehearsalScreen(screen)||"Provider readiness".equals(screen)||"Choose provider profile kind".equals(screen)

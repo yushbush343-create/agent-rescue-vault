@@ -209,7 +209,8 @@ public class LayoutPolicyTest {
             throw new AssertionError("local relay rehearsal private synthetic read-only lifecycle");
         checked++;
         for(String title:new String[]{"Review backend connection","Backend catalog observation",
-                "Review backend pairing","Backend pairing observation","Review paired catalog read"}) {
+                "Review backend pairing","Backend pairing observation","Review paired catalog read",
+                "Choose backend enrollment metadata","Verify backend fingerprint","Enter one-time pairing code"}) {
             if(!LayoutPolicy.secureWindow(title)||!LayoutPolicy.detachTransientReview(title)
                     ||LayoutPolicy.canClearSecureWindow(true,true,true,title)
                     ||LayoutPolicy.preserveInputDraft(true,true,title)

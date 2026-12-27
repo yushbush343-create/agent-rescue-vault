@@ -35,7 +35,21 @@ final class RelayEnrollmentPolicy {
     private int next=FIRST;
     static boolean isPickerRequest(int request){return request>=FIRST&&request<=LAST;}
     boolean busy(){return active!=null;}
-    boolean pending(){return active!=null&&!active.discarded;}
+    boolean pending(long owner,long request){
+        return active!=null&&!active.discarded&&owner>0&&owner==active.owner&&request==active.request;
+    }
+    static boolean exactResult(Ticket ticket,long owner,long request,boolean alive,boolean pickerScreen){
+        return alive&&pickerScreen&&ticket!=null&&!ticket.discarded&&owner>0
+                &&ticket.owner==owner&&request>0&&ticket.request==request;
+    }
+    /** Android delivers an activity result to the caller before its following
+     * resume. A paused picker with no claimed result is not a verified return.
+     * Preserve an already-claimed read only for its exact owner/request. */
+    boolean resumeAfterPicker(long owner,long request){
+        if(!pending(owner,request))return false;
+        if(active.pickerPaused&&!active.reading){discard();return false;}
+        return true;
+    }
     FieldTicket mountField(long owner,long request,int size){
         if(owner<=0||request<=latestRequest||active!=null||field!=null||(size!=32&&size!=64))return null;
         latestRequest=request;field=new FieldTicket(owner,request,size);return field;
@@ -53,8 +67,8 @@ final class RelayEnrollmentPolicy {
         active=new Ticket(owner,request,next++);
         return active;
     }
-    boolean expectedPickerPause(){
-        if(active==null||active.reading||active.discarded||active.pickerPaused)return false;
+    boolean expectedPickerPause(long owner,long request){
+        if(!pending(owner,request)||active.reading||active.pickerPaused)return false;
         active.pickerPaused=true;return true;
     }
     Ticket claim(long owner,int request){
@@ -75,6 +89,16 @@ final class RelayEnrollmentPolicy {
         discard();discardField();
         Ticket releasable=active!=null&&!active.reading?active:null;
         active=null;return releasable;
+    }
+
+    /** The picker must return one actual document, not a directory/tree or
+     * broad prefix grant. A persistable flag may be returned by SAF itself;
+     * the Activity never requests or takes a persistent permission. */
+    static boolean selectedDocument(String scheme,String authority,boolean documentUri,boolean treeUri,
+            boolean returnedReadGrant,boolean actualReadGrant,boolean prefixGrant,int clipCount,boolean clipMatches){
+        return "content".equals(scheme)&&authority!=null&&!authority.isEmpty()
+                &&documentUri&&!treeUri&&returnedReadGrant&&actualReadGrant&&!prefixGrant
+                &&(clipCount==-1||(clipCount==1&&clipMatches));
     }
 
     static byte[] readMetadata(InputStream source) throws IOException {

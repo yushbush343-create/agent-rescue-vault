@@ -433,9 +433,11 @@ public final class RescueActivity extends Activity {
     private int pendingRelayStatus;
 
     private boolean relayPickerScreen(){return "Choose backend enrollment metadata".equals(displayedTitle);}
-    private boolean relayEnrollmentPending(){
-        return RelayPairingBuildConfig.ENABLED&&relayPickerScreen()&&!isDestroyed()
-                &&(relayEnrollment.pending()||pendingRelayTicket!=null);
+    private boolean relayEnrollmentPending(long owner,long request){
+        return RelayPairingBuildConfig.ENABLED&&owner==session&&request==lastRelayRequest
+                &&owner>0&&request>0&&relayPickerScreen()&&!isDestroyed()
+                &&(relayEnrollment.pending(owner,request)
+                    ||RelayEnrollmentPolicy.exactResult(pendingRelayTicket,owner,request,true,true));
     }
     private void beginRelayEnrollmentImport(long requestId){
         if(!RelayPairingBuildConfig.ENABLED)return;
@@ -478,12 +480,18 @@ public final class RescueActivity extends Activity {
         if(result!=RESULT_OK){finishRelayEnrollment(ticket,null,result==RESULT_CANCELED?0:2);return;}
         final Uri uri=data==null?null:data.getData();
         try{
-            if(uri==null||!"content".equals(uri.getScheme())||uri.getAuthority()==null||uri.getAuthority().isEmpty()
-                    ||(data.getFlags()&Intent.FLAG_GRANT_READ_URI_PERMISSION)==0
-                    ||checkUriPermission(uri,android.os.Process.myPid(),android.os.Process.myUid(),
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION)!=android.content.pm.PackageManager.PERMISSION_GRANTED
-                    ||(data.getClipData()!=null&&(data.getClipData().getItemCount()!=1
-                    ||!uri.equals(data.getClipData().getItemAt(0).getUri())))){
+            if(uri==null){finishRelayEnrollment(ticket,null,2);return;}
+            android.content.ClipData clip=data.getClipData();
+            int clipCount=clip==null?-1:clip.getItemCount();
+            boolean clipMatches=clip!=null&&clipCount==1&&uri.equals(clip.getItemAt(0).getUri());
+            if(!RelayEnrollmentPolicy.selectedDocument(uri.getScheme(),uri.getAuthority(),
+                    android.provider.DocumentsContract.isDocumentUri(this,uri),
+                    android.provider.DocumentsContract.isTreeUri(uri),
+                    (data.getFlags()&Intent.FLAG_GRANT_READ_URI_PERMISSION)!=0,
+                    checkUriPermission(uri,android.os.Process.myPid(),android.os.Process.myUid(),
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION)==android.content.pm.PackageManager.PERMISSION_GRANTED,
+                    (data.getFlags()&Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)!=0,
+                    clipCount,clipMatches)){
                 finishRelayEnrollment(ticket,null,2);return;
             }
         }catch(RuntimeException unavailable){finishRelayEnrollment(ticket,null,2);return;}
@@ -521,8 +529,8 @@ public final class RescueActivity extends Activity {
         PublicTreeGate.releaseNetwork(ticket);
         if(!relayEnrollment.complete(ticket,session)){RelayEnrollmentPolicy.wipe(bytes);return;}
         relayCancellation=null;
-        if(!RelayPairingBuildConfig.ENABLED||isDestroyed()||ticket.request!=lastRelayRequest
-                ||!relayPickerScreen()){RelayEnrollmentPolicy.wipe(bytes);return;}
+        if(!RelayPairingBuildConfig.ENABLED
+                ||!RelayEnrollmentPolicy.exactResult(ticket,session,lastRelayRequest,!isDestroyed(),relayPickerScreen())){RelayEnrollmentPolicy.wipe(bytes);return;}
         clearPendingRelayResult();
         pendingRelayTicket=ticket;pendingRelayBytes=bytes;pendingRelayStatus=status;
         deliverPendingRelayResult();
@@ -533,7 +541,7 @@ public final class RescueActivity extends Activity {
         byte[] bytes=pendingRelayBytes;int status=pendingRelayStatus;
         pendingRelayTicket=null;pendingRelayBytes=null;pendingRelayStatus=0;
         try{
-            if(ticket.owner==session&&ticket.request==lastRelayRequest&&!isDestroyed()&&relayPickerScreen())
+            if(RelayEnrollmentPolicy.exactResult(ticket,session,lastRelayRequest,!isDestroyed(),relayPickerScreen()))
                 nativeImportedRelayEnrollment(ticket.owner,ticket.request,bytes==null?new byte[0]:bytes,status);
         }finally{RelayEnrollmentPolicy.wipe(bytes);}
     }
@@ -574,7 +582,8 @@ public final class RescueActivity extends Activity {
         try{
             protectRoot();
             relayFieldPanel=vertical();
-            EditText field=credentialField(relayFieldPanel,label);
+            SecurePairingField.Entry field=new SecurePairingField.Entry(this);
+            credentialField(relayFieldPanel,label,field);
             relayField=new SecurePairingField(getWindow(),field,size);
             final SecureScreenRoot mounted=root;
             relayFieldPanel.addView(credentialButton(button,true,new View.OnClickListener(){public void onClick(View v){
@@ -1020,9 +1029,12 @@ public final class RescueActivity extends Activity {
     }
 
     private EditText credentialField(LinearLayout panel,String title){
+        return credentialField(panel,title,new EditText(this));
+    }
+    private EditText credentialField(LinearLayout panel,String title,EditText field){
         space(panel,12);
         TextView fieldLabel=label(title,14,secondary,true);
-        EditText field=new EditText(this);field.setId(View.generateViewId());
+        field.setId(View.generateViewId());
         field.setTextColor(foreground);field.setHintTextColor(secondary);field.setTextSize(17);
         field.setBackground(interactive(this.panel,border,6));
         field.setMinHeight(dp(56));field.setPadding(dp(14),dp(12),dp(14),dp(12));
@@ -1160,7 +1172,7 @@ public final class RescueActivity extends Activity {
         // retain FLAG_SECURE until the actual native replacement is drawn.
         // Noncredentialed checkout state is revalidated/discarded by Rust's
         // existing resume/configuration entry points, not a new JNI call.
-        if(root!=null&&LayoutPolicy.detachTransientReview(displayedTitle)&&!relayEnrollmentPending())
+        if(root!=null&&LayoutPolicy.detachTransientReview(displayedTitle)&&!relayEnrollmentPending(session,lastRelayRequest))
             root.removeAllViews();
         if(AuthGitBuildConfig.ENABLED&&session!=0&&!isDestroyed())
             nativeDiscardAuthenticatedGitState(session);
@@ -1222,6 +1234,8 @@ public final class RescueActivity extends Activity {
     @Override public void onResume() {
         super.onResume();
         authForeground=true;
+        if(RelayPairingBuildConfig.ENABLED&&relayPickerScreen()&&relayEnrollment.busy()
+                &&!relayEnrollment.resumeAfterPicker(session,lastRelayRequest))discardRelayEnrollment();
         if(session!=0){
             lifecycleRefresh=true;
             try{nativeResume(session);}finally{lifecycleRefresh=false;}
@@ -1238,7 +1252,7 @@ public final class RescueActivity extends Activity {
         animateNext=false;
     }
     private void resetMotion(View view){if(view!=null){view.animate().cancel();view.setAlpha(1);view.setTranslationY(0);}}
-    @Override public void onPause(){authForeground=false;clearRelayField();if(!relayEnrollment.expectedPickerPause())discardRelayEnrollment();clearPrivateMetadataInput();clearTransientLifecycleState();resetMotion(content);resetMotion(feedbackTarget);super.onPause();}
+    @Override public void onPause(){authForeground=false;clearRelayField();if(!relayEnrollment.expectedPickerPause(session,lastRelayRequest))discardRelayEnrollment();clearPrivateMetadataInput();clearTransientLifecycleState();resetMotion(content);resetMotion(feedbackTarget);super.onPause();}
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putBoolean("markdown_export_pending",markdownExport.busy());
@@ -1565,6 +1579,10 @@ public final class RescueActivity extends Activity {
     }
 
     private String ordinaryActionValue(){
+        // Defense in depth: no generic JNI action may read a pairing field or
+        // accidentally retained ordinary input on any relay enrollment screen.
+        if(relayFieldTicket!=null||LayoutPolicy.relayEnrollmentReviewScreen(displayedTitle)
+                ||LayoutPolicy.relayEnrollmentReviewScreen(pendingTitle))return "";
         if(input==null)return "";
         android.text.Editable text=input.getText();
         boolean target=LayoutPolicy.credentialTargetInput(displayedTitle);
