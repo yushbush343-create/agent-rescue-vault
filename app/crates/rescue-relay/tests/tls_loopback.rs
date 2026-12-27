@@ -428,3 +428,101 @@ fn actual_tls_peer_close_and_pipelining_do_not_duplicate_dispatch() {
     });
     assert_eq!(backend.attempts().unwrap().len(), 1);
 }
+
+#[test]
+fn pairing_route_is_operator_tls_only_denied_until_registry_and_never_echoes_body() {
+    use rescue_relay::{LoopbackRelay, OperatorTlsRelay};
+    let dir = private_root();
+    let operator = OperatorTlsRelay::bind(
+        dir.path(),
+        vec![CertificateDer::from(SERVER.to_vec())],
+        key(),
+    )
+    .unwrap();
+    let addr = operator.local_addr().unwrap();
+    assert_eq!(addr.ip().to_string(), "127.0.0.1");
+    let marker = "synthetic-pairing-private-body";
+    let body = format!(r#"{{"version":1,"operation":"pair","project_id":"{marker}"}}"#);
+    let wire = format!(
+        "POST /v1/pair HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let bad_auth=wire.replace("Connection: close\r\n","Authorization: Bearer 1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef\r\n");
+    // Exact pair route is statically denied (not dispatched) until the
+    // one-time registry is wired. Framing/auth/path violations reject earlier.
+    for (message, expected) in [
+        (wire.clone(), b"HTTP/1.1 403 Forbidden\r\n".as_slice()),
+        (bad_auth, b"HTTP/1.1 400 Bad Request\r\n".as_slice()),
+        (
+            wire.replace("/v1/pair", "/v1/pair?code=fixture"),
+            b"HTTP/1.1 400 Bad Request\r\n".as_slice(),
+        ),
+        (
+            wire.replace("/v1/pair", "/v1/approve"),
+            b"HTTP/1.1 400 Bad Request\r\n".as_slice(),
+        ),
+        (
+            wire.replace("/v1/pair", "/v1/issue"),
+            b"HTTP/1.1 400 Bad Request\r\n".as_slice(),
+        ),
+        (
+            wire.replace("/v1/pair", "/v1/relay"),
+            b"HTTP/1.1 400 Bad Request\r\n".as_slice(),
+        ),
+        (
+            wire.replace(
+                &format!("Content-Length: {}", body.len()),
+                "Content-Length: 16385",
+            ),
+            b"HTTP/1.1 400 Bad Request\r\n".as_slice(),
+        ),
+    ] {
+        std::thread::scope(|scope| {
+            let server = scope.spawn(|| operator.serve_once().unwrap());
+            let mut peer = client(addr, true, "127.0.0.1", &rustls::version::TLS13);
+            peer.write_all(message.as_bytes()).unwrap();
+            peer.flush().unwrap();
+            let mut response = Vec::new();
+            peer.read_to_end(&mut response).unwrap();
+            assert!(response.starts_with(expected));
+            assert!(
+                !response
+                    .windows(marker.len())
+                    .any(|w| w == marker.as_bytes())
+            );
+            assert_eq!(server.join().unwrap(), ServeOutcome::Rejected);
+        });
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    // QA33 legacy TLS and plaintext endpoints cannot accidentally enable pairing.
+    let backend = MockRelayBackend::new(dir.path()).unwrap();
+    let old_tls = relay();
+    let old_addr = old_tls.local_addr().unwrap();
+    std::thread::scope(|scope| {
+        let server = scope.spawn(|| old_tls.serve_mock_once(&backend).unwrap());
+        let mut peer = client(old_addr, true, "127.0.0.1", &rustls::version::TLS13);
+        let request = wire.replace(&addr.to_string(), &old_addr.to_string());
+        peer.write_all(request.as_bytes()).unwrap();
+        peer.flush().unwrap();
+        let mut response = Vec::new();
+        peer.read_to_end(&mut response).unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
+        assert_eq!(server.join().unwrap(), ServeOutcome::Rejected);
+    });
+    let plain = LoopbackRelay::bind().unwrap();
+    let plain_addr = plain.local_addr().unwrap();
+    std::thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            plain
+                .serve_once(|_| panic!("pair route reached plaintext handler"))
+                .unwrap()
+        });
+        let mut peer = socket(plain_addr);
+        let request = wire.replace(&addr.to_string(), &plain_addr.to_string());
+        peer.write_all(request.as_bytes()).unwrap();
+        let mut response = Vec::new();
+        peer.read_to_end(&mut response).unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
+        assert_eq!(server.join().unwrap(), ServeOutcome::Rejected);
+    });
+}

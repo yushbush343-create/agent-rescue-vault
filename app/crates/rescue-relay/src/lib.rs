@@ -33,3 +33,14 @@ mod tls_demo;
     any(target_os = "linux", target_os = "macos")
 ))]
 pub use tls_demo::{TlsMockSummary, exercise_tls_mock_fixture};
+
+#[cfg(all(
+    feature = "provider-openai-host",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+mod operator_tls;
+#[cfg(all(
+    feature = "provider-openai-host",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub use operator_tls::OperatorTlsRelay;

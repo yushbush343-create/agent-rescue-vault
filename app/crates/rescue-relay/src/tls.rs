@@ -1,8 +1,9 @@
 //! Explicit certificate-configured HTTPS fixture. Never plaintext fallback,
 //! public listen, provider connection, certificate discovery, or deployment.
 use crate::transport::{
-    BoundedStream, HttpRelayResponse, IO_DEADLINE, RelayTransportError, ServeOutcome,
-    accept_loopback, io_error, mock_response, read_request, remaining,
+    BoundedStream, HttpRelayRequest, HttpRelayResponse, HttpRoute, IO_DEADLINE,
+    RelayTransportError, RoutePolicy, ServeOutcome, accept_loopback, io_error, mock_response,
+    read_request, remaining,
 };
 use rescue_core::relay_mock_backend::MockRelayBackend;
 use rustls::{
@@ -73,6 +74,30 @@ impl TlsLoopbackRelay {
         &self,
         backend: &MockRelayBackend,
     ) -> Result<ServeOutcome, RelayTransportError> {
+        self.serve_routed(RoutePolicy::RelayOnly { require_auth: true }, |request| {
+            mock_response(backend, request)
+        })
+    }
+
+    /// Pairing route is TLS-only and the supplied handler stays crate-private.
+    /// In W1 the operator fixture always rejects pairing until a sealed
+    /// registry is integrated; no public bearer mint/approval route exists.
+    pub(crate) fn serve_operator_once(
+        &self,
+        backend: &MockRelayBackend,
+        pairing: impl FnOnce(HttpRelayRequest) -> (HttpRelayResponse, ServeOutcome),
+    ) -> Result<ServeOutcome, RelayTransportError> {
+        self.serve_routed(RoutePolicy::OperatorTls, |request| match request.route() {
+            HttpRoute::Relay => mock_response(backend, request),
+            HttpRoute::Pair => pairing(request),
+        })
+    }
+
+    fn serve_routed(
+        &self,
+        policy: RoutePolicy,
+        handler: impl FnOnce(HttpRelayRequest) -> (HttpRelayResponse, ServeOutcome),
+    ) -> Result<ServeOutcome, RelayTransportError> {
         let local = self.local_addr()?;
         let Some(stream) = accept_loopback(&self.listener, local)? else {
             return Ok(ServeOutcome::Rejected);
@@ -95,12 +120,12 @@ impl TlsLoopbackRelay {
                 _ => return Ok(ServeOutcome::Rejected),
             }
         }
-        let Some(request) = read_request(&mut tls, local, true) else {
+        let Some(request) = read_request(&mut tls, local, policy) else {
             let _ = HttpRelayResponse::bad_request().write(&mut tls);
             tls.close();
             return Ok(ServeOutcome::Rejected);
         };
-        let (response, outcome) = mock_response(backend, request);
+        let (response, outcome) = handler(request);
         let result = response.write(&mut tls);
         tls.close();
         result?;

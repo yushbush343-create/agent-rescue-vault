@@ -75,6 +75,8 @@ pub(crate) fn remaining(deadline: Instant) -> Result<Duration, RelayTransportErr
 pub struct HttpRelayRequest {
     body: RequestBytes,
     #[cfg(feature = "provider-openai-host")]
+    route: HttpRoute,
+    #[cfg(feature = "provider-openai-host")]
     bearer: Option<RelayBearer>,
 }
 impl HttpRelayRequest {
@@ -83,6 +85,28 @@ impl HttpRelayRequest {
     }
 }
 
+/// Internal route policy. Pairing can only be enabled by the TLS operator
+/// fixture, never by the legacy plaintext listener.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HttpRoute {
+    Relay,
+    #[cfg(feature = "provider-openai-host")]
+    Pair,
+}
+#[derive(Clone, Copy)]
+pub(crate) enum RoutePolicy {
+    RelayOnly {
+        require_auth: bool,
+    },
+    #[cfg(feature = "provider-openai-host")]
+    OperatorTls,
+}
+impl HttpRelayRequest {
+    #[cfg(feature = "provider-openai-host")]
+    pub(crate) fn route(&self) -> HttpRoute {
+        self.route
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayHttpStatus {
     Ok,
@@ -111,28 +135,33 @@ impl RelayHttpStatus {
 /// semantics or grant authority. No caller-defined headers or redirects.
 pub struct HttpRelayResponse {
     status: RelayHttpStatus,
-    body: Vec<u8>,
+    body: RequestBytes,
 }
 impl HttpRelayResponse {
     pub fn new(status: RelayHttpStatus, body: Vec<u8>) -> Result<Self, RelayTransportError> {
         if body.is_empty() || body.len() > MAX_BODY_BYTES {
             return Err(RelayTransportError::InvalidResponse);
         }
-        Ok(Self { status, body })
+        Ok(Self {
+            status,
+            body: private_bytes(body),
+        })
     }
 
     pub(crate) fn bad_request() -> Self {
         Self {
             status: RelayHttpStatus::BadRequest,
-            body: br#"{"error":"invalid relay request"}"#.to_vec(),
+            body: private_bytes(br#"{"error":"invalid relay request"}"#.to_vec()),
         }
     }
 
     #[cfg(feature = "provider-openai-host")]
-    fn mock_denied() -> Self {
+    pub(crate) fn mock_denied() -> Self {
         Self {
             status: RelayHttpStatus::Forbidden,
-            body: br#"{"error":"mock relay request denied or unavailable"}"#.to_vec(),
+            body: private_bytes(
+                br#"{"error":"mock relay request denied or unavailable"}"#.to_vec(),
+            ),
         }
     }
 
@@ -199,10 +228,12 @@ fn read_until(
 struct HeaderFields {
     length: usize,
     #[cfg(feature = "provider-openai-host")]
+    route: HttpRoute,
+    #[cfg(feature = "provider-openai-host")]
     bearer: Option<RelayBearer>,
 }
 
-fn parse_headers(header: &[u8], local: SocketAddr, require_auth: bool) -> Option<HeaderFields> {
+fn parse_headers(header: &[u8], local: SocketAddr, policy: RoutePolicy) -> Option<HeaderFields> {
     if !header.ends_with(b"\r\n\r\n")
         || !header
             .iter()
@@ -212,9 +243,18 @@ fn parse_headers(header: &[u8], local: SocketAddr, require_auth: bool) -> Option
     }
     let text = std::str::from_utf8(header).ok()?;
     let mut lines = text.strip_suffix("\r\n\r\n")?.split("\r\n");
-    if lines.next()? != "POST /v1/relay HTTP/1.1" {
-        return None;
-    }
+    let (route, require_auth) = match (lines.next()?, policy) {
+        ("POST /v1/relay HTTP/1.1", RoutePolicy::RelayOnly { require_auth }) => {
+            (HttpRoute::Relay, require_auth)
+        }
+        #[cfg(feature = "provider-openai-host")]
+        ("POST /v1/relay HTTP/1.1", RoutePolicy::OperatorTls) => (HttpRoute::Relay, true),
+        #[cfg(feature = "provider-openai-host")]
+        ("POST /v1/pair HTTP/1.1", RoutePolicy::OperatorTls) => (HttpRoute::Pair, false),
+        _ => return None,
+    };
+    #[cfg(not(feature = "provider-openai-host"))]
+    let _ = route;
     let mut host = false;
     let mut content_type = false;
     let mut content_length = None;
@@ -278,6 +318,8 @@ fn parse_headers(header: &[u8], local: SocketAddr, require_auth: bool) -> Option
         Some(HeaderFields {
             length: content_length?,
             #[cfg(feature = "provider-openai-host")]
+            route,
+            #[cfg(feature = "provider-openai-host")]
             bearer,
         })
     } else {
@@ -288,7 +330,7 @@ fn parse_headers(header: &[u8], local: SocketAddr, require_auth: bool) -> Option
 pub(crate) fn read_request(
     stream: &mut impl BoundedStream,
     local: SocketAddr,
-    require_auth: bool,
+    policy: RoutePolicy,
 ) -> Option<HttpRelayRequest> {
     let deadline = Instant::now() + IO_DEADLINE;
     // Header accumulation is bounded before body allocation. An absolute
@@ -302,11 +344,13 @@ pub(crate) fn read_request(
         read_until(stream, &mut byte, deadline).ok()?;
         header.push(byte[0]);
         if header.ends_with(b"\r\n\r\n") {
-            let fields = parse_headers(&header, local, require_auth)?;
+            let fields = parse_headers(&header, local, policy)?;
             let mut body = private_bytes(vec![0; fields.length]);
             read_until(stream, &mut body, deadline).ok()?;
             return Some(HttpRelayRequest {
                 body,
+                #[cfg(feature = "provider-openai-host")]
+                route: fields.route,
                 #[cfg(feature = "provider-openai-host")]
                 bearer: fields.bearer,
             });
@@ -419,7 +463,9 @@ impl LoopbackRelay {
         let Some(mut stream) = accept_loopback(&self.listener, local)? else {
             return Ok(ServeOutcome::Rejected);
         };
-        let Some(request) = read_request(&mut stream, local, require_auth) else {
+        let Some(request) =
+            read_request(&mut stream, local, RoutePolicy::RelayOnly { require_auth })
+        else {
             // Static, non-sensitive rejection; if the client already closed,
             // no result can be delivered, but no handler was called.
             let _ = HttpRelayResponse::bad_request().write(&mut stream);
