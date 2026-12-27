@@ -531,3 +531,58 @@ Signed non-debug ARM64 previews, separate package
   ELF/ZIP 16KiB alignment, feature JNI inventory and host-provider
   exclusion checked. Physical Tecno and actual provider/backend acceptance
   remain open; no production deployment or provider API client in the APK.
+
+## QA32 — three six-specialist waves (18 assignments)
+
+QA31 public main `f71d06c` independently fetched: all 21 approved
+commits published by fast-forward, exact tested tree, 616 fresh
+all-feature Rust tests. QA32 integrated progress:
+
+| Wave | Rust all features | Rust default | Android JVM policy |
+| --- | ---: | ---: | ---: |
+| 1 | 642 | 514 | 926 |
+| 2 | 658 | 515 | 928 (source-gate fixture literal corrected in wave 3) |
+| 3 | 672 | 517 | 928 |
+
+Final integrated suites: zero failed/ignored, formatting, strict host
+all-target Clippy and ARM64 Clippy both configurations, both API35 Java
+variants, 142 opt-in credential and 102 checkout repeats, 24 authenticated
+build, 30 checkout bridge source, 53 host exclusion build, 43 provider
+source, 131 APK payload and 68 relay source checks. Both actual APKs
+passed locked Android feature graph, exact JNI inventory and DEX/native
+payload scans. Wave 2 Android source gate correctly refused a host receipt
+filename literal in a test; replaced with full root-entry equality,
+never weakened the gate.
+
+Actual Linux loopback TCP fixture and mock router end-to-end tests verified
+fixed no-public-bind transport, bounded strict HTTP, one scoped ephemeral
+bearer, exact live-session preview binding, server-owned approval and
+monotonic expiry/revocation, no HTTP approval or token-mint route, one-shot
+journaled uncertainty before deterministic mock work and sealed matching
+MockCompleted finalization. Revoked/expired preview ID reuse and journal
+root replacement vulnerabilities reproduced and fixed. Bounded
+process-lifetime preview tombstones, durable dispatched-request replay
+denial, exact presented bearer echo and malformed or ambiguous wire
+rejection tested. History is mock metadata only and does not imply real
+provider status, token usage or execution authorization. Production TLS,
+public deployment, real provider account/key/usage, authenticated mobile
+network client, physical device and live Git sync all remain open.
+
+Executed final host-only local demo with provider key environment removed:
+one catalog response, one text preview, one mock text completion, three
+rejected confirmations/replays, two durable mock records verified after
+reopen, temporary fixture removed. No real provider calls or paid requests,
+no production service or client session provisioned. Native readiness and
+synthetic rehearsal remain offline without credentials, URL or connection.
+
+Signed non-debug ARM64 previews, separate package
+`dev.agentrescue.mobile.qa32`, versionCode 32/versionName 0.1.32:
+- Git auth-read opt-in: 6,206,037 bytes, SHA256
+  `136bbc06761848ffa9d03857093b9fe85a9be89d33043ffab37290af45a31e98`.
+- Default: 6,107,733 bytes, SHA256
+  `e2c16d2a6d190df7b5f0c728fa6be2ccfbc91dab35ee88f1fa7b8a7d83adfa8e`.
+- Signing cert SHA256
+  `9944f779a340d2f1c7f830cd1c0c2d80487f7baabc89112b25756743563cdfc8`.
+- Exact packaged bytes, CRC, v2/v3 signing, ELF/ZIP 16KiB alignment,
+  launcher/non-debug badging, provider/relay host implementation exclusion
+  verified. No physical installation or Android runtime acceptance.

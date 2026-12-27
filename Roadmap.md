@@ -95,6 +95,9 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [x] Host-only one-shot text Requests adapter and exact file/digest/paid-consent CLI, bounded output and optional validated reported token counts (mock tests, no paid API call)
 - [x] Optional sealed, metadata-only private host usage receipts and read-only historical count/usage CLI; no inferred prices, no automatic retry/fallback
 - [x] Android host-provider exclusion, secure offline metadata registration and token-shape guards; both feature variants host/build verified
+- [x] QA32 bounded versioned relay protocol, scoped expiring ephemeral sessions, exact server-side approval and sealed one-shot grants (local mock scope only)
+- [x] QA32 private durable relay uncertainty/mock-completed history and actual authenticated IPv4 loopback mock transport with no live provider or public listener
+- [x] QA32 native offline relay readiness/synthetic scope rehearsal, host/server implementation excluded from Android
 - [ ] User-authorized server backend deployment and identity, secure server-side credentials, actual provider catalog/text request acceptance, real agent health/usage and scoped execution/handoff
 - [ ] Physical Android profile/readiness/secure UI verification; authenticated relay session and explicit context-delivery authorization
 - [ ] Authorized fallback policy respecting account restrictions and rate limits, never quota circumvention

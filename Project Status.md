@@ -624,3 +624,17 @@ connection, live agent execution or physical phone run. Provider keys remain
 server-side by design; secure authorized relay and real provider acceptance
 are next. Phase 4 live sync and physical gates remain open. QA31 public
 publication awaits owner approval.
+
+### QA32 — three waves, authenticated local mock relay
+QA31 21 approved commits published at f71d06c. QA32 six specialists per
+wave (18 assignments), final integrated 672 all-feature Rust tests, 517
+default, 928 Android host policy checks, strict host/ARM64 Clippy and
+both signed previews. Actual local loopback demo verifies scoped
+ephemeral sessions, separate exact operator approval, one-shot durable
+journal and explicit mock completion, replay and revocation/expiry
+denial. It does not contact an AI provider or expose an external service.
+Android provides offline relay scope rehearsal only; host secret/session/
+server code is excluded. Phase 5 remains in progress pending a separately
+authorized real secure backend, real provider/account acceptance, and
+physical Android. Phase 4 live sync still open. QA32 publication awaits
+owner approval.
