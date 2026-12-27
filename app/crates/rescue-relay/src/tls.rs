@@ -162,6 +162,13 @@ impl TlsLoopbackRelay {
         let (response, outcome) = handler(request);
         let result = response.write(&mut tls);
         let close_result = tls.close();
+        // A locally denied operator request has issued no capability. The
+        // peer may close immediately on a static 403, so loss of that denial
+        // reply does not turn it into a transport failure or a mint. Successful
+        // replies retain strict delivery checks and revocation on failure.
+        if matches!(policy, RoutePolicy::OperatorTls) && outcome == ServeOutcome::Rejected {
+            return Ok(outcome);
+        }
         result?;
         if matches!(policy, RoutePolicy::OperatorTls) {
             close_result?;

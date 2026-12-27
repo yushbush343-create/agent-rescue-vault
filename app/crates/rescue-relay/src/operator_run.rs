@@ -184,7 +184,7 @@ impl OperatorRunReview {
             limits,
         )
     }
-    fn prepare_material(
+    pub(crate) fn prepare_material(
         root: &Path,
         ca: &[u8],
         leaf: CertificateDer<'static>,

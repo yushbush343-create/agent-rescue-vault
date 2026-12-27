@@ -4,7 +4,7 @@ use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use std::{
     fs,
     io::Read,
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
 const MAX_DER_BYTES: u64 = 16 * 1024;
@@ -37,7 +37,11 @@ fn read_der(path: &Path) -> Result<Vec<u8>, &'static str> {
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_DER_BYTES {
         return Err("TLS mock DER fixture invalid");
     }
-    let file = fs::File::open(path).map_err(|_| "TLS mock DER fixture unavailable")?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| "TLS mock DER fixture unavailable")?;
     let opened = file
         .metadata()
         .map_err(|_| "TLS mock DER fixture unavailable")?;
@@ -57,7 +61,12 @@ fn read_der(path: &Path) -> Result<Vec<u8>, &'static str> {
     }
     Ok(bytes)
 }
-pub fn run(ca: &Path, cert: &Path, key: &Path, pairing: bool) -> Result<(), &'static str> {
+pub enum DemoKind {
+    Mock,
+    Pairing,
+    Provisioning,
+}
+pub fn run(ca: &Path, cert: &Path, key: &Path, kind: DemoKind) -> Result<(), &'static str> {
     let ca = read_der(ca)?;
     require_fixture(&ca, &CA_SHA256)?;
     let cert = read_der(cert)?;
@@ -70,7 +79,31 @@ pub fn run(ca: &Path, cert: &Path, key: &Path, pairing: bool) -> Result<(), &'st
     let root = tempfile::tempdir().map_err(|_| "TLS mock temporary fixture unavailable")?;
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))
         .map_err(|_| "TLS mock private fixture unavailable")?;
-    if pairing {
+    if matches!(kind, DemoKind::Provisioning) {
+        let destination = root.path().join("invitation.json");
+        let result = rescue_relay::exercise_operator_provisioning_fixture(
+            root.path(),
+            &destination,
+            &ca,
+            cert,
+            key,
+        );
+        root.close()
+            .map_err(|_| "TLS mock fixture cleanup failed")?;
+        let summary = result?;
+        println!("Reviewed HTTPS numeric-loopback synthetic provisioning demo");
+        println!(
+            "Exported metadata bytes: {}",
+            summary.exported_metadata_bytes
+        );
+        println!("Pairing responses: {}", summary.pairing_responses);
+        println!("Mock catalog responses: {}", summary.catalog_responses);
+        println!("Local revocation audited: {}", summary.revocation_audited);
+        println!("Temporary fixture removed");
+        println!("No live provider request, actual usage, or production connection.");
+        return Ok(());
+    }
+    if matches!(kind, DemoKind::Pairing) {
         let result = rescue_relay::exercise_operator_tls_fixture(root.path(), &ca, cert, key);
         root.close()
             .map_err(|_| "TLS mock fixture cleanup failed")?;

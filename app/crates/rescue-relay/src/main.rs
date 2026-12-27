@@ -14,17 +14,16 @@ mod tls_demo_cli;
 
 fn main() -> std::process::ExitCode {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    if args
-        .first()
-        .is_some_and(|value| value == "demo-tls" || value == "demo-pairing-tls")
-    {
+    if args.first().is_some_and(|value| {
+        value == "demo-tls" || value == "demo-pairing-tls" || value == "demo-provisioning-tls"
+    }) {
         if args.len() != 7
             || args[1] != "--test-ca-der"
             || args[3] != "--test-cert-der"
             || args[5] != "--test-key-der"
         {
             eprintln!(
-                "usage: rescue-relay demo-tls|demo-pairing-tls --test-ca-der PATH --test-cert-der PATH --test-key-der PATH (synthetic TLS fixtures only)"
+                "usage: rescue-relay demo-tls|demo-pairing-tls|demo-provisioning-tls --test-ca-der PATH --test-cert-der PATH --test-key-der PATH (synthetic TLS fixtures only)"
             );
             return std::process::ExitCode::FAILURE;
         }
@@ -38,7 +37,13 @@ fn main() -> std::process::ExitCode {
                 Path::new(&args[2]),
                 Path::new(&args[4]),
                 Path::new(&args[6]),
-                args[0] == "demo-pairing-tls",
+                if args[0] == "demo-provisioning-tls" {
+                    tls_demo_cli::DemoKind::Provisioning
+                } else if args[0] == "demo-pairing-tls" {
+                    tls_demo_cli::DemoKind::Pairing
+                } else {
+                    tls_demo_cli::DemoKind::Mock
+                },
             ) {
                 Ok(()) => std::process::ExitCode::SUCCESS,
                 Err(e) => {

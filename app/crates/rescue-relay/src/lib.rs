@@ -69,3 +69,17 @@ pub use operator_run::{
     AuthorizedOperatorRun, OperatorRunCancellation, OperatorRunLimits, OperatorRunReview,
     OperatorRunStop, OperatorRunSummary,
 };
+
+#[cfg(all(
+    feature = "provider-openai-host",
+    any(target_os = "linux", target_os = "macos")
+))]
+mod operator_provisioning;
+#[cfg(all(
+    feature = "provider-openai-host",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub use operator_provisioning::{
+    ApprovedOperatorProvisioning, OperatorProvisioningReview, OperatorProvisioningSummary,
+    ProvisioningExportError, exercise_operator_provisioning_fixture,
+};

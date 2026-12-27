@@ -224,7 +224,14 @@ mod delivery_tests {
     };
     #[test]
     fn actual_tls_aborted_delivery_revokes_after_mint() {
-        // Deterministically abort after actual TLS request has minted a session,
+        run_aborted_delivery(true);
+    }
+    #[test]
+    fn actual_tls_aborted_static_denial_is_still_locally_rejected() {
+        run_aborted_delivery(false);
+    }
+    fn run_aborted_delivery(expect_mint: bool) {
+        // Deterministically abort after the actual TLS request has been handled,
         // before response write. Cancellation prevents any buffered reply.
         let ca = include_bytes!("../tests/fixtures/tls/fixture-ca.der");
         let cert = include_bytes!("../tests/fixtures/tls/fixture-server.der");
@@ -238,14 +245,19 @@ mod delivery_tests {
             PrivatePkcs8KeyDer::from(key.to_vec()).into(),
         )
         .unwrap();
-        let (code, _) = server
-            .issue_pairing(
-                "fixture-project",
-                server.endpoint_digest(),
-                Duration::from_secs(30),
-            )
-            .unwrap()
-            .into_parts();
+        let code = if expect_mint {
+            server
+                .issue_pairing(
+                    "fixture-project",
+                    server.endpoint_digest(),
+                    Duration::from_secs(30),
+                )
+                .unwrap()
+                .into_parts()
+                .0
+        } else {
+            PairingCode::from_transfer("a".repeat(32)).unwrap()
+        };
         let transfer = code.into_transfer();
         let request = PairingRequest::new(
             "fixture-project",
@@ -271,14 +283,20 @@ mod delivery_tests {
                     Some((Instant::now() + Duration::from_secs(5), cancel_ref.clone())),
                     |request| {
                         let response = server.pair_response(request, &mut revocation);
-                        assert!(revocation.is_some());
+                        assert_eq!(revocation.is_some(), expect_mint);
                         minted_tx.send(()).unwrap();
                         abort_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                         response
                     },
                 );
-                assert!(result.is_err());
-                assert!(server.finish_delivery(result, revocation).is_err());
+                let finished = server.finish_delivery(result, revocation);
+                if expect_mint {
+                    assert!(finished.is_err());
+                } else {
+                    let denied = finished.unwrap();
+                    assert_eq!(denied.outcome(), ServeOutcome::Rejected);
+                    assert!(denied.into_revocation().is_none());
+                }
             });
             let mut trust = RootCertStore::empty();
             trust.add(CertificateDer::from(ca.to_vec())).unwrap();
@@ -315,11 +333,15 @@ mod delivery_tests {
             server_task.join().unwrap();
         });
         let rows = server.enrollment_history().unwrap();
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows.last().unwrap().action(), EnrollmentAction::Revoke);
-        assert_eq!(
-            rows.last().unwrap().observation(),
-            EnrollmentObservation::LocalActionObserved
-        );
+        if expect_mint {
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows.last().unwrap().action(), EnrollmentAction::Revoke);
+            assert_eq!(
+                rows.last().unwrap().observation(),
+                EnrollmentObservation::LocalActionObserved
+            );
+        } else {
+            assert!(rows.is_empty());
+        }
     }
 }
