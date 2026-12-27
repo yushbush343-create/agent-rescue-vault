@@ -159,11 +159,14 @@ fn read_private_key(root: &Path, path: &Path) -> Result<PrivateKeyDer<'static>> 
     if suite.common.hash_provider.hash(&key).as_ref() == FIXTURE_KEY_HASH {
         return Err(denied());
     }
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(std::mem::take(&mut *key)));
-    let parsed = rustls::crypto::aws_lc_rs::default_provider()
-        .key_provider
-        .load_private_key(key.clone_key())
-        .map_err(|_| denied())?;
+    // Keep the original DER inside Zeroizing until all rejection paths
+    // finish. PrivateKeyDer does not zeroize automatically on Drop. The
+    // borrowed parser avoids a second owned DER allocation and no ownership
+    // leaves this buffer on invalid key or fixture-identity denial.
+    let parsed = rustls::crypto::aws_lc_rs::sign::any_supported_type(&PrivateKeyDer::Pkcs8(
+        PrivatePkcs8KeyDer::from(key.as_slice()),
+    ))
+    .map_err(|_| denied())?;
     // The provider derives canonical public SPKI from the accepted key.
     // A key whose public identity cannot be determined is not usable for
     // this operator path. No certificate or socket is needed for this check.
@@ -171,7 +174,9 @@ fn read_private_key(root: &Path, path: &Path) -> Result<PrivateKeyDer<'static>> 
     if suite.common.hash_provider.hash(public.as_ref()).as_ref() == FIXTURE_SPKI_HASH {
         return Err(denied());
     }
-    Ok(key)
+    Ok(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        std::mem::take(&mut *key),
+    )))
 }
 /// Unapproved exact endpoint and project, with explicit bounded service
 /// policy. Bind validates the supplied CA/SAN and private root but creates no
