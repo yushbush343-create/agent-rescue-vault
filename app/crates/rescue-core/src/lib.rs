@@ -590,17 +590,17 @@ pub mod relay_https_client;
 ))]
 pub mod relay_provider_bridge;
 
-#[cfg(feature = "relay-pairing")]
-pub mod relay_pairing_protocol;
-#[cfg(all(
-    feature = "provider-openai-host",
-    feature = "relay-pairing",
-    any(target_os = "linux", target_os = "windows", target_os = "macos")
-))]
-pub mod relay_pairing;
 #[cfg(all(
     feature = "provider-openai-host",
     feature = "relay-pairing",
     any(target_os = "linux", target_os = "windows", target_os = "macos")
 ))]
 pub mod relay_enrollment_journal;
+#[cfg(all(
+    feature = "provider-openai-host",
+    feature = "relay-pairing",
+    any(target_os = "linux", target_os = "windows", target_os = "macos")
+))]
+pub mod relay_pairing;
+#[cfg(feature = "relay-pairing")]
+pub mod relay_pairing_protocol;
