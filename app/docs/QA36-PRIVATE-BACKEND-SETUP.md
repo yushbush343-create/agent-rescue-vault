@@ -116,8 +116,12 @@ private key on the operator side; do not transfer them into Android,
 public invitation data, a synced vault, Git, screenshots or support logs.
 Only public CA/leaf certificate bytes are needed for review. The native
 client uses its explicitly reviewed CA, not a new global trust root.
-Certificate expiry, rotation, changed IP/port/SAN, project or peer all
-require a fresh review. Do not reuse a digest or an invitation to
+Leaf validity is checked at preflight, exact approval, and the actual
+TLS server identity validation. The supplied CA is an explicit WebPKI
+trust anchor; the standard verifier does not independently enforce the
+trust-anchor certificate's validity interval. The trusted operator must
+check and rotate that CA independently. Certificate expiry, rotation,
+changed IP/port/SAN, project or peer all require a fresh review. Do not reuse a digest or an invitation to
 silently authorize a changed endpoint.
 
 Keep two separate values:
@@ -369,8 +373,7 @@ or exercised for this pairing-only mock acceptance.
 
 ## 6. Physical Tecno Spark 10 Pro (Android 13) acceptance
 
-Use the separate signed **pairing-only** preview, currently documented in
-QA35 as package `dev.agentrescue.mobile.qa35pair`. Verify the actual APK's
+Use the separate signed **pairing-only** QA36 preview, package `dev.agentrescue.mobile.qa36pair`. Verify the actual APK's
 package, signature and feature inventory before installing; normal and
 Git-auth APKs deliberately omit this client. Do not install over an
 unrelated package or delete existing data. The build's pairing flag is

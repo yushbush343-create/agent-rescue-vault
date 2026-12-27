@@ -175,3 +175,14 @@ namespace without repairing or modifying anything. Missing/extra, linked, unsafe
 or changed entries fail closed. Success reports counts, not private file contents,
 paths or source authority. This is a point-in-time readback, not a full Git status,
 a continuing integrity guarantee or proof of original-vault synchronization.
+
+## QA36 private relay preparation
+The optional pairing APK reviews a fixed numeric private IPv4 TLS endpoint
+(or exact phone-local loopback for a fixture), independently verifies the
+operator endpoint fingerprint, and uses a separate one-time code. The
+host-only review-private and export-private CLI commands are offline;
+they do not start a listener or read a TLS private key. See the tested
+[private backend setup and acceptance runbook](docs/QA36-PRIVATE-BACKEND-SETUP.md).
+Actual private-network service activation requires a separately approved
+operator environment and deliberate private transfer sink; the CLI is
+not a deployment or provider execution tool.

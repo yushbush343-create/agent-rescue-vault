@@ -106,6 +106,8 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [x] QA34 optional Android typed pairing/catalog controller against actual local operator server and secure transient Java view policy (host/ARM64 compile; default APK unprovisioned)
 - [x] QA35 explicit opt-in native Android public enrollment import, independently verified fingerprint, dedicated masked code byte-array JNI, exact review and separate catalog consent (host/software/ARM64 packaging; physical device pending)
 - [x] QA35 operator private no-clobber metadata export and actual staged local TLS provisioning with lifecycle/replay/expiry/credential-echo and artifact gates (no user service deployed)
+- [x] QA36 host-only exact private RFC1918 IPv4 deployment preflight, peer-restricted TLS transport and consuming operator approval before TLS-key access/bind, offline reviewed public invitation export, and native private IPv4 pairing gate (software only; no private-network deployment or phone verification)
+- [ ] Choose and authorize the actual host/private network, trusted operator identity and private code-transfer channel; provision a non-fixture TLS identity, exact peer firewall and verify actual private-network mock pairing on the Tecno
 - [ ] User-authorized server backend deployment and identity, secure server-side credentials, actual provider catalog/text request acceptance, real agent health/usage and scoped execution/handoff
 - [ ] Physical Android profile/readiness/secure UI verification; authenticated relay session and explicit context-delivery authorization
 - [ ] Authorized fallback policy respecting account restrictions and rate limits, never quota circumvention

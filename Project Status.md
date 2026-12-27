@@ -703,3 +703,31 @@ must choose/authorize the server and trust identity before physical
 pairing, and separately authorize actual provider credential/billing
 acceptance. Real provider execution/handoff and Git sync remain open.
 See [QA35 Native pairing preview](app/docs/QA35-NATIVE-PAIRING-PREVIEW.md).
+
+## QA36 — Private backend readiness (12 assignments, 2 waves)
+
+Phase 5 software foundation: strict offline manifest review and explicit
+public invitation export, exact private RFC1918 endpoint and one permitted
+source IPv4 peer, independently reviewed scope (CA/leaf, project, port,
+peer, limits, mock-catalog mode), consuming operator authorization before
+TLS-key access and private bind. The bounded operator still requires a
+trusted local private code-transfer sink; there is no production activation
+CLI or deployed service. The phone can see its exact project ID before
+import, and native staging rejects public/nonprivate, mismatched numeric
+TLS identities and unsupported endpoints before credential entry.
+
+Reproduced and fixed a public fixture key re-encoded in equivalent PKCS8,
+private DER ownership on early denial, stale leaf approval, and preview
+app label. Exact private preflight/export run successfully with networking
+syscalls denied; five public fields, mode 0600, wrong review and overwrite
+denied. Real loopback mock pairing and separate catalog consent still pass.
+820 all-feature Rust and 720 default host workspace tests, one optional
+fresh certificate smoke passed separately; 1,278 JVM policy cases and
+strict host/ARM64 Clippy. Three signed QA36 ARM64 previews verified.
+
+No actual non-loopback listener, private host service, production TLS
+identity, provider API calls, charges, real credentials, physical phone
+test or GitSync acceptance. Secure operator deployment/peer/firewall and
+actual Tecno pairing remain open, followed by separately approved real
+provider acceptance and agent handoff. See the
+[QA36 runbook](app/docs/QA36-PRIVATE-BACKEND-SETUP.md).

@@ -746,3 +746,61 @@ Signed non-debug ARM64 versionCode 35/versionName 0.1.35:
   package/launcher/non-debug badging verified. Distinct new packages
   preserve prior QA installations. Pairing and Git authentication opt-in
   cannot be combined in a packaged preview.
+
+## QA36 — two six-specialist waves (12 assignments)
+
+QA35 main c65ba5f fetched; exact integrated source tested. All-feature
+workspace: **820 passed, zero failed, one optional ignored**. Default
+host workspace: **720 passed, zero failed, one optional ignored** (host
+dev-test feature edges, not Android backend authority). The optional
+OpenSSL fresh DER smoke was run separately, **1/1 passed**. Both strict
+host workspace all-target Clippy configurations and fmt/diff checks passed.
+
+Android API35 Java policy suite: **1,278 JVM cases** across 12 harnesses;
+authenticated-Git credential/checkout 142+102 and pairing enrollment 118
+repeated for their respective opt-in variants. Auth build 24, checkout
+source 30, provider host build 120, provider Android source 89, payload
+739, relay source 179. The additional app-label regression was initially
+red (manifest showed QA35), fixed and verified on final QA36 artifacts.
+
+Independent real local diagnostic: 970 exported public metadata bytes,
+one actual local TLS pairing response, one mock catalog response, eight
+native denials, spent code replay denied, local revocation audited,
+temporary fixture removed. Final actual CLI review and offline export
+also succeeded under a Linux seccomp filter which terminates socket,
+socketpair, bind, connect, listen, accept and accept4 calls. Output:
+five public enrollment fields only, mode 0600; endpoint digest cannot
+substitute for scope approval; repeat export denied without byte changes.
+Private network policy denies public/wildcard/link-local/IPv6 and
+unexpected peers, and real local socket admission rejects the wrong peer
+before TLS. No actual private IPv4 listener test: isolated network
+namespace creation worked but interface configuration was refused.
+No private endpoint, service or phone pairing claimed.
+
+Public certificate-only preflight verifies leaf chain/SAN/current validity
+and revalidates on exact consuming approval; a supplied root CA is a
+standard WebPKI trust anchor, not independently expiry-checked. Operator
+must check/rotate it independently. Equivalent re-encoded public fixture
+key regression reproduced and denied by canonical SPKI; private DER
+remains guarded over rejection paths until ownership transfer. Native
+pairing stage requires exact numeric matching loopback/private IPv4 and
+shows verified current project ID before metadata import; generic core
+client remains reusable. Default and auth APKs have no pairing route.
+No live provider, real credential, billing, real agent execution, or
+external deployment. Physical Android/real private network remains open.
+
+Signed non-debug ARM64 versionCode 36/versionName 0.1.36:
+- Default (dev.agentrescue.mobile.qa36): 6,115,933 bytes, SHA256
+  5ec7043d6dced6fbc48fbd6c9f81db8daa81e82bed2ceba7e69f0fdd73ac437c.
+- Auth-read (same package, Git auth only): 6,214,237 bytes, SHA256
+  3f738ee73798a0b9883f58a9ca58810f980bcfd3e8a9fabbbd0aa033e143d0e0.
+- Pairing-only (dev.agentrescue.mobile.qa36pair): 6,312,541 bytes,
+  SHA256 a4beb267b35723cebd2a016e3eb48f50827fd44ac8b08f99546bfdaffd844f63.
+- Signing certificate SHA256
+  8b9cc3db78bdc5eb6b173c2dfa06a1a76a3418a817e082ff603e659f7a8ab40a.
+- Strict ARM64 Clippy all variants, exact signed native/DEX bytes,
+  all-member payload checks including public test-cert signatures,
+  v2/v3 signing, ZIP/ELF 16KiB alignment, CRC, correct QA36 label,
+  package/launcher and non-debug badging verified. Pairing APK denied
+  by default payload policy. Repackaged label fix preserved exact
+  native and DEX bytes of each previously verified build.
