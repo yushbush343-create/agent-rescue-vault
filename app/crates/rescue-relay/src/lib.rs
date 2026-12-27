@@ -83,3 +83,17 @@ pub use operator_provisioning::{
     ApprovedOperatorProvisioning, OperatorProvisioningReview, OperatorProvisioningSummary,
     ProvisioningExportError, ReviewedInvitationDestination, exercise_operator_provisioning_fixture,
 };
+
+#[cfg(all(
+    feature = "provider-openai-host",
+    any(target_os = "linux", target_os = "macos")
+))]
+mod private_deployment;
+#[cfg(all(
+    feature = "provider-openai-host",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub use private_deployment::{
+    ApprovedPrivateDeployment, MAX_PRIVATE_DEPLOYMENT_MANIFEST_BYTES, PrivateDeploymentError,
+    PrivateDeploymentPlan,
+};

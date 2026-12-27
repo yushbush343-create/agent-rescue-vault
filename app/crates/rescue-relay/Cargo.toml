@@ -5,10 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 
 [features]
-provider-openai-host = ["dep:rescue-core", "rescue-core/provider-openai-host", "rescue-core/relay-https-client", "rescue-core/relay-pairing-client", "dep:zeroize", "dep:tempfile", "dep:rustls", "dep:libc"]
+provider-openai-host = ["dep:rescue-core", "rescue-core/provider-openai-host", "rescue-core/relay-https-client", "rescue-core/relay-pairing-client", "dep:zeroize", "dep:tempfile", "dep:rustls", "dep:libc", "dep:serde", "dep:serde_json"]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
 rescue-core = { path = "../rescue-core", optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 zeroize = { version = "=1.9.2", optional = true }
 tempfile = { workspace = true, optional = true }
 rustls = { version = "=0.23.49", default-features = false, features = ["std", "aws_lc_rs", "tls12"], optional = true }
