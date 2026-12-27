@@ -8,7 +8,7 @@ off_tree=$'rescue-android v0.1.0\n└── rescue-core feature "remote-https"'
 on_tree="$off_tree"$'\n└── rescue-core feature "authenticated-git"'
 apk_provider_host_verify_feature_tree "$off_tree"; count=$((count+1))
 apk_provider_host_verify_feature_tree "$on_tree"; count=$((count+1))
-for invalid in '' 'rescue-android' 'rescue-core'     "$off_tree"$'\n└── rescue-core feature "provider-openai-host"'     "$on_tree"$'\n└── rescue-core feature "provider_openai_host"'; do
+for invalid in '' 'rescue-android' 'rescue-core'     "$off_tree"$'\n└── rescue-core feature "provider-openai-host"'     "$on_tree"$'\n└── rescue-core feature "provider_openai_host"' "$off_tree"$'\n└── provider_usage_receipt'; do
     if apk_provider_host_verify_feature_tree "$invalid" 2>/dev/null; then exit 1; fi
     count=$((count+1))
 done
@@ -26,7 +26,7 @@ apk_android_verify_jni_inventory 0 "$off"; count=$((count+1))
 apk_android_verify_jni_inventory 1 "$on"; count=$((count+1))
 apk_android_verify_jni_inventory 0 "$off"$'\n'"0003 T ${prefix}nativeDiscardAuthenticatedGitState"; count=$((count+1))
 apk_android_verify_jni_inventory 1 "$on"$'\n0004 T ANativeActivity_onCreate'; count=$((count+1))
-for extra in "${prefix}nativeProviderTransport" "${prefix}nativeOpenAI" "${prefix}nativeActionExtra"     "Java_other_Provider_nativeSend" "_ZNfoo_provider_openai_host_bar"; do
+for extra in "${prefix}nativeProviderTransport" "${prefix}nativeOpenAI" "${prefix}nativeActionExtra"     "Java_other_Provider_nativeSend" "_ZNfoo_provider_openai_host_bar" "_ZNfoo_provider_usage_receipt_bar"; do
     if apk_android_verify_jni_inventory 0 "$off"$'\n'"0004 T $extra" 2>/dev/null; then exit 1; fi
     if apk_android_verify_jni_inventory 1 "$on"$'\n'"0004 T $extra" 2>/dev/null; then exit 1; fi
     count=$((count+2))

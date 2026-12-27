@@ -77,39 +77,46 @@ final class PrivateDraftInputPolicy {
         return false;
     }
 
+    // Registration-only conservative token shapes shared by both profile and
+    // agent metadata. Existing historical labels are never rewritten.
+    private static final String[] PROVIDER_PREFIXES={
+        "sk-","sk_","ghp_","gho_","ghu_","ghs_","ghr_","github_pat_","glpat-",
+        "xoxb-","xoxp-","xapp-","xoxa-","xoxr-","xoxs-","api_key","apikey",
+        "token_","secret_","password_","bearer","api key","api-key","api token",
+        "token ","aiza","eyj","token-","secret-"
+    };
     /**
-     * Provider labels are nonsecret profile metadata, never credential input.
-     * Reject likely pasted tokens without constructing a String. The Gemini
-     * prefix check requires a substantial token-like suffix, so an ordinary
-     * name such as Aiza is not rejected.
+     * Registration guard only; not a general secret detector. Inspect the
+     * CharSequence directly using ASCII boundaries/case folding as in Rust.
      */
     static boolean looksCredentialLikeProviderName(CharSequence value){
-        if(looksCredentialLikeMetadata(value))return true;
         if(value==null)return false;
+        int asciiRun=0;
         for(int i=0;i<value.length();i++){
-            if(i>0&&wordChar(value.charAt(i-1)))continue;
-            if(prefixAt(value,i,"AIza")&&tokenSuffix(value,i+4)>=20)return true;
-            for(String prefix:new String[]{"bearer ","api_key=","api-key=","api key:","api key ","api token ","token "})
-                if(prefixAt(value,i,prefix)&&tokenSuffix(value,i+prefix.length())>=8)return true;
+            char c=value.charAt(i);
+            if(c=='@'||(c==':'&&i+2<value.length()
+                    &&value.charAt(i+1)=='/'&&value.charAt(i+2)=='/'))return true;
+            if(i==0||!asciiAlnum(value.charAt(i-1))){
+                for(String prefix:PROVIDER_PREFIXES)
+                    if(prefixAt(value,i,prefix))return true;
+            }
+            if(asciiAlnum(c)){
+                if(++asciiRun>24)return true;
+            }else asciiRun=0;
         }
         return false;
     }
+    private static boolean asciiAlnum(char c){
+        return (c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9');
+    }
     private static boolean prefixAt(CharSequence value,int start,String prefix){
         if(value.length()-start<prefix.length())return false;
-        for(int i=0;i<prefix.length();i++)
-            if(Character.toLowerCase(value.charAt(start+i))!=Character.toLowerCase(prefix.charAt(i)))return false;
-        return true;
-    }
-    private static int tokenSuffix(CharSequence value,int start){
-        int i=start;
-        while(i<value.length()&&value.charAt(i)==' ')i++;
-        int first=i;
-        while(i<value.length()){
-            char c=value.charAt(i);
-            if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_'||c=='-'||c=='.'))break;
-            i++;
+        for(int i=0;i<prefix.length();i++){
+            char c=value.charAt(start+i);
+            if(c>='A'&&c<='Z')c=(char)(c+('a'-'A'));
+            if(c!=prefix.charAt(i))return false;
         }
-        return i-first;
+        return true;
     }
     private static CharSequence prospectiveEdit(CharSequence destination,int dstart,int dend,
             CharSequence source,int start,int end){
@@ -127,25 +134,21 @@ final class PrivateDraftInputPolicy {
     static boolean fitsProviderNameReplacement(CharSequence destination,int dstart,int dend,
             CharSequence source,int start,int end,int cap){
         if(!fitsReplacement(destination,dstart,dend,source,start,end,cap))return false;
-        return !looksCredentialLikeProviderName(prospectiveEdit(destination,dstart,dend,source,start,end));
+        CharSequence proposed=prospectiveEdit(destination,dstart,dend,source,start,end);
+        if(looksCredentialLikeProviderName(proposed))return false;
+        // Unicode agent names keep alphanumeric and ordinary combining accent
+        // input; no control, format, URL, email or punctuation route.
+        for(int i=0;i<proposed.length();){
+            int c=Character.codePointAt(proposed,i);i+=Character.charCount(c);
+            if(!(Character.isAlphabetic(c)||Character.isDigit(c)||Character.getType(c)==Character.OTHER_NUMBER
+                    ||(c>=0x0300&&c<=0x036f)||c==' '||c=='-'||c=='_'))return false;
+        }
+        return true;
     }
 
-    /** Mirror the catalog's conservative token/long-segment guard before JNI. */
+    /** Both registration routes share the same conservative prefix/run guard. */
     static boolean looksCredentialLikeProviderProfileLabel(CharSequence value){
-        if(looksCredentialLikeProviderName(value))return true;
-        if(value==null)return false;
-        int segment=0;
-        for(int i=0;i<value.length();i++){
-            if(i==0||value.charAt(i-1)==' '){
-                for(String prefix:new String[]{"sk-","sk_","ghp_","gho_","github_pat_","glpat-",
-                        "xoxb-","xoxp-","aiza","eyj","bearer","api_key","apikey","token-","secret-"})
-                    if(prefixAt(value,i,prefix))return true;
-            }
-            char c=value.charAt(i);
-            if(c==' '||c=='-'||c=='_')segment=0;
-            else if(++segment>24)return true;
-        }
-        return false;
+        return looksCredentialLikeProviderName(value);
     }
 
     /** Profile labels are bounded ASCII descriptive labels; format remains Rust's authority. */

@@ -71,9 +71,20 @@ if response_child.is_file():
             "host response implementation stays inside desktop-only provider module")
 else:
     require(not response_child.is_file(), "no standalone response child before host integration")
+receipt = module.parent / "provider_usage_receipt.rs"
+receipt_declared = bool(re.search(r"\b(?:pub\s+)?mod\s+provider_usage_receipt\s*;", CORE_LIB))
+require(receipt_declared == receipt.is_file(), "host receipt module/file consistency")
+if receipt_declared:
+    receipt_cfg = '#[cfg(all(feature="provider-openai-host",any(target_os="linux",target_os="windows",target_os="macos")))]pubmodprovider_usage_receipt;'
+    require(declared and receipt_cfg in compact(CORE_LIB).replace(",)", ")"),
+            "usage receipt is independently desktop-only under host feature")
+else:
+    require(not receipt_declared, "no receipt module before host integration")
 android_rust = "\n".join(path.read_text() for path in (APP / "crates/rescue-android/src").rglob("*.rs"))
-for marker in ("provider_openai_host", "OPENAI_API_KEY", "api.openai.com", "/v1/responses",
-               "/v1/models", "probe-openai-models", "generate-openai-text"):
+for marker in ("provider_openai_host", "provider_usage_receipt", ".provider-usage.json",
+               ".provider-usage-key", ".provider-usage.lock", "OPENAI_API_KEY", "api.openai.com",
+               "/v1/responses", "/v1/models", "probe-openai-models", "generate-openai-text",
+               "preview-openai-text", "execute-openai-text"):
     require(marker not in android_rust and marker not in JAVA, "no host adapter/endpoint/key route in Android")
 require("provider_openai_host/text.rs" not in CORE_LIB
         and "provider_openai_host::text" not in CORE_LIB,
@@ -108,6 +119,27 @@ require("fitsProviderProfileLabelReplacement(" in compact(between(JAVA, "private
         "profile label whole-edit ASCII/segment filter")
 require("providerProfileInput(displayedTitle)" in compact(between(JAVA, "private void clearPrivateMetadataInput(", "private String ordinaryActionValue(")),
         "profile metadata cleared on lifecycle/navigation")
+
+accessible = (APP / "crates/rescue-android/src/ui/accessible.rs").read_text()
+for native in ("nativeResume", "nativeConfiguration"):
+    start = accessible.index("fn Java_dev_agentrescue_mobile_RescueActivity_" + native)
+    end = accessible.index("#[unsafe(no_mangle)]", start)
+    body = compact(accessible[start:end])
+    require(all(screen in body for screen in
+                ("Screen::ProviderRegistration", "Screen::ProviderProfileKind",
+                 "Screen::ProviderProfileRegistration", "Screen::ProviderProfileRemoval"))
+            and body.index("s.controller.close_profile_edit()") < body.index("render(env,&activity,s)"),
+            native + " retires profile draft before redraw")
+close = compact(between(accessible, "fn close_profile_edit(", "fn apply("))
+require(close.index("choose_screen(Screen::ProviderReadiness)") < close.index("refresh_provider_profiles()"),
+        "close metadata draft to refreshed readiness")
+click = compact(between(JAVA, "private View.OnClickListener click(final int action,final boolean reviewPageControl)", "private void clearPrivateMetadataInput("))
+require(click.index("canDispatchMountedAction(authForeground,actionRoot==root,view.isAttachedToWindow(),session)")
+        < click.index("nativeAction(session,action,ordinaryActionValue())"),
+        "stale mounted provider action cannot target replacement screen")
+lifecycle = compact(between(JAVA, "private void clearTransientLifecycleState(", "private void postAuthenticatedStatus("))
+require("LayoutPolicy.detachTransientReview(displayedTitle)" in lifecycle
+        and "root.removeAllViews()" in lifecycle, "transient provider root detached on OS lifecycle")
 
 build = compact(BUILD)
 require(build.index("cargotree--locked-p rescue-android".replace(" ", ""))

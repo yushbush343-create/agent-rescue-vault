@@ -8,16 +8,20 @@ prints matched values or payload contents.
 from pathlib import Path
 import re
 import sys
+import tempfile
 
 MAX_PAYLOAD = 256 * 1024 * 1024
 HOST_MARKERS = (
     b"OPENAI_API_KEY", b"api.openai.com", b"provider_openai_host",
     b"provider-openai-host", b"/v1/models", b"/v1/responses",
-    b"probe-openai-models", b"generate-openai-text",
+    b"probe-openai-models", b"generate-openai-text", b"preview-openai-text",
+    b"execute-openai-text", b"provider_usage_receipt", b"provider-usage-receipt",
+    b".provider-usage.json", b".provider-usage-key", b".provider-usage.lock",
 )
 KEY_SHAPES = (
-    re.compile(rb"(?<![A-Za-z0-9_-])sk-(?:(?:proj|svcacct|ant|or)-[A-Za-z0-9_-]{16,}|[A-Za-z0-9]{32,})"),
+    re.compile(rb"(?<![A-Za-z0-9_-])sk[-_](?:(?:proj|svcacct|ant|or)-[A-Za-z0-9_-]{16,}|[A-Za-z0-9]{32,})", re.I),
     re.compile(rb"(?<![A-Za-z0-9_-])AIza[A-Za-z0-9_-]{35}"),
+    re.compile(rb"(?<![A-Za-z0-9_-])(?:gh[pousr]_|github_pat_|glpat-|xox[abprs]-|xapp-)[A-Za-z0-9_-]{20,}", re.I),
 )
 
 
@@ -55,6 +59,11 @@ def self_test():
         (b"\x00sk-ant-" + b"X" * 30 + b"\x00", True),
         (b"\x00sk-or-" + b"X" * 30 + b"\x00", True),
         (b"\x00AIza" + b"X" * 35 + b"\x00", True),
+        (b"\x00sk_" + b"X" * 40 + b"\x00", True),
+        (b"\x00GHU_" + b"X" * 30 + b"\x00", True),
+        (b"\x00xapp-" + b"X" * 30 + b"\x00", True),
+        (b"\x00glpat-" + b"X" * 30 + b"\x00", True),
+        (b"\x00ghp_\x00sk-\x00xoxb-\x00", False),
     ]
     for marker in HOST_MARKERS:
         cases.extend(((b"\x00" + marker + b"\x00", True),
@@ -62,7 +71,31 @@ def self_test():
     for payload, rejected in cases:
         if bool(violation(payload)) != rejected:
             raise SystemExit("Provider APK payload synthetic regression failed")
-    print(f"Provider APK payload policy: {len(cases)} cases passed")
+    # Exercise actual file-reading/failure path on synthetic payloads only.
+    checked = len(cases)
+    with tempfile.TemporaryDirectory(prefix="provider-payload-test-") as stage:
+        path = Path(stage) / "fixture.bin"
+        path.write_bytes(b"offline provider display metadata")
+        check_file(path)
+        checked += 1
+        for sample in (b"sk-" + b"X" * 40, b".provider-usage.json", b""):
+            path.write_bytes(sample)
+            try:
+                check_file(path)
+            except SystemExit as error:
+                if sample and sample.decode("ascii") in str(error):
+                    raise SystemExit("Provider APK payload failure disclosed match")
+                checked += 1
+            else:
+                raise SystemExit("Provider APK payload failed to reject synthetic file")
+        path.unlink()
+        try:
+            check_file(path)
+        except SystemExit:
+            checked += 1
+        else:
+            raise SystemExit("Provider APK payload accepted missing file")
+    print(f"Provider APK payload policy: {checked} cases passed")
 
 
 if __name__ == "__main__":

@@ -97,3 +97,42 @@ activation; try synthetic long-segment/credential-like and multibyte
 pastes without any genuine token. Confirm only descriptive labels persist
 and no network/provider account action starts. Verify the actual packaged
 payload gate in both APK feature variants.
+
+## QA31 wave 3: final registration and host receipt audit
+
+The offline screen inventory and exact field names are unchanged. New
+registrations use the same conservative token-shape rules for both
+Agent display name (128 UTF-8 bytes, Unicode alphanumeric/ordinary
+combining accents) and Profile label (64 ASCII bytes, existing format).
+Known provider/Git/Slack/password/token prefixes are recognized at the
+start or after a non-ASCII-alphanumeric boundary with ASCII
+case-insensitive comparison; email/URL-like shapes and contiguous ASCII
+alphanumeric runs longer than 24 are refused. The prospective edit and
+pre-JNI submission guard inspect characters without creating immutable
+secret-shaped Strings. Intermediate empty or edge-space edits are allowed;
+Rust validates the final registration and retains historical previously
+accepted labels privately without rewriting them. This remains a
+conservative guard, not a general secret detector.
+
+The source contract now checks provider_usage_receipt independently uses
+the explicit desktop OS allowlist under provider-openai-host, alongside
+the existing host text child. Android source must not import either
+host module or expose their endpoint, key environment, CLI execute/preview
+route or receipt storage paths. Existing native resume/configuration
+close profile drafts and refresh readiness before rendering; Java
+detaches transient private roots, and stale mounted actions require the
+current foreground attached root. These cross-language checks are static
+source assertions, not device lifecycle execution.
+
+The resolved Android-target Cargo feature graph for both variants was
+checked with host text and receipt sources present. Packaging also rejects
+host receipt module/filename and exact CLI request markers in the actual
+DEX/native release payload, alongside known provider credential markers.
+The bounded payload scanner tests synthetic bytes and actual synthetic
+files (including missing/empty/failing payloads). Failure messages expose
+only the category, not matched bytes. The exact JNI export inventory is
+unchanged; existing authenticated Git is a separate opt-in feature.
+
+No provider key, account, receipt transfer to Android, live inference,
+generation, network operation or deployment is introduced. Physical
+Android capture/autofill/IME and stale lifecycle acceptance remain pending.

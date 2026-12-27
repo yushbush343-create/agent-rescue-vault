@@ -63,9 +63,9 @@ public final class PrivateDraftInputPolicyTest {
         ok(PrivateDraftInputPolicy.byteCap(provider,"Token")==0);
         ok(PrivateDraftInputPolicy.byteCap("Provider readiness","Agent display name")==0);
         ok(PrivateDraftInputPolicy.byteCap("Agents","Agent display name")==0);
-        ok(!PrivateDraftInputPolicy.looksCredentialLikeProviderName("Agent Aiza"));
+        ok(PrivateDraftInputPolicy.looksCredentialLikeProviderName("Agent Aiza"));
         ok(!PrivateDraftInputPolicy.looksCredentialLikeProviderName("OpenAI planner"));
-        ok(!PrivateDraftInputPolicy.looksCredentialLikeProviderName("Bearer team"));
+        ok(PrivateDraftInputPolicy.looksCredentialLikeProviderName("Bearer team"));
         for(String fake:new String[]{"sk-test-only","SK-ANT-dummy","sk-or-test-only","ghp_dummy",
                 "Agent AIza"+"x".repeat(30),"Bearer dummy_only_123","api_key=dummy_only_123"}){
             ok(PrivateDraftInputPolicy.looksCredentialLikeProviderName(fake));
@@ -101,6 +101,26 @@ public final class PrivateDraftInputPolicyTest {
         ok(!PrivateDraftInputPolicy.fitsProviderProfileLabelReplacement("",0,0,"AIza"+"x".repeat(30),0,34,64));
         ok(PrivateDraftInputPolicy.fitsProviderProfileLabelReplacement("",0,0,"Dev profile_1",0,13,64));
         ok(PrivateDraftInputPolicy.fitsProviderProfileLabelReplacement("Dev",0,3,"",0,0,64));
+        // New registrations use identical conservative prefix boundaries and
+        // long-ASCII-run guards across profile labels and Unicode agent names.
+        for(String fake:new String[]{"Agent-sk_dummy","Planner_GHS_dummy","José-xapp-dummy",
+                "Dev-XOXA-dummy","Dev_XOXR-dummy","Dev-xoxs-dummy","Agent-password_dummy",
+                "Demo_token_dummy","Demo-secret_dummy","Demo-APIKEY","Example-glpat-dummy",
+                "Demo-GHR_dummy","Demo-EYJdummy","Name@host","Local://fixture","x".repeat(25),
+                "Agent_"+"x".repeat(25),"Name-éghu_dummy"}){
+            ok(PrivateDraftInputPolicy.looksCredentialLikeProviderName(fake));
+            ok(PrivateDraftInputPolicy.looksCredentialLikeProviderProfileLabel(fake));
+            ok(!PrivateDraftInputPolicy.fitsProviderNameReplacement("",0,0,fake,0,fake.length(),128));
+        }
+        ok(!PrivateDraftInputPolicy.looksCredentialLikeProviderName("task-board"));
+        ok(!PrivateDraftInputPolicy.looksCredentialLikeProviderName("Mask designer"));
+        ok(!PrivateDraftInputPolicy.looksCredentialLikeProviderName("a".repeat(24)+"-"+"b".repeat(24)));
+        ok(PrivateDraftInputPolicy.fitsProviderNameReplacement("",0,0,"Jose\u0301",0,5,128));
+        ok(PrivateDraftInputPolicy.fitsProviderNameReplacement("",0,0,"日本語 Agent",0,9,128));
+        ok(!PrivateDraftInputPolicy.fitsProviderNameReplacement("",0,0,"Agent\u202e",0,6,128));
+        ok(!PrivateDraftInputPolicy.fitsProviderNameReplacement("",0,0,"Agent@example",0,13,128));
+        ok(!PrivateDraftInputPolicy.fitsProviderProfileLabelReplacement("Demo-",5,5,"xapp-dummy",0,10,64));
+        ok(!PrivateDraftInputPolicy.fitsProviderNameReplacement("Dev_",4,4,"password_dummy",0,14,128));
         System.out.println("Private draft input policy: "+checked+" cases passed");
     }
 }
