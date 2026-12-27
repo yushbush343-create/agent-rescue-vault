@@ -57,6 +57,28 @@ impl GitSnapshotSource {
 ///     commit_id: "a".repeat(40),
 /// };
 /// ```
+#[cfg_attr(
+    feature = "authenticated-git",
+    doc = r#"
+An approved authenticated note is a distinct read artifact, not a checkout
+snapshot, even when its owner, repository, branch and object IDs match.
+
+```compile_fail
+use rescue_core::{git_authenticated_transport::ApprovedAuthenticatedGitNote,
+    git_checkout_rehearsal::prepare_private_checkout};
+fn cannot_checkout(note: &ApprovedAuthenticatedGitNote) {
+    let _ = prepare_private_checkout(note, note.commit_id(), "review-001", &[]);
+}
+```
+"#
+)]
+/// A private memory copy is likewise not a checkout snapshot:
+/// ```compile_fail
+/// use rescue_core::{memory_library::LibraryNote, git_checkout_rehearsal::prepare_private_checkout};
+/// fn cannot_checkout(note: &LibraryNote) {
+///     let _ = prepare_private_checkout(note, &"a".repeat(40), "review-001", &[]);
+/// }
+/// ```
 pub struct VerifiedPublicGitSnapshot {
     source: GitSnapshotSource,
     snapshot: VerifiedTreeSnapshot,
@@ -376,3 +398,7 @@ mod comparison_origin_tests {
         assert!(compare_git_snapshots(&synthetic, &local, &oid, &oid).is_err());
     }
 }
+
+#[cfg(all(test, feature = "authenticated-git"))]
+#[path = "../tests/support/qa30_checkout_authenticated_identity.rs"]
+mod authenticated_checkout_identity_tests;
