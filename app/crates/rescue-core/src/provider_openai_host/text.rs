@@ -187,6 +187,11 @@ pub struct AuthorizedOpenAiText {
     review: OpenAiTextReview,
     credential: OpenAiHostCredential,
 }
+impl AuthorizedOpenAiText {
+    pub(crate) fn review_digest(&self) -> &str {
+        self.review.digest()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenAiTextStatus {
@@ -518,6 +523,66 @@ pub fn execute_openai_text(
     grant: AuthorizedOpenAiText,
 ) -> Result<OpenAiTextOutcome, OpenAiResponseError> {
     execute_with_transport(grant, &mut HardenedTextHttps)
+}
+
+/// Exercise the actual sealed adapter boundary against a one-call synthetic
+/// transport, using the exact owned authorization. Never available outside tests.
+#[cfg(test)]
+pub(crate) fn execute_openai_text_fixture(
+    grant: AuthorizedOpenAiText,
+    status: OpenAiTextStatus,
+) -> Result<OpenAiTextOutcome, OpenAiResponseError> {
+    struct Fixture {
+        body: Zeroizing<Vec<u8>>,
+        bearer: Zeroizing<String>,
+        reply: Option<Result<HttpReply, ()>>,
+    }
+    impl TextTransport for Fixture {
+        fn post(
+            &mut self,
+            endpoint: &str,
+            authorization: &str,
+            body: &[u8],
+        ) -> Result<HttpReply, ()> {
+            assert_eq!(endpoint, RESPONSE_ENDPOINT);
+            assert!(authorization == self.bearer.as_str());
+            assert!(body == self.body.as_slice());
+            self.reply.take().expect("unexpected adapter retry")
+        }
+    }
+    let reply = match status {
+        OpenAiTextStatus::Completed | OpenAiTextStatus::Incomplete => {
+            let status = if status == OpenAiTextStatus::Completed {
+                "completed"
+            } else {
+                "incomplete"
+            };
+            let data = serde_json::json!({"object":"response","status":status,"model":grant.review.model(),
+                  "output":[{"type":"message","role":"assistant","status":"completed",
+                  "content":[{"type":"output_text","text":"synthetic private response"}]}]});
+            Ok(HttpReply {
+                status: 200,
+                content_type: Some("application/json".into()),
+                encoding: None,
+                body: serde_json::to_vec(&data).expect("fixture encoding"),
+            })
+        }
+        OpenAiTextStatus::Rejected => Ok(HttpReply {
+            status: 429,
+            content_type: None,
+            encoding: None,
+            body: vec![],
+        }),
+        OpenAiTextStatus::Unknown => Err(()),
+    };
+    let mut fixture = Fixture {
+        body: Zeroizing::new(grant.review.body.to_vec()),
+        bearer: grant.credential.bearer(),
+        reply: Some(reply),
+    };
+    let result = execute_with_transport(grant, &mut fixture);
+    assert!(fixture.reply.is_none(), "adapter did not dispatch fixture");
+    result
 }
 
 #[cfg(test)]

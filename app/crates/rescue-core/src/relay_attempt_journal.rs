@@ -2,12 +2,16 @@
 //! Uncertain row is written before any possible dispatch, and never implies
 //! that a provider request was sent, accepted or charged. Production mock
 //! finalization accepts only sealed local mock proof. Provider reservations
-//! persist keyed opaque tags; terminal provider proof is test-only until
-//! a transport can bind a unique actual dispatch, never a digest-only claim. The trusted private root and MAC
-//! cannot prevent a hostile same-UID actor rolling back/deleting both files.
+//! persist keyed opaque tags; terminal provider proof is minted only inside
+//! the exact consuming adapter invocation, never from a caller supplied outcome.
+//! The trusted private root and MAC cannot prevent a hostile same-UID actor
+//! rolling back/deleting both files.
 use crate::{
     RescueError, Result, open_regular,
-    provider_openai_host::OpenAiTextStatus,
+    provider_openai_host::{
+        AuthorizedOpenAiText, OpenAiResponseError, OpenAiTextOutcome, OpenAiTextStatus,
+        execute_openai_text,
+    },
     relay_mock_backend::RelayMockCompletion,
     relay_protocol::{RelayMockTextStatus, catalog_review_digest},
     relay_session::{ConsumedRelayGrant, RelayScope},
@@ -431,11 +435,9 @@ impl RelayDispatchAuthorization {
         &self.attempt
     }
 }
-/// Future transport must issue this sealed, exact dispatch-bound proof at
-/// the execution boundary. A digest-only provider outcome cannot identify
-/// a unique invocation. No production constructor exists in this wave.
-#[allow(dead_code)]
-pub(crate) struct ProviderVerifiedOutcome {
+/// Private sealed proof minted inside the exact consuming adapter invocation.
+/// No crate-wide constructor accepts a caller-provided outcome.
+struct ProviderVerifiedOutcome {
     identity: RootIdentity,
     attempt: AttemptData,
     status: OpenAiTextStatus,
@@ -448,6 +450,19 @@ impl ProviderVerifiedOutcome {
             attempt: auth.attempt.data.clone(),
             status,
         }
+    }
+}
+/// Verified metadata only, never a provider response, usage or billing claim.
+/// An uncertain outcome means the attempt remains spent; no retry follows.
+pub struct ProviderDispatchObservation {
+    attempt: RelayAttempt,
+}
+impl ProviderDispatchObservation {
+    pub fn state(&self) -> RelayAttemptState {
+        self.attempt.state()
+    }
+    pub fn attempt(&self) -> &RelayAttempt {
+        &self.attempt
     }
 }
 /// Existing owner-only Unix root. Listing never initializes lock, key or
@@ -601,12 +616,73 @@ impl RelayAttemptJournal {
         self.save(identity, &lock, &key.ok_or_else(invalid)?, attempts)?;
         Ok(RelayAttempt { data: updated })
     }
+    /// Consume exact durable authority and exact independently authorized
+    /// adapter input. The fixed adapter is invoked at most once within this
+    /// private boundary; no externally supplied observation or callback.
+    pub(crate) fn execute_provider(
+        &self,
+        auth: RelayDispatchAuthorization,
+        grant: AuthorizedOpenAiText,
+    ) -> Result<ProviderDispatchObservation> {
+        self.execute_provider_with(auth, grant, execute_openai_text)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn execute_provider_fixture(
+        &self,
+        auth: RelayDispatchAuthorization,
+        grant: AuthorizedOpenAiText,
+        status: OpenAiTextStatus,
+    ) -> Result<ProviderDispatchObservation> {
+        self.execute_provider_with(auth, grant, |grant| {
+            crate::provider_openai_host::execute_openai_text_fixture(grant, status)
+        })
+    }
+
+    // Only this module owns the invoking seam. Production always uses the
+    // fixed host HTTPS adapter; tests can model corruption during dispatch.
+    fn execute_provider_with(
+        &self,
+        auth: RelayDispatchAuthorization,
+        grant: AuthorizedOpenAiText,
+        invoke: impl FnOnce(
+            AuthorizedOpenAiText,
+        ) -> std::result::Result<OpenAiTextOutcome, OpenAiResponseError>,
+    ) -> Result<ProviderDispatchObservation> {
+        if auth.provider_digest.as_deref() != Some(grant.review_digest())
+            || auth.attempt.state() != RelayAttemptState::ProviderUncertain
+        {
+            return Err(invalid());
+        }
+        self.check_reserved(&auth)?;
+        let outcome = invoke(grant);
+        let status = match outcome {
+            Ok(outcome) if auth.provider_digest.as_deref() == Some(outcome.review_digest()) => {
+                outcome.status()
+            }
+            _ => OpenAiTextStatus::Unknown,
+        };
+        // Raw response/model/text/usage never leave this scope, are never
+        // serialized or included in journal diagnostics.
+        if status == OpenAiTextStatus::Unknown {
+            self.check_reserved(&auth)?;
+            return Ok(ProviderDispatchObservation {
+                attempt: auth.attempt,
+            });
+        }
+        let proof = ProviderVerifiedOutcome {
+            identity: auth.identity.clone(),
+            attempt: auth.attempt.data.clone(),
+            status,
+        };
+        let attempt = self.finish_provider(auth, proof)?;
+        Ok(ProviderDispatchObservation { attempt })
+    }
+
     /// Metadata-only transition requiring a sealed proof tied to the exact
     /// root and reserved attempt. Unknown transport outcomes remain uncertain.
-    /// Deliberately unavailable to a production caller until a transport
-    /// boundary can issue the proof without accepting caller-provided claims.
-    #[allow(dead_code)]
-    pub(crate) fn finish_provider(
+    /// Only the private consuming adapter boundary may issue the proof.
+    fn finish_provider(
         &self,
         authorization: RelayDispatchAuthorization,
         proof: ProviderVerifiedOutcome,
@@ -1284,6 +1360,199 @@ mod provider_tests {
         registry
             .consume_text(&bearer, "private-project-label", id, &digest)
             .unwrap()
+    }
+    fn authorized(prompt: &str) -> AuthorizedOpenAiText {
+        use crate::provider_openai_host::{OpenAiHostCredential, OpenAiTextReview};
+        let review = OpenAiTextReview::prepare("fixture-model", prompt, 32).unwrap();
+        let digest = review.digest().to_owned();
+        review
+            .confirm(
+                &digest,
+                OpenAiHostCredential::new("fixture-only-not-real-key".into()).unwrap(),
+            )
+            .unwrap()
+    }
+    #[test]
+    fn fixed_adapter_fixture_seals_only_exact_consumed_invocation() {
+        let dir = private_temp();
+        let journal = RelayAttemptJournal::new(dir.path());
+        for (i, status, state) in [
+            (
+                1,
+                OpenAiTextStatus::Completed,
+                RelayAttemptState::ProviderObservedCompleted,
+            ),
+            (
+                2,
+                OpenAiTextStatus::Incomplete,
+                RelayAttemptState::ProviderObservedIncomplete,
+            ),
+            (
+                3,
+                OpenAiTextStatus::Rejected,
+                RelayAttemptState::ProviderObservedRejected,
+            ),
+            (
+                4,
+                OpenAiTextStatus::Unknown,
+                RelayAttemptState::ProviderUncertain,
+            ),
+        ] {
+            let id = format!("{i:032x}");
+            let grant_auth = authorized("private synthetic prompt");
+            let digest = grant_auth.review_digest().to_owned();
+            let auth = journal.reserve_provider(grant(&id), &digest).unwrap();
+            let result = journal
+                .execute_provider_fixture(auth, grant_auth, status)
+                .unwrap();
+            assert_eq!(result.state(), state);
+            assert_eq!(result.attempt().state(), state);
+            assert!(
+                RelayAttemptJournal::new(dir.path())
+                    .reserve_provider(grant(&id), &digest)
+                    .is_err()
+            );
+        }
+        let counts = RelayAttemptJournal::new(dir.path()).summary().unwrap();
+        assert_eq!(counts.provider_observed_count(), 3);
+        assert_eq!(counts.provider_uncertain_count(), 1);
+        let stored = fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        for forbidden in [
+            "fixture-model",
+            "private synthetic prompt",
+            "synthetic private response",
+            "fixture-only-not-real-key",
+            "usage",
+            "private-project-label",
+        ] {
+            assert!(!stored.contains(forbidden));
+        }
+    }
+    #[test]
+    fn wrong_review_root_and_pre_dispatch_tampering_never_invoke_adapter() {
+        let dir = private_temp();
+        let other = private_temp();
+        let journal = RelayAttemptJournal::new(dir.path());
+        let digest = authorized("exact fixture").review_digest().to_owned();
+        let a = journal
+            .reserve_provider(grant(&"1".repeat(32)), &digest)
+            .unwrap();
+        assert!(
+            journal
+                .execute_provider_with(a, authorized("changed fixture"), |_| panic!(
+                    "wrong digest dispatched"
+                ))
+                .is_err()
+        );
+        let b = journal
+            .reserve_provider(grant(&"2".repeat(32)), &digest)
+            .unwrap();
+        assert!(
+            RelayAttemptJournal::new(other.path())
+                .execute_provider_with(b, authorized("exact fixture"), |_| panic!(
+                    "wrong root dispatched"
+                ))
+                .is_err()
+        );
+        assert_eq!(journal.summary().unwrap().provider_uncertain_count(), 2);
+        let c = journal
+            .reserve_provider(grant(&"3".repeat(32)), &digest)
+            .unwrap();
+        fs::write(dir.path().join(FILE_NAME), b"tampered").unwrap();
+        assert!(
+            journal
+                .execute_provider_with(c, authorized("exact fixture"), |_| panic!(
+                    "corrupt journal dispatched"
+                ))
+                .is_err()
+        );
+        assert!(journal.summary().is_err());
+    }
+    #[test]
+    fn corruption_during_dispatch_refuses_observation_and_replay() {
+        let dir = private_temp();
+        let journal = RelayAttemptJournal::new(dir.path());
+        let id = "1".repeat(32);
+        let g = authorized("exact fixture");
+        let digest = g.review_digest().to_owned();
+        let a = journal.reserve_provider(grant(&id), &digest).unwrap();
+        let mut calls = 0;
+        let result = journal.execute_provider_with(a, g, |g| {
+            calls += 1;
+            let outcome = crate::provider_openai_host::execute_openai_text_fixture(
+                g,
+                OpenAiTextStatus::Completed,
+            );
+            fs::write(dir.path().join(FILE_NAME), b"corrupt during dispatch").unwrap();
+            outcome
+        });
+        assert_eq!(calls, 1);
+        assert!(result.is_err());
+        assert!(
+            RelayAttemptJournal::new(dir.path())
+                .reserve_provider(grant(&id), &digest)
+                .is_err()
+        );
+        assert!(journal.summary().is_err());
+    }
+    #[test]
+    fn interrupted_after_adapter_return_never_reconstructs_dispatch_authority() {
+        let dir = private_temp();
+        let journal = RelayAttemptJournal::new(dir.path());
+        let id = "1".repeat(32);
+        let g = authorized("exact fixture");
+        let digest = g.review_digest().to_owned();
+        let a = journal.reserve_provider(grant(&id), &digest).unwrap();
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = journal.execute_provider_with(a, g, |g| {
+                let result = crate::provider_openai_host::execute_openai_text_fixture(
+                    g,
+                    OpenAiTextStatus::Completed,
+                )
+                .unwrap();
+                assert_eq!(result.status(), OpenAiTextStatus::Completed);
+                panic!("synthetic interruption before durable finalize");
+            });
+        }));
+        assert!(interrupted.is_err());
+        let reopened = RelayAttemptJournal::new(dir.path());
+        assert_eq!(reopened.summary().unwrap().provider_uncertain_count(), 1);
+        assert_eq!(reopened.summary().unwrap().provider_observed_count(), 0);
+        assert!(reopened.reserve_provider(grant(&id), &digest).is_err());
+    }
+
+    #[test]
+    fn concurrent_distinct_adapter_outcomes_are_root_bound_and_not_lost() {
+        let dir = private_temp();
+        let journal = RelayAttemptJournal::new(dir.path());
+        let digest = authorized("same fixture").review_digest().to_owned();
+        std::thread::scope(|scope| {
+            let jobs = (1..=8)
+                .map(|i| {
+                    let auth = journal
+                        .reserve_provider(grant(&format!("{i:032x}")), &digest)
+                        .unwrap();
+                    let journal = &journal;
+                    scope.spawn(move || {
+                        journal
+                            .execute_provider_fixture(
+                                auth,
+                                authorized("same fixture"),
+                                OpenAiTextStatus::Completed,
+                            )
+                            .unwrap()
+                            .state()
+                    })
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                jobs.into_iter()
+                    .all(|job| job.join().unwrap() == RelayAttemptState::ProviderObservedCompleted)
+            );
+        });
+        let counts = RelayAttemptJournal::new(dir.path()).summary().unwrap();
+        assert_eq!(counts.provider_observed_count(), 8);
+        assert_eq!(counts.total_count(), 8);
     }
     #[test]
     fn provider_crash_restart_cross_mode_replay_and_private_binding() {
