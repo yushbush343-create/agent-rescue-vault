@@ -1,11 +1,12 @@
 //! Host-only durable metadata for one-time relay attempts. A persisted
 //! Uncertain row is written before any possible dispatch, and never implies
-//! that a provider request was sent, accepted or charged. W1 exposes no
-//! worker or terminal success transition. The trusted private root and MAC
+//! that a provider request was sent, accepted or charged. Only sealed local
+//! mock completion can finalize a row. The trusted private root and MAC
 //! cannot prevent a hostile same-UID actor rolling back/deleting both files.
 use crate::{
     RescueError, Result, open_regular,
-    relay_protocol::catalog_review_digest,
+    relay_mock_backend::RelayMockCompletion,
+    relay_protocol::{RelayMockTextStatus, catalog_review_digest},
     relay_session::{ConsumedRelayGrant, RelayScope},
 };
 use fs2::FileExt;
@@ -40,6 +41,8 @@ pub enum RelayAttemptOperation {
 #[serde(rename_all = "snake_case")]
 pub enum RelayAttemptState {
     Uncertain,
+    /// The isolated deterministic mock ran; never a provider completion.
+    MockCompleted,
 }
 /// Historical metadata, never a reusable dispatch capability.
 #[derive(Clone, PartialEq, Eq)]
@@ -332,11 +335,11 @@ fn new_key(root: &Path) -> Result<[u8; 32]> {
     Ok(key)
 }
 /// A consumed session grant retained with the exact durable uncertainty
-/// reservation. There is no public way to extract or execute this authority
-/// in W1 and it cannot be reconstructed from persisted records.
+/// reservation. No public way to extract or execute this authority; the
+/// private mock router can consume it only once, never reconstruct from disk.
 pub struct RelayDispatchAuthorization {
-    _grant: ConsumedRelayGrant,
-    _identity: RootIdentity,
+    grant: ConsumedRelayGrant,
+    identity: RootIdentity,
     attempt: RelayAttempt,
 }
 impl RelayDispatchAuthorization {
@@ -380,10 +383,86 @@ impl RelayAttemptJournal {
         let binding = AttemptBinding::from_grant(&grant)?;
         let (identity, attempt) = self.reserve_binding(binding)?;
         Ok(RelayDispatchAuthorization {
-            _grant: grant,
-            _identity: identity,
+            grant,
+            identity,
             attempt,
         })
+    }
+    /// Recheck exact write-ahead Uncertain state before local mock work.
+    /// This read-only check does not create or repair a lost journal/lock.
+    pub(crate) fn check_reserved(&self, authorization: &RelayDispatchAuthorization) -> Result<()> {
+        let identity = &authorization.identity;
+        let lock = self.lock_authorized(authorization, false)?;
+        let (key, attempts) = load(identity)?;
+        if key.is_none() || !attempts.contains(&authorization.attempt.data) {
+            return Err(invalid());
+        }
+        check_lock(&identity.path, &lock)?;
+        if RootIdentity::capture(&self.root)? != *identity {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    /// Consume one opaque dispatch authority and exact sealed local mock proof.
+    /// No wire response or caller-supplied status can perform this transition.
+    /// Failure leaves the reservation spent; never retry or claim provider
+    /// success. A final journal sync failure may already have published a
+    /// terminal mock receipt; errors remain conservative.
+    pub(crate) fn finish_mock(
+        &self,
+        authorization: RelayDispatchAuthorization,
+        proof: &RelayMockCompletion,
+    ) -> Result<RelayAttempt> {
+        let expected = &authorization.attempt.data;
+        if proof.request_id() != expected.binding.request_id
+            || proof.review_digest() != expected.binding.review_digest
+            || proof.operation() != expected.binding.operation
+            || proof.status() != RelayMockTextStatus::MockCompleted
+        {
+            return Err(invalid());
+        }
+        let lock = self.lock_authorized(&authorization, true)?;
+        let identity = &authorization.identity;
+        let (key, mut attempts) = load(identity)?;
+        let record = attempts
+            .iter_mut()
+            .find(|r| r.sequence == expected.sequence)
+            .ok_or_else(invalid)?;
+        if record != expected {
+            return Err(invalid());
+        }
+        record.state = RelayAttemptState::MockCompleted;
+        let updated = record.clone();
+        self.save(identity, &lock, &key.ok_or_else(invalid)?, attempts)?;
+        Ok(RelayAttempt { data: updated })
+    }
+    fn lock_authorized(
+        &self,
+        authorization: &RelayDispatchAuthorization,
+        write: bool,
+    ) -> Result<File> {
+        let identity = &authorization.identity;
+        if RootIdentity::capture(&self.root)? != *identity
+            || authorization.attempt.data.state != RelayAttemptState::Uncertain
+            || AttemptBinding::from_grant(&authorization.grant)?
+                != authorization.attempt.data.binding
+        {
+            return Err(invalid());
+        }
+        // A previously reserved request must not recreate a deleted lock or
+        // key, even if the entire previous journal vanished.
+        let lock = open_existing(&identity.path, LOCK, write)?.ok_or_else(invalid)?;
+        if write {
+            FileExt::lock_exclusive(&lock)?;
+        } else {
+            FileExt::lock_shared(&lock)?;
+        }
+        check_lock(&identity.path, &lock)?;
+        if RootIdentity::capture(&self.root)? != *identity {
+            return Err(invalid());
+        }
+        Ok(lock)
     }
     fn reserve_binding(&self, binding: AttemptBinding) -> Result<(RootIdentity, RelayAttempt)> {
         binding.validate()?;
@@ -410,9 +489,19 @@ impl RelayAttemptJournal {
             Some(k) => k,
             None => new_key(&identity.path)?,
         };
+        self.save(&identity, &lock, &key, attempts)?;
+        Ok((identity, RelayAttempt { data }))
+    }
+    fn save(
+        &self,
+        identity: &RootIdentity,
+        lock: &File,
+        key: &[u8; 32],
+        attempts: Vec<AttemptData>,
+    ) -> Result<()> {
         let envelope = Envelope {
             version: 1,
-            mac: identity.mac(&key, &attempts)?,
+            mac: identity.mac(key, &attempts)?,
             attempts,
         };
         let bytes = serde_json::to_vec(&envelope)?;
@@ -422,14 +511,13 @@ impl RelayAttemptJournal {
         let mut temp = tempfile::NamedTempFile::new_in(&identity.path)?;
         temp.write_all(&bytes)?;
         temp.as_file().sync_all()?;
-        check_lock(&identity.path, &lock)?;
-        if RootIdentity::capture(&self.root)? != identity {
+        check_lock(&identity.path, lock)?;
+        if RootIdentity::capture(&self.root)? != *identity {
             return Err(invalid());
         }
         temp.persist(identity.path.join(FILE_NAME))
             .map_err(|e| e.error)?;
-        sync_root(&identity.path)?;
-        Ok((identity, RelayAttempt { data }))
+        sync_root(&identity.path)
     }
 }
 #[cfg(all(test, unix))]
@@ -484,6 +572,208 @@ mod grant_tests {
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         dir
     }
+    #[test]
+    fn reservation_rechecks_exact_current_state_in_same_root() {
+        let dir = private_temp();
+        let store = RelayAttemptJournal::new(dir.path());
+        let registry = RelaySessionRegistry::new().unwrap();
+        let id = "1".repeat(32);
+        let bearer = registry
+            .issue("project", RelayScope::CatalogRead, Duration::from_secs(60))
+            .unwrap();
+        let auth = store
+            .reserve(registry.consume_catalog(&bearer, "project", &id).unwrap())
+            .unwrap();
+        store.check_reserved(&auth).unwrap();
+        let other = private_temp();
+        assert!(
+            RelayAttemptJournal::new(other.path())
+                .check_reserved(&auth)
+                .is_err()
+        );
+        assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
+        fs::remove_file(dir.path().join(KEY)).unwrap();
+        assert!(store.check_reserved(&auth).is_err());
+        assert!(!dir.path().join(KEY).exists());
+    }
+
+    #[test]
+    fn matching_sealed_mock_completion_reopens_without_provider_claim() {
+        use crate::relay_mock_backend::fixture_mock_completion;
+        let dir = private_temp();
+        let store = RelayAttemptJournal::new(dir.path());
+        let registry = RelaySessionRegistry::new().unwrap();
+        let id = "1".repeat(32);
+        let bearer = registry
+            .issue("project", RelayScope::CatalogRead, Duration::from_secs(60))
+            .unwrap();
+        let auth = store
+            .reserve(registry.consume_catalog(&bearer, "project", &id).unwrap())
+            .unwrap();
+        let digest = auth.attempt().review_digest().to_owned();
+        let proof = fixture_mock_completion(&id, &digest, RelayAttemptOperation::Catalog);
+        store.check_reserved(&auth).unwrap();
+        let receipt = store.finish_mock(auth, &proof).unwrap();
+        assert_eq!(receipt.state(), RelayAttemptState::MockCompleted);
+        assert_eq!(receipt.review_digest(), digest);
+        assert_eq!(
+            RelayAttemptJournal::new(dir.path()).list().unwrap(),
+            vec![receipt]
+        );
+        let another = registry
+            .issue("project", RelayScope::CatalogRead, Duration::from_secs(60))
+            .unwrap();
+        assert!(
+            store
+                .reserve(registry.consume_catalog(&another, "project", &id).unwrap())
+                .is_err()
+        );
+        let stored = fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        assert!(
+            !stored.contains("project") && !stored.contains("usage") && !stored.contains("model")
+        );
+        assert!(stored.contains("mock_completed"));
+    }
+
+    #[test]
+    fn concurrent_distinct_mock_completions_preserve_each_reservation() {
+        use crate::relay_mock_backend::fixture_mock_completion;
+        let dir = private_temp();
+        let store = RelayAttemptJournal::new(dir.path());
+        let registry = RelaySessionRegistry::new().unwrap();
+        let bearer = registry
+            .issue("project", RelayScope::TextApproval, Duration::from_secs(60))
+            .unwrap();
+        let digest = "a".repeat(64);
+        let auths = (1..=8)
+            .map(|i| {
+                let id = format!("{i:032x}");
+                registry
+                    .approve_text(&bearer, "project", &id, &digest)
+                    .unwrap();
+                store
+                    .reserve(
+                        registry
+                            .consume_text(&bearer, "project", &id, &digest)
+                            .unwrap(),
+                    )
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        std::thread::scope(|s| {
+            let jobs = auths
+                .into_iter()
+                .map(|auth| {
+                    let store = &store;
+                    s.spawn(move || {
+                        let proof = fixture_mock_completion(
+                            auth.attempt().request_id(),
+                            auth.attempt().review_digest(),
+                            RelayAttemptOperation::Text,
+                        );
+                        store.check_reserved(&auth).unwrap();
+                        store.finish_mock(auth, &proof).unwrap()
+                    })
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                jobs.into_iter()
+                    .all(|j| j.join().unwrap().state() == RelayAttemptState::MockCompleted)
+            );
+        });
+        let records = store.list().unwrap();
+        assert_eq!(records.len(), 8);
+        assert!(
+            records
+                .iter()
+                .enumerate()
+                .all(|(i, r)| r.sequence() == i as u64 + 1
+                    && r.state() == RelayAttemptState::MockCompleted)
+        );
+    }
+
+    #[test]
+    fn mismatched_proof_and_lost_state_never_finalize_or_allow_retry() {
+        use crate::relay_mock_backend::fixture_mock_completion;
+        let dir = private_temp();
+        let store = RelayAttemptJournal::new(dir.path());
+        let registry = RelaySessionRegistry::new().unwrap();
+        let bearer = registry
+            .issue("project", RelayScope::CatalogRead, Duration::from_secs(60))
+            .unwrap();
+        for (i, mismatch) in [(1, "id"), (2, "digest"), (3, "operation")] {
+            let id = format!("{i:032x}");
+            let auth = store
+                .reserve(registry.consume_catalog(&bearer, "project", &id).unwrap())
+                .unwrap();
+            let digest = auth.attempt().review_digest().to_owned();
+            let other_id = "f".repeat(32);
+            let other_digest = "f".repeat(64);
+            let proof = fixture_mock_completion(
+                if mismatch == "id" { &other_id } else { &id },
+                if mismatch == "digest" {
+                    &other_digest
+                } else {
+                    &digest
+                },
+                if mismatch == "operation" {
+                    RelayAttemptOperation::Text
+                } else {
+                    RelayAttemptOperation::Catalog
+                },
+            );
+            let before = fs::read(dir.path().join(FILE_NAME)).unwrap();
+            assert!(store.finish_mock(auth, &proof).is_err());
+            assert_eq!(fs::read(dir.path().join(FILE_NAME)).unwrap(), before);
+        }
+        assert!(
+            store
+                .list()
+                .unwrap()
+                .iter()
+                .all(|r| r.state() == RelayAttemptState::Uncertain)
+        );
+        let id = "4".repeat(32);
+        let auth = store
+            .reserve(registry.consume_catalog(&bearer, "project", &id).unwrap())
+            .unwrap();
+        let proof = fixture_mock_completion(
+            &id,
+            auth.attempt().review_digest(),
+            RelayAttemptOperation::Catalog,
+        );
+        let other = private_temp();
+        assert!(
+            RelayAttemptJournal::new(other.path())
+                .finish_mock(auth, &proof)
+                .is_err()
+        );
+        assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
+        assert!(
+            store
+                .list()
+                .unwrap()
+                .iter()
+                .all(|r| r.state() == RelayAttemptState::Uncertain)
+        );
+        let id = "5".repeat(32);
+        let auth = store
+            .reserve(registry.consume_catalog(&bearer, "project", &id).unwrap())
+            .unwrap();
+        let proof = fixture_mock_completion(
+            &id,
+            auth.attempt().review_digest(),
+            RelayAttemptOperation::Catalog,
+        );
+        // Losing the lock after reservation must not create a new lock or
+        // rewrite the uncertainty row even with exact mock evidence.
+        let before = fs::read(dir.path().join(FILE_NAME)).unwrap();
+        fs::remove_file(dir.path().join(LOCK)).unwrap();
+        assert!(store.finish_mock(auth, &proof).is_err());
+        assert!(!dir.path().join(LOCK).exists());
+        assert_eq!(fs::read(dir.path().join(FILE_NAME)).unwrap(), before);
+    }
+
     #[test]
     fn exact_consumed_catalog_and_text_grants_persist_only_scope_digest_metadata() {
         let dir = private_temp();
