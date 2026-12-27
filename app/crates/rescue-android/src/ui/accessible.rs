@@ -90,6 +90,7 @@ enum Screen {
     BackendRelayReadiness,
     RelayScopeRehearsal,
     RelayConnectionReview,
+    RelayPairingReview,
     #[cfg(feature = "relay-catalog-client")]
     RelayCatalogObservation,
     ProviderRegistration,
@@ -247,6 +248,8 @@ enum Command {
     CloseRelayScopeRehearsal,
     OpenRelayConnectionReview,
     CloseRelayConnectionReview,
+    OpenRelayPairingReview,
+    CloseRelayPairingReview,
     #[cfg(feature = "relay-catalog-client")]
     ConfirmRelayCatalog(String),
     #[cfg(feature = "relay-catalog-client")]
@@ -1487,6 +1490,12 @@ struct RelayConnectionReviewState {
     #[cfg(feature = "relay-catalog-client")]
     provisioned: Option<ProvisionedRelayCatalog>,
 }
+// Ephemeral review only. Production has no trusted enrollment provisioner;
+// W2 will consume a validated typed pairing review, never a generic input.
+struct RelayPairingReviewState {
+    #[cfg(feature = "relay-pairing-client")]
+    review: Option<rescue_core::relay_https_client::RelayPairingReview>,
+}
 #[cfg(feature = "relay-catalog-client")]
 struct ProvisionedRelayCatalog {
     review: rescue_core::relay_https_client::RelayCatalogReview,
@@ -1556,6 +1565,7 @@ struct Controller {
     relay_preview: Option<RelayReadinessPreview>,
     relay_rehearsal: Option<RelayScopeRehearsal>,
     relay_connection_review: Option<RelayConnectionReviewState>,
+    relay_pairing_review: Option<RelayPairingReviewState>,
     #[cfg(feature = "relay-catalog-client")]
     relay_catalog_observation: Option<RelayCatalogObservationState>,
     profile_snapshot: Option<rescue_core::provider_catalog::ProviderProfileSnapshot>,
@@ -1701,6 +1711,7 @@ impl Controller {
             relay_preview: None,
             relay_rehearsal: None,
             relay_connection_review: None,
+            relay_pairing_review: None,
             #[cfg(feature = "relay-catalog-client")]
             relay_catalog_observation: None,
             profile_snapshot: None,
@@ -1927,6 +1938,7 @@ impl Controller {
             Screen::BackendRelayReadiness => Command::CloseBackendRelayReadiness,
             Screen::RelayScopeRehearsal => Command::CloseRelayScopeRehearsal,
             Screen::RelayConnectionReview => Command::CloseRelayConnectionReview,
+            Screen::RelayPairingReview => Command::CloseRelayPairingReview,
             #[cfg(feature = "relay-catalog-client")]
             Screen::RelayCatalogObservation => Command::CloseRelayCatalog,
             Screen::ProviderRegistration => Command::CancelProviderRegistration,
@@ -1987,9 +1999,13 @@ impl Controller {
                 Screen::BackendRelayReadiness
                     | Screen::RelayScopeRehearsal
                     | Screen::RelayConnectionReview
+                    | Screen::RelayPairingReview
             )
         {
             self.relay_preview = None;
+        }
+        if screen != Screen::RelayPairingReview {
+            self.relay_pairing_review = None;
         }
         if screen != Screen::RelayConnectionReview {
             self.relay_connection_review = None;
@@ -5991,6 +6007,7 @@ impl Controller {
                         | Screen::BackendRelayReadiness
                         | Screen::RelayScopeRehearsal
                         | Screen::RelayConnectionReview
+                        | Screen::RelayPairingReview
                         | Screen::ProviderRegistration
                         | Screen::ProviderProfileKind
                         | Screen::ProviderProfileRegistration
@@ -6227,6 +6244,40 @@ impl Controller {
                 } else {
                     self.close_profile_edit();
                 }
+            }
+            Command::OpenRelayPairingReview => {
+                if self.screen != Screen::BackendRelayReadiness {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "open backend relay readiness first",
+                    ));
+                }
+                if !self
+                    .relay_preview
+                    .as_ref()
+                    .is_some_and(|r| self.relay_preview_current(r))
+                {
+                    self.close_profile_edit();
+                    return Err(rescue_core::RescueError::Invalid("pairing scope changed"));
+                }
+                match self.build_relay_preview() {
+                    Ok(preview) => self.relay_preview = Some(preview),
+                    Err(_) => {
+                        self.ui.refresh();
+                        self.close_profile_edit();
+                        return Err(rescue_core::RescueError::Invalid("pairing scope changed"));
+                    }
+                }
+                self.relay_pairing_review = Some(RelayPairingReviewState {
+                    #[cfg(feature = "relay-pairing-client")]
+                    review: None,
+                });
+                self.choose_screen(Screen::RelayPairingReview);
+            }
+            Command::CloseRelayPairingReview => {
+                if self.screen != Screen::RelayPairingReview {
+                    return Err(rescue_core::RescueError::Invalid("pairing review closed"));
+                }
+                self.close_profile_edit();
             }
             Command::OpenRelayConnectionReview => {
                 if self.screen != Screen::BackendRelayReadiness {
@@ -6920,6 +6971,7 @@ impl Controller {
             Screen::BackendRelayReadiness => "Backend relay readiness",
             Screen::RelayScopeRehearsal => "Local relay scope rehearsal",
             Screen::RelayConnectionReview => "Review backend connection",
+            Screen::RelayPairingReview => "Review backend pairing",
             #[cfg(feature = "relay-catalog-client")]
             Screen::RelayCatalogObservation => "Backend catalog observation",
             Screen::ProviderRegistration => "Register disconnected provider agent",
@@ -9728,6 +9780,7 @@ impl Controller {
                 p.info("Catalog","Read-only capability discovery only. Local provider labels are not a server capability response.","Unavailable");
                 p.info("Paid execution","Requires independently verified relay permission and explicit reviewed request. No execution or spending is authorized.","Unavailable");
                 p.info("Usage receipts","Read-only historical provider-reported counters only after verified execution. No price, quota, balance or estimate is available.","Unavailable");
+                p.button("Review backend pairing", Command::OpenRelayPairingReview);
                 p.button(
                     "Review backend connection",
                     Command::OpenRelayConnectionReview,
@@ -9757,6 +9810,76 @@ impl Controller {
                     "Back to Provider readiness",
                     Command::CloseBackendRelayReadiness,
                 );
+            }
+            Screen::RelayPairingReview => {
+                p.heading("Pairing review · Not connected");
+                p.secondary("Separate enrollment from provider execution. Pairing, when available, will only request a short-lived catalog session.");
+                if let Some(review) = &self.relay_pairing_review
+                    && self
+                        .relay_preview
+                        .as_ref()
+                        .is_some_and(|r| self.relay_preview_current(r))
+                    && self.build_relay_preview().is_ok()
+                {
+                    if let Some(project) =
+                        self.relay_preview.as_ref().and_then(|r| r.project.as_ref())
+                    {
+                        p.text(format!(
+                            "Workspace: {} · revision {}",
+                            project.title, project.revision
+                        ));
+                    } else {
+                        p.text(
+                            "No workspace selected. A project-scoped enrollment is unavailable.",
+                        );
+                    }
+                    #[cfg(feature = "relay-pairing-client")]
+                    let typed = review.review.as_ref().filter(|r| {
+                        !r.remaining().is_zero()
+                            && self
+                                .ui
+                                .project
+                                .as_ref()
+                                .is_some_and(|p| p.id() == r.project_id())
+                    });
+                    #[cfg(feature = "relay-pairing-client")]
+                    if let Some(r) = typed {
+                        let endpoint = r.endpoint();
+                        p.heading("Trusted operator enrollment review");
+                        p.text(format!("Socket address: {}", endpoint.address()));
+                        p.text(format!(
+                            "Expected TLS server name: {}",
+                            safe_context_text(endpoint.server_name())
+                        ));
+                        p.text(format!(
+                            "CA fingerprint (BLAKE3 DER): {}",
+                            endpoint.ca_digest()
+                        ));
+                        p.text(format!("Project ID: {}", safe_context_text(r.project_id())));
+                        p.text(format!("Request ID: {}", r.request_id()));
+                        p.text(format!("Pairing review digest: {}", r.digest()));
+                        p.secondary(format!(
+                            "Review expires in at most {} seconds.",
+                            r.remaining().as_secs().saturating_add(1)
+                        ));
+                        p.secondary(
+                            "Typed review only. No enrollment request is sent in this build.",
+                        );
+                    } else {
+                        p.info("Trusted operator enrollment", "No trusted enrollment metadata is available or current. A numeric socket, verified TLS SAN, exact CA fingerprint and project must be provisioned independently.", "Unavailable");
+                    }
+                    #[cfg(not(feature = "relay-pairing-client"))]
+                    {
+                        let _ = review;
+                        p.info("Trusted operator enrollment", "No trusted enrollment metadata is available or current. A numeric socket, verified TLS SAN, exact CA fingerprint and project must be provisioned independently.", "Unavailable");
+                    }
+                    p.info("One-time pairing code", "A future verified route will use a dedicated masked field, never a provider key or a saved credential. Code entry is unavailable here.", "Not accepted");
+                    p.info("Catalog discovery only", "No task or note content, paid run, account connection, usage, or provider authority is granted.", "Not granted");
+                    p.secondary("No network request or session. Discarding or backgrounding clears this review; a fresh operator enrollment is required.");
+                } else {
+                    p.error("Pairing review changed or unavailable; reopen readiness.");
+                }
+                p.button("Discard pairing review", Command::CloseRelayPairingReview);
             }
             Screen::RelayConnectionReview => {
                 p.heading("Connection review · Not connected");
@@ -11645,6 +11768,7 @@ mod jni_bridge {
                                 | Screen::BackendRelayReadiness
                                 | Screen::RelayScopeRehearsal
                                 | Screen::RelayConnectionReview
+                                | Screen::RelayPairingReview
                                 | Screen::ProviderProfileKind
                                 | Screen::ProviderProfileRegistration
                                 | Screen::ProviderProfileRemoval
@@ -11834,6 +11958,7 @@ mod jni_bridge {
                                     | Screen::BackendRelayReadiness
                                     | Screen::RelayScopeRehearsal
                                     | Screen::RelayConnectionReview
+                                    | Screen::RelayPairingReview
                                     | Screen::ProviderProfileKind
                                     | Screen::ProviderProfileRegistration
                                     | Screen::ProviderProfileRemoval
@@ -13602,6 +13727,136 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "relay-pairing-client", not(target_os = "android")))]
+    #[test]
+    fn typed_pairing_review_displays_only_exact_endpoint_metadata_and_drops_expired_scope() {
+        use rescue_core::{
+            relay_https_client::{RelayEndpointReview, RelayPairingReview},
+            relay_pairing_protocol::PairingCode,
+        };
+        use std::time::Duration;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Typed pairing fixture");
+        let project = c.project().unwrap().id().to_owned();
+        let baseline = c.store().unwrap().load(&project).unwrap();
+        command(&mut c, Command::Screen(Screen::Settings), "");
+        command(&mut c, Command::OpenProviderReadiness, "");
+        command(&mut c, Command::OpenBackendRelayReadiness, "");
+        command(&mut c, Command::OpenRelayPairingReview, "");
+        let code_value = "f".repeat(32);
+        let make_review = |scope: &str, ttl| {
+            let endpoint = RelayEndpointReview::prepare(
+                "127.0.0.1:9443".parse().unwrap(),
+                "127.0.0.1",
+                include_bytes!("../../../rescue-relay/tests/fixtures/tls/fixture-ca.der"),
+            )
+            .unwrap();
+            RelayPairingReview::prepare(
+                endpoint,
+                scope,
+                "1234567890abcdef1234567890abcdef",
+                PairingCode::from_transfer(code_value.clone()).unwrap(),
+                ttl,
+            )
+            .unwrap()
+        };
+        let review = make_review(&project, Duration::from_secs(30));
+        let digest = review.digest().to_owned();
+        let ca = review.endpoint().ca_digest().to_owned();
+        c.relay_pairing_review.as_mut().unwrap().review = Some(review);
+        let view = c.presentation();
+        let rendered = format!("{:?}", view.widgets);
+        assert!(
+            rendered.contains("127.0.0.1:9443")
+                && rendered.contains(&ca)
+                && rendered.contains(&digest)
+                && rendered.contains(&project)
+                && rendered.contains("Review expires")
+                && rendered.contains("No enrollment request is sent")
+        );
+        assert!(
+            !rendered.contains(&code_value) && !rendered.contains("No trusted enrollment metadata")
+        );
+        assert!(view.widgets.iter().all(|w| matches!(
+            w,
+            Widget::Text(..)
+                | Widget::InfoRow(..)
+                | Widget::Button(_, Command::CloseRelayPairingReview)
+        )));
+        c.relay_pairing_review.as_mut().unwrap().review =
+            Some(make_review("different-workspace", Duration::from_secs(30)));
+        let wrong_scope = format!("{:?}", c.presentation().widgets);
+        assert!(
+            wrong_scope.contains("No trusted enrollment metadata") && !wrong_scope.contains(&ca)
+        );
+        c.relay_pairing_review.as_mut().unwrap().review =
+            Some(make_review(&project, Duration::from_nanos(1)));
+        std::thread::sleep(Duration::from_millis(2));
+        let expired = format!("{:?}", c.presentation().widgets);
+        assert!(
+            expired.contains("No trusted enrollment metadata")
+                && !expired.contains(&ca)
+                && !expired.contains(&code_value)
+        );
+        assert!(c.back() && c.relay_pairing_review.is_none());
+        assert_eq!(c.store().unwrap().load(&project).unwrap(), baseline);
+        command(&mut c, Command::OpenBackendRelayReadiness, "");
+        command(&mut c, Command::OpenRelayPairingReview, "");
+        assert!(c.relay_pairing_review.as_ref().unwrap().review.is_none());
+    }
+
+    #[test]
+    fn backend_pairing_review_without_trusted_provision_never_accepts_code_or_claims_connection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Pairing fixture");
+        let project = c.project().unwrap().id().to_owned();
+        let baseline = c.store().unwrap().load(&project).unwrap();
+        command(&mut c, Command::Screen(Screen::Settings), "");
+        command(&mut c, Command::OpenProviderReadiness, "");
+        command(&mut c, Command::OpenBackendRelayReadiness, "");
+        c.execute(Command::Screen(Screen::RelayPairingReview), String::new());
+        assert!(!c.error.is_empty());
+        command(&mut c, Command::OpenRelayPairingReview, "");
+        let view = c.presentation();
+        assert_eq!(view.title, "Review backend pairing");
+        let rendered = format!("{:?}", view.widgets);
+        assert!(
+            rendered.contains("No trusted enrollment metadata")
+                && rendered.contains("Not connected")
+                && rendered.contains("masked")
+                && rendered.contains("Catalog discovery only")
+        );
+        assert!(view.widgets.iter().all(|w| matches!(
+            w,
+            Widget::Text(..)
+                | Widget::InfoRow(..)
+                | Widget::Button(_, Command::CloseRelayPairingReview)
+        )));
+        c.execute(
+            Command::CloseRelayPairingReview,
+            "synthetic-secret-canary".into(),
+        );
+        assert!(c.relay_pairing_review.is_none());
+        assert!(!format!("{:?}", c.presentation().widgets).contains("synthetic-secret-canary"));
+        command(&mut c, Command::OpenBackendRelayReadiness, "");
+        command(&mut c, Command::OpenRelayPairingReview, "");
+        c.close_profile_edit();
+        assert!(c.relay_pairing_review.is_none() && c.relay_preview.is_none());
+        assert_eq!(c.store().unwrap().load(&project).unwrap(), baseline);
+        command(&mut c, Command::OpenBackendRelayReadiness, "");
+        c.store()
+            .unwrap()
+            .save(&baseline, Some(baseline.revision()))
+            .unwrap();
+        c.execute(Command::OpenRelayPairingReview, String::new());
+        assert!(!c.error.is_empty() && c.relay_pairing_review.is_none());
+        assert_eq!(c.screen, Screen::ProviderReadiness);
+    }
+
     #[test]
     fn backend_connection_review_requires_fresh_scope_and_never_claims_session() {
         let tmp = tempfile::tempdir().unwrap();
@@ -13811,6 +14066,7 @@ mod tests {
                 | Widget::Button(
                     _,
                     Command::OpenRelayScopeRehearsal(_)
+                        | Command::OpenRelayPairingReview
                         | Command::OpenRelayConnectionReview
                         | Command::RefreshBackendRelayReadiness
                         | Command::CloseBackendRelayReadiness
