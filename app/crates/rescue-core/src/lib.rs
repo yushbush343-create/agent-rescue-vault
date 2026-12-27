@@ -34,6 +34,7 @@ pub mod memory_sync_dispatch;
 pub mod memory_sync_state;
 pub mod note_reconciliation;
 pub mod preferences;
+pub mod provider_catalog;
 #[cfg(all(test, feature = "authenticated-git"))]
 mod qa36_adversarial;
 pub mod recovery;
