@@ -11183,6 +11183,8 @@ mod jni_bridge {
 
     struct Session {
         id: jlong,
+        #[cfg(feature = "relay-pairing-client")]
+        activity_owner: jni::refs::Global<JObject<'static>>,
         controller: Controller,
         commands: Vec<Command>,
         first_action: jint,
@@ -11192,6 +11194,11 @@ mod jni_bridge {
     thread_local! {
         static SESSION: RefCell<Option<Session>> = const {RefCell::new(None)};
         static NEXT_ID: std::cell::Cell<jlong> = const {std::cell::Cell::new(1)};
+    }
+    #[cfg(feature = "relay-pairing-client")]
+    fn owns_activity(env: &Env, activity: &JObject, s: &Session) -> bool {
+        env.is_same_object(activity, &s.activity_owner)
+            .unwrap_or(false)
     }
     fn render(env: &mut Env, activity: &JObject, s: &mut Session) -> jni::errors::Result<()> {
         let p = s.controller.presentation();
@@ -11252,6 +11259,26 @@ mod jni_bridge {
                     env.delete_local_ref(repo);
                     env.delete_local_ref(branch);
                     env.delete_local_ref(oid);
+                }
+                #[cfg(feature = "relay-pairing-client")]
+                Widget::PairingFingerprintField { request_id } => {
+                    env.call_method(
+                        activity,
+                        jni_str!("addPairingFingerprintField"),
+                        jni_sig!("(J)V"),
+                        &[JValue::Long(request_id)],
+                    )?
+                    .v()?;
+                }
+                #[cfg(feature = "relay-pairing-client")]
+                Widget::PairingCodeField { request_id } => {
+                    env.call_method(
+                        activity,
+                        jni_str!("addPairingCodeField"),
+                        jni_sig!("(J)V"),
+                        &[JValue::Long(request_id)],
+                    )?
+                    .v()?;
                 }
                 Widget::Choice(label, cmd, selected) => {
                     let index = s
@@ -11572,6 +11599,8 @@ mod jni_bridge {
                 });
                 let mut s = Session {
                     id,
+                    #[cfg(feature = "relay-pairing-client")]
+                    activity_owner: env.new_global_ref(&activity)?,
                     controller: Controller::new(&path, dark),
                     commands: vec![],
                     first_action: 0,
@@ -11628,6 +11657,12 @@ mod jni_bridge {
                             .and_then(|i| s.commands.get(i))
                             .cloned()
                     {
+                        #[cfg(feature="relay-pairing-client")]
+                        if !owns_activity(env,&activity,s){ return Ok(()); }
+                        #[cfg(feature="relay-pairing-client")]
+                        let pairing_import=matches!(command,Command::BeginPairingMetadataSelection) && s.controller.pairing_metadata_request().is_none();
+                        #[cfg(feature="relay-pairing-client")]
+                        let pairing_before=(s.controller.pairing_metadata_request(),s.controller.pairing_fingerprint_request(),s.controller.pairing_code_request());
                         let checkout_launch=matches!(command,Command::ConfirmCheckoutPublication)&&s.controller.checkout_pending.is_none();
                         let checkout_was_pending=s.controller.checkout_pending;
                         let launch = matches!(command, Command::BeginExport)
@@ -11651,6 +11686,11 @@ mod jni_bridge {
                         #[cfg(feature="authenticated-git")]
                         let auth_was_pending=s.controller.auth_pending;
                         s.controller.execute(command, value);
+                        #[cfg(feature="relay-pairing-client")]
+                        if pairing_before != (s.controller.pairing_metadata_request(),s.controller.pairing_fingerprint_request(),s.controller.pairing_code_request()) && (pairing_before.0.is_some()||pairing_before.1.is_some()||pairing_before.2.is_some()){
+                            env.call_method(&activity,jni_str!("discardRelayEnrollment"),jni_sig!("()V"),&[])?.v()?;
+                        }
+
                         if let Some(id)=checkout_was_pending&&s.controller.checkout_pending!=Some(id)&&let Ok(mut registry)=CHECKOUT_WORKER.lock(){registry.cancel(NoteWorkerToken{session,request:id});}
                         if checkout_launch&&let Some(id)=s.controller.checkout_pending{
                             let registered=s.controller.checkout_work.take().is_some_and(|work|CHECKOUT_WORKER.lock().is_ok_and(|mut r|r.register(NoteWorkerToken{session,request:id},work)));
@@ -11750,6 +11790,10 @@ mod jni_bridge {
                                 ],
                             )?
                             .v()?;
+                        }
+                        #[cfg(feature="relay-pairing-client")]
+                        if pairing_import && let Some(request)=s.controller.pairing_metadata_request(){
+                            env.call_method(&activity,jni_str!("beginRelayEnrollmentImport"),jni_sig!("(J)V"),&[JValue::Long(request)])?.v()?;
                         }
                         if git && s.controller.git_pending.is_some() {
                             env.call_method(
@@ -12211,6 +12255,162 @@ mod jni_bridge {
             })
             .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
     }
+    #[cfg(feature = "relay-pairing-client")]
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_agentrescue_mobile_RescueActivity_nativeImportedRelayEnrollment<
+        'a,
+    >(
+        mut owner: EnvUnowned<'a>,
+        activity: JObject<'a>,
+        session: jlong,
+        request: jlong,
+        metadata: JByteArray<'a>,
+        status: jint,
+    ) {
+        use rescue_core::relay_https_client::MAX_ENROLLMENT_METADATA_BYTES;
+        owner
+            .with_env(|env| -> jni::errors::Result<()> {
+                SESSION.with(|slot| {
+                    let mut current = slot.borrow_mut();
+                    let Some(s) = current.as_mut().filter(|s| {
+                        s.id == session && s.controller.pairing_metadata_request() == Some(request)
+                    }) else {
+                        return Ok(());
+                    };
+                    if !owns_activity(env, &activity, s) {
+                        return Ok(());
+                    }
+                    // The picker status and exact active token are checked before
+                    // reading any Java array; even malformed metadata can contain secrets.
+                    if status == 1 {
+                        let bytes =
+                            read_pairing_array(env, &metadata, 1, MAX_ENROLLMENT_METADATA_BYTES);
+                        if let Some(bytes) = bytes {
+                            s.controller
+                                .finish_pairing_metadata_selection(request, &bytes, 1);
+                        } else {
+                            s.controller
+                                .finish_pairing_metadata_selection(request, &[], 2);
+                        }
+                    } else {
+                        s.controller.finish_pairing_metadata_selection(
+                            request,
+                            &[],
+                            if status == 0 { 0 } else { 2 },
+                        );
+                    }
+                    render(env, &activity, s)
+                })
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    }
+
+    /// Bounded region copy only; no Java String, generic action JSON, or
+    /// retained raw array. Java independently wipes original buffers.
+    #[cfg(feature = "relay-pairing-client")]
+    fn read_pairing_array(
+        env: &Env,
+        array: &JByteArray,
+        min: usize,
+        max: usize,
+    ) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        use zeroize::Zeroizing;
+        let len = array.len(env).ok()?;
+        if !(min..=max).contains(&len) {
+            return None;
+        }
+        let mut signed = Zeroizing::new(vec![0i8; len]);
+        array.get_region(env, 0, signed.as_mut_slice()).ok()?;
+        Some(Zeroizing::new(
+            signed.iter().map(|byte| *byte as u8).collect(),
+        ))
+    }
+
+    #[cfg(feature = "relay-pairing-client")]
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_agentrescue_mobile_RescueActivity_nativeSubmitRelayFingerprint<
+        'a,
+    >(
+        mut owner: EnvUnowned<'a>,
+        activity: JObject<'a>,
+        session: jlong,
+        request: jlong,
+        fingerprint: JByteArray<'a>,
+    ) {
+        owner
+            .with_env(|env| -> jni::errors::Result<()> {
+                SESSION.with(|slot| {
+                    let mut current = slot.borrow_mut();
+                    let Some(s) = current.as_mut().filter(|s| {
+                        s.id == session
+                            && s.controller.pairing_fingerprint_request() == Some(request)
+                    }) else {
+                        return Ok(());
+                    };
+                    if !owns_activity(env, &activity, s) {
+                        return Ok(());
+                    }
+                    let bytes = read_pairing_array(env, &fingerprint, 64, 64);
+                    let verified = bytes.as_ref().and_then(|bytes| {
+                        if bytes
+                            .iter()
+                            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+                            && bytes.iter().any(|b| *b != b'0')
+                        {
+                            std::str::from_utf8(bytes).ok()
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(digest) = verified {
+                        s.controller.submit_pairing_fingerprint(request, digest);
+                    } else {
+                        s.controller.pairing_provision_failed(request);
+                    }
+                    drop(bytes);
+                    render(env, &activity, s)
+                })
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    }
+
+    #[cfg(feature = "relay-pairing-client")]
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_agentrescue_mobile_RescueActivity_nativeSubmitRelayCode<'a>(
+        mut owner: EnvUnowned<'a>,
+        activity: JObject<'a>,
+        session: jlong,
+        request: jlong,
+        code: JByteArray<'a>,
+    ) {
+        use rescue_core::relay_pairing_protocol::PairingCode;
+        owner
+            .with_env(|env| -> jni::errors::Result<()> {
+                SESSION.with(|slot| {
+                    let mut current = slot.borrow_mut();
+                    let Some(s) = current.as_mut().filter(|s| {
+                        s.id == session && s.controller.pairing_code_request() == Some(request)
+                    }) else {
+                        return Ok(());
+                    };
+                    if !owns_activity(env, &activity, s) {
+                        return Ok(());
+                    }
+                    // Transfer the sole unsigned allocation into the core owner.
+                    let typed = read_pairing_array(env, &code, 32, 32).and_then(|mut bytes| {
+                        PairingCode::from_owned_bytes(std::mem::take(&mut *bytes)).ok()
+                    });
+                    if let Some(code) = typed {
+                        s.controller.submit_pairing_code(request, code);
+                    } else {
+                        s.controller.pairing_provision_failed(request);
+                    }
+                    render(env, &activity, s)
+                })
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    }
+
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_dev_agentrescue_mobile_RescueActivity_nativeImportedGitIndex<'a>(
         mut owner: EnvUnowned<'a>,
@@ -12409,6 +12609,21 @@ mod jni_bridge {
                 SESSION.with(|slot| {
                     let mut current = slot.borrow_mut();
                     if let Some(s) = current.as_mut().filter(|s| s.id == session) {
+                        #[cfg(feature = "relay-pairing-client")]
+                        {
+                            if !owns_activity(env, &activity, s) {
+                                return Ok(());
+                            }
+                            if s.controller.cancel_pairing_provisioning() {
+                                env.call_method(
+                                    &activity,
+                                    jni_str!("discardRelayEnrollment"),
+                                    jni_sig!("()V"),
+                                    &[],
+                                )?
+                                .v()?;
+                            }
+                        }
                         s.controller.system_dark = dark;
                         #[cfg(feature = "relay-pairing-client")]
                         if matches!(
@@ -12490,6 +12705,23 @@ mod jni_bridge {
                 SESSION.with(|slot| {
                     let mut current = slot.borrow_mut();
                     if let Some(s) = current.as_mut().filter(|s| s.id == session) {
+                        #[cfg(feature = "relay-pairing-client")]
+                        {
+                            if !owns_activity(env, &activity, s) {
+                                return Ok(false);
+                            }
+                            if s.controller.cancel_pairing_provisioning() {
+                                env.call_method(
+                                    &activity,
+                                    jni_str!("discardRelayEnrollment"),
+                                    jni_sig!("()V"),
+                                    &[],
+                                )?
+                                .v()?;
+                                render(env, &activity, s)?;
+                                return Ok(true);
+                            }
+                        }
                         let checkout_was_pending = s.controller.checkout_pending;
                         let vault_was_pending = s.controller.vault_pending.is_some();
                         let tree_was_pending = s.controller.tree_request_id;
@@ -12597,6 +12829,40 @@ mod jni_bridge {
             .with_env(|env| -> jni::errors::Result<()> {
                 SESSION.with(|slot| {
                     let mut current = slot.borrow_mut();
+                    #[cfg(feature = "relay-pairing-client")]
+                    {
+                        let Some(s) = current.as_mut().filter(|s| s.id == session) else {
+                            return Ok(());
+                        };
+                        if !owns_activity(env, &activity, s) {
+                            return Ok(());
+                        }
+                        // SAF picker owns the exact pending request. Resume
+                        // cannot invalidate the picker before its callback.
+                        if s.controller.pairing_metadata_request().is_some()
+                            && env
+                                .call_method(
+                                    &activity,
+                                    jni_str!("relayEnrollmentPending"),
+                                    jni_sig!("()Z"),
+                                    &[],
+                                )?
+                                .z()?
+                        {
+                            return Ok(());
+                        }
+                        if s.controller.cancel_pairing_provisioning() {
+                            env.call_method(
+                                &activity,
+                                jni_str!("discardRelayEnrollment"),
+                                jni_sig!("()V"),
+                                &[],
+                            )?
+                            .v()?;
+                            render(env, &activity, s)?;
+                            return Ok(());
+                        }
+                    }
                     if let Some(s) = current.as_mut().filter(|s| s.id == session)
                         && ({
                             if let Some(id) = s.controller.checkout_pending
@@ -12680,6 +12946,17 @@ mod jni_bridge {
     ) {
         owner
             .with_env(|env| -> jni::errors::Result<()> {
+                #[cfg(feature = "relay-pairing-client")]
+                {
+                    let valid = SESSION.with(|slot| {
+                        slot.borrow()
+                            .as_ref()
+                            .is_some_and(|s| s.id == session && owns_activity(env, &activity, s))
+                    });
+                    if !valid {
+                        return Ok(());
+                    }
+                }
                 if let Ok(mut registry) = CHECKOUT_WORKER.lock() {
                     registry.discard_session(session);
                 }
@@ -12706,6 +12983,16 @@ mod jni_bridge {
                         false
                     }
                 });
+                // Drop Rust session ownership before Java cleanup; even a
+                // Java exception cannot retain the opaque code/review.
+                #[cfg(feature = "relay-pairing-client")]
+                env.call_method(
+                    &activity,
+                    jni_str!("discardRelayEnrollment"),
+                    jni_sig!("()V"),
+                    &[],
+                )?
+                .v()?;
                 if had_note {
                     env.call_method(
                         &activity,
