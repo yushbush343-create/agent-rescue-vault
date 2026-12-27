@@ -369,3 +369,60 @@ The remote mobile sync commit eaae680 changed only the executable mode of
 the test runner. The final local checkpoint history was rebased onto it
 without overwriting user changes; exact file contents match pre-rebase,
 only the runner mode differs. Invoke the runner via bash as documented.
+
+## QA29 — three six-specialist waves (18 assignments)
+
+QA28 public main `b28d142` was independently fetched: all 64 approved
+commits published by fast-forward, exact tested tree, 489 fresh all-feature
+Rust tests and 654 host Android cases. The QA29 integrated progression:
+
+| Wave | Rust all features | Rust default | Android JVM policy |
+| --- | ---: | ---: | ---: |
+| 1 | 500 | 429 | 659 |
+| 2 | 517 | 434 | 673 |
+| 3 | 525 | 441 | 679 |
+
+Final integrated suites: zero failed/ignored; format and strict host Clippy
+both configurations; ARM64 strict Clippy both configurations; API35 Java
+compilation both variants, 142 additional opt-in reruns and 18 build policy
+cases. Final ARM64 default lint initially found the opt-in-only save-result
+enum variant unreachable; scoped default-only annotation then full Rust
+regression and both ARM64 lint/build gates passed. Independent specialist
+test totals are not added to the integrated counts.
+
+QA29 adds restricted credentialed historical private-copy storage and an
+explicit separate native keep consent. Genuine mock-authenticated sealed
+import/reopen, exact provenance/body, concurrent duplicate/quota handling,
+unsafe permissions, root/key substitution, denied egress and stale receipts
+were exercised. Independent temporary sealed mock cross-feature and UI
+reopen checks both passed; no fixture key or private data committed. Default
+release cannot initiate credentialed reads, but can read previously kept
+restricted copies. Encoded Basic credential echo and credential-shaped
+label/path boundaries were tested with synthetic data only.
+
+Checkout readback verifies exact expected historical subset bytes, manifest
+and bounded descendant namespace/metadata without mutation. Native one-note
+preview reviews exact retained typed snapshot/path/blob/body with inert
+pagination, no filesystem destination or publication, no new network request.
+Lifecycle invalidation prevents stale actions; paused transient Rust state
+may remain in memory until resume/configuration or destroy. Actual Android
+runtime, multi-note selection, native isolated publication, authenticated
+live sync, actual original vault and real agent delivery remain open.
+
+Signed non-debug ARM64 previews (separate package
+`dev.agentrescue.mobile.qa29`, versionCode 29, versionName 0.1.29):
+- Opt-in authenticated read: 5,952,085 bytes, SHA256
+  `d927f02bd53c3d937acaf54cf96585d2ca798e43922a513cb7456efef5a5a513`.
+- Default: 5,845,589 bytes, SHA256
+  `0b6381eff99bc7d5fd8d7944ad56ac2fa17c32af5ff893cf7a57f75345b8d4bb`.
+- Signing cert SHA256
+  `6a099d11eadd4bb3619fd5444769f4e7374a0b7ca208cdde0eaaecc658c71a68`.
+- Exact packaged native/DEX bytes, ARM64 ELF and ZIP 16 KiB alignment, CRC,
+  v2/v3 signatures, package/launcher, strict auth JNI symbol inventory and
+  non-debug badging verified. A synthetic debuggable manifest was recognized
+  by the same rejection predicate. No real physical Android install, account
+  authentication, remote write or performance/heat check was performed.
+
+The mobile sync at `2c39e37` changed only the executable mode of
+`app/android/test-auth-build-policy.sh` to 0644. Preserve it; invoke via bash
+from the existing runner. Rebase onto the observed mobile head without force.

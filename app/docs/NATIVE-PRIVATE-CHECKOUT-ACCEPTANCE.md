@@ -1,12 +1,15 @@
-# Native private Markdown checkout subset — proposed acceptance contract
+# Native private Markdown checkout subset — QA29 preview and acceptance contract
 
-**Proposal only; not a shipped Android workflow.** The current Rust core and
+**QA29 implements a read-only one-note native plan preview, not native
+checkout publication.** The current Rust core and
 desktop CLI can prepare, publish, and read back explicitly selected historical
 Markdown subsets. They do not create a Git worktree, open a live vault, execute
 hooks, synchronize, commit, merge, push, or establish remote authority. The
-current Android tree screen is metadata-only; it must not imply that a native
-checkout exists. This contract is for an independently authorized future
-native integration and its real-device acceptance.
+Android tree screen now exposes a protected preview for one explicitly
+selected exact eligible path/blob from its retained typed historical snapshot.
+It does not fetch again, select or create a destination, save any note, approve
+publication or imply a full Git checkout. Multi-note selection and a separately
+approved isolated publication worker remain future work.
 
 ## User journey and data boundaries
 
@@ -33,10 +36,11 @@ native integration and its real-device acceptance.
    immutable selected UTF-8 body in manifest order and source label getters
    (`CheckoutManifest::owner/repo/branch`). Out-of-range returns none; no
    filesystem access, network call or approval is triggered. The native
-   integration still must implement bounded inert paging and protected
-   presentation; never substitute an unrelated network fetch or mutable disk
+   integration now implements bounded inert paging and protected presentation
+   for one exact path/blob; never substitute an unrelated network fetch or mutable disk
    note. Escape directional/control characters; preserve raw
-   UTF-8 bytes for digest/materialization. Require the user to visit all pages
+   UTF-8 bytes for digest/materialization. Show pages opened, with no confirmation or approval offered in QA29.
+   Future native publication must require the user to visit all pages
    and explicitly confirm. Show a private generated destination leaf ID,
    selected note count, and bytes; source metadata/digest and page visits
    belong solely to the exact current review. A changed selection, destination
@@ -113,6 +117,10 @@ synchronization, real authenticated push and agent delivery are out of scope.
 - Desktop CLI preview/materialization/readback uses explicit historical packet
   inputs, one separately selected private parent, and no network or real Git
   process. Git in tests runs only within temporary fixture repositories.
-- Android's current retained typed snapshot, paged inert private note review,
-  worker/session gates and secure private screens are reusable precedents, not
-  evidence that this native subset flow is implemented.
+- QA29 Android host controller reviews an exact one-note plan, including
+  Unicode/control pages from a real temporary Git fixture, invalid selection,
+  stale source/project, back and lifecycle cancellation. No folder/library
+  writes occurred. Java secure-screen checks and ARM64 build are separate from
+  physical Android acceptance. The plan may remain transient in Rust memory
+  while paused; the protected hierarchy detaches and plan invalidates before
+  resume/configuration redraw or session destruction. No native publication.

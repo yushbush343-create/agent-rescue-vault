@@ -107,3 +107,25 @@ Prefer a short-lived fine-grained token restricted to the disposable
 repository with Contents read and the required Metadata read permission.
 Revoke it after testing. A successful public repository read cannot prove
 access to a private repository or that write permission exists.
+
+## QA29 preview follow-up (physical, still pending)
+
+- In the opt-in preview, use a disposable repository and a short-lived scoped
+  read-only token. Review exact note source and every escaped body page. Try
+  discard, then a new selection and separate keep-copy consent. Reopen app and
+  confirm exact bytes and historical authenticated origin. Try duplicate,
+  cancellation/back, background/rotation and missing/stale selection. Never
+  send the token or private body in chat. Revoke test token afterward.
+- Confirm restricted copies remain local: no project-link, export, compare or
+  agent-share action is offered from the restricted reader; no remote mutation.
+  A credentialed historical local copy is not an account connection or sync.
+- In the default preview, observe the same read-only historical checkout plan
+  feature on an eligible public snapshot. Verify exact path/blob/digest,
+  bounded pages and discard. No folder or note copy is created.
+- Test 200% text, TalkBack, long Unicode/control sequences, secure-window and
+  Recents protections, split screen, rotation and cancellation. No private
+  content should be offered to external systems by the app. Host tests and
+  non-debug signed ARM64 packaging do not establish these device outcomes.
+- The two QA29 variants share one separate preview package and signing key.
+  They may replace one another in an install-over test; keep earlier QA28
+  installed separately to preserve its data. Use only disposable test data.

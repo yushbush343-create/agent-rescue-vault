@@ -584,3 +584,17 @@ Preserved mobile-sync main commit eaae680 (runner executable bit only).
 Actual Phase 4 acceptance still open; do not mark the entire phase or
 real agent connectivity complete. See the device acceptance protocol and
 authenticated-note private-copy design for next gates.
+
+### QA29 — three waves, restricted memory and historical checkout preview
+Six specialists worked in each wave (18 assignments). QA28 approved 64
+commits are on main at b28d142; QA29 tested locally and pending publication
+approval. Final integrated 525 all-feature Rust, 441 default Rust, 679 Android
+host policy tests, strict host/ARM64 Clippy and non-debug signed ARM64 APKs.
+Exact credentialed notes may be kept only after separate consent; distinct
+restricted local provenance survives reopen, with no project association,
+export, agent transfer, remote write or sync. Historical checkout subset
+readback and protected single-note native plan preview are available; native
+publication, full synchronization, real provider/agent connections and
+physical Android acceptance are not complete. See the Phase 4 device
+acceptance and native checkout acceptance protocols. No real credentials or
+remote writes were used in QA29 testing.
