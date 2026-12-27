@@ -32,6 +32,7 @@ enum Screen {
     RemoteTreeReview,
     RemoteTreeWaiting,
     RemoteTreeResult,
+    HistoricalCheckoutReview,
     AssociationAnchor,
     AssociationReview,
     AssociationSaved,
@@ -162,6 +163,9 @@ enum Command {
     ConfirmCancelAttempt,
     BackAttemptJournal,
     ReviewPublicNote(String),
+    ReviewHistoricalCheckout(String, String),
+    HistoricalCheckoutPage(usize),
+    CancelHistoricalCheckout,
     BeginPublicNote,
     CancelPublicNote,
     GitNotePage(usize),
@@ -757,6 +761,15 @@ enum AssociationReadiness {
     NotRecorded,
     Recorded(Box<rescue_core::memory_sync_state::VaultSyncAssociation>),
 }
+struct LocalCheckoutReview {
+    pick: GitNotePick,
+    project: Option<(String, u64)>,
+    plan: rescue_core::git_checkout_rehearsal::PrivateCheckoutPlan,
+    digest: String,
+    ranges: Vec<std::ops::Range<usize>>,
+    visited: Vec<bool>,
+    page: usize,
+}
 struct LocalGitNoteReview {
     candidate: GitNoteCandidate,
     digest: String,
@@ -1143,6 +1156,7 @@ struct Controller {
     tree_pending: bool,
     tree_request_id: Option<i64>,
     tree_snapshot: Option<TypedTreeSnapshot>,
+    historical_checkout: Option<LocalCheckoutReview>,
     tree_report: Option<PublicTreeReport>,
     tree_notice: String,
     tree_page: usize,
@@ -1261,6 +1275,7 @@ impl Controller {
             tree_pending: false,
             tree_request_id: None,
             tree_snapshot: None,
+            historical_checkout: None,
             tree_report: None,
             tree_notice: String::new(),
             tree_page: 0,
@@ -1324,6 +1339,7 @@ impl Controller {
                     Command::Screen(Screen::Memory)
                 }
             }
+            Screen::HistoricalCheckoutReview => Command::CancelHistoricalCheckout,
             Screen::RemoteTreeReview | Screen::RemoteTreeWaiting | Screen::RemoteTreeResult => {
                 Command::CancelRemoteTree
             }
@@ -1505,6 +1521,9 @@ impl Controller {
         if screen == Screen::CheckpointSummary {
             self.checkpoint_summary.clear();
         }
+        if screen != Screen::HistoricalCheckoutReview {
+            self.historical_checkout = None;
+        }
         if screen != Screen::VaultSourceReview {
             self.vault_review = None;
         }
@@ -1591,6 +1610,7 @@ impl Controller {
         if !matches!(
             screen,
             Screen::RemoteTreeResult
+                | Screen::HistoricalCheckoutReview
                 | Screen::AssociationAnchor
                 | Screen::AssociationReview
                 | Screen::AssociationSaved
@@ -1608,6 +1628,7 @@ impl Controller {
             Screen::RemoteTreeReview
                 | Screen::RemoteTreeWaiting
                 | Screen::RemoteTreeResult
+                | Screen::HistoricalCheckoutReview
                 | Screen::AssociationAnchor
                 | Screen::AssociationReview
                 | Screen::AssociationSaved
@@ -1637,6 +1658,7 @@ impl Controller {
                 | Screen::RemoteTreeReview
                 | Screen::RemoteTreeWaiting
                 | Screen::RemoteTreeResult
+                | Screen::HistoricalCheckoutReview
                 | Screen::AssociationAnchor
                 | Screen::AssociationReview
                 | Screen::AssociationSaved
@@ -2104,6 +2126,64 @@ impl Controller {
             blob_id: item.object_id.clone(),
             byte_count: item.byte_count,
         })
+    }
+
+    fn checkout_project_identity(&self) -> rescue_core::Result<Option<(String, u64)>> {
+        match self.ui.project.as_ref() {
+            Some(project) => {
+                let fresh = self.store()?.load(project.id())?;
+                if fresh.revision() != project.revision() {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "project changed; refresh first",
+                    ));
+                }
+                Ok(Some((project.id().to_owned(), project.revision())))
+            }
+            None => Ok(None),
+        }
+    }
+    fn checkout_review_current(&self, r: &LocalCheckoutReview) -> bool {
+        let Some(snapshot) = self.tree_snapshot.as_ref() else {
+            return false;
+        };
+        let m = r.plan.manifest();
+        let Some(body) = r.plan.review_note_body(0) else {
+            return false;
+        };
+        self.current_note_pick(&r.pick.path).as_ref() == Some(&r.pick)
+            && self
+                .ui
+                .project
+                .as_ref()
+                .map(|p| (p.id().to_owned(), p.revision()))
+                == r.project
+            && snapshot.source().owner() == m.owner()
+            && snapshot.source().repo() == m.repo()
+            && snapshot.source().branch() == m.branch()
+            && snapshot.source().commit_id() == m.commit_id()
+            && snapshot.snapshot().root_tree_id() == m.root_tree_id()
+            && snapshot.source().origin() == m.origin()
+            && m.owner() == r.pick.request.owner
+            && m.repo() == r.pick.request.repo
+            && m.branch() == r.pick.request.branch
+            && m.commit_id() == r.pick.request.reviewed_oid
+            && m.root_tree_id() == r.pick.root_tree_id
+            && m.entries().len() == 1
+            && m.entries()[0].path() == r.pick.path
+            && m.entries()[0].blob_id() == r.pick.blob_id
+            && m.entries()[0].byte_count() == r.pick.byte_count
+            && body.len() == r.pick.byte_count
+            && r.plan.digest() == r.digest
+    }
+    // Called before the first resume/configuration redraw. While paused Java
+    // detaches/protects the old hierarchy; Rust drops the plan on resume/destroy.
+    fn discard_checkout_review(&mut self) -> bool {
+        if self.screen == Screen::HistoricalCheckoutReview || self.historical_checkout.is_some() {
+            self.choose_screen(Screen::SyncReadiness);
+            true
+        } else {
+            false
+        }
     }
 
     fn finish_public_note(
@@ -3854,6 +3934,124 @@ impl Controller {
                 self.choose_screen(Screen::AttemptJournal);
                 outcome?;
             }
+            Command::ReviewHistoricalCheckout(path, blob) => {
+                if self.screen != Screen::RemoteTreeResult {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "open retained historical tree first",
+                    ));
+                }
+                let pick = self
+                    .current_note_pick(&path)
+                    .filter(|p| p.blob_id == blob)
+                    .ok_or(rescue_core::RescueError::Invalid(
+                        "selected path/blob changed",
+                    ))?;
+                let report = self
+                    .tree_report
+                    .as_ref()
+                    .ok_or(rescue_core::RescueError::Invalid("tree report unavailable"))?;
+                if !report
+                    .markdown
+                    .iter()
+                    .skip(self.tree_page * 6)
+                    .take(6)
+                    .any(|n| n.path == path && n.object_id == blob)
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "select an eligible item on current page",
+                    ));
+                }
+                let snapshot =
+                    self.tree_snapshot
+                        .as_ref()
+                        .ok_or(rescue_core::RescueError::Invalid(
+                            "typed snapshot unavailable; inspect again",
+                        ))?;
+                if tree_report_from_snapshot(snapshot, &pick.request).as_ref() != Some(report) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "retained historical snapshot changed",
+                    ));
+                }
+                let project = self.checkout_project_identity()?;
+                let destination = format!("checkout-preview-{}", next_public_note_request()?);
+                let plan = rescue_core::git_checkout_rehearsal::prepare_private_checkout(
+                    snapshot,
+                    &pick.request.reviewed_oid,
+                    &destination,
+                    &[rescue_core::git_checkout_rehearsal::CheckoutSelection {
+                        path: &path,
+                        blob_id: &blob,
+                    }],
+                )
+                .map_err(|_| {
+                    rescue_core::RescueError::Invalid(
+                        "selected Markdown path is not eligible for checkout planning",
+                    )
+                })?;
+                let body = plan
+                    .review_note_body(0)
+                    .ok_or(rescue_core::RescueError::Invalid(
+                        "exact selected note unavailable",
+                    ))?;
+                let ranges = bounded_inert_note_ranges(body).ok_or(
+                    rescue_core::RescueError::Invalid("selected note exceeds safe review bounds"),
+                )?;
+                let mut visited = vec![false; ranges.len()];
+                visited[0] = true;
+                let digest = plan.digest().to_owned();
+                let review = LocalCheckoutReview {
+                    pick,
+                    project,
+                    plan,
+                    digest,
+                    ranges,
+                    visited,
+                    page: 0,
+                };
+                if !self.checkout_review_current(&review) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "checkout review source changed",
+                    ));
+                }
+                self.historical_checkout = Some(review);
+                self.choose_screen(Screen::HistoricalCheckoutReview);
+            }
+            Command::HistoricalCheckoutPage(page) => {
+                if self.screen != Screen::HistoricalCheckoutReview {
+                    return Err(rescue_core::RescueError::Invalid("checkout preview closed"));
+                }
+                if !self.historical_checkout.as_ref().is_some_and(|r| {
+                    self.checkout_review_current(r)
+                        && self
+                            .checkout_project_identity()
+                            .is_ok_and(|p| p == r.project)
+                }) {
+                    self.discard_checkout_review();
+                    return Err(rescue_core::RescueError::Invalid(
+                        "checkout scope changed; preview discarded",
+                    ));
+                }
+                let r = self.historical_checkout.as_mut().unwrap();
+                if page < r.ranges.len() && page.abs_diff(r.page) == 1 {
+                    r.page = page;
+                    r.visited[page] = true;
+                }
+            }
+            Command::CancelHistoricalCheckout => {
+                if self.screen != Screen::HistoricalCheckoutReview {
+                    return Err(rescue_core::RescueError::Invalid("checkout preview closed"));
+                }
+                if !self.historical_checkout.as_ref().is_some_and(|r| {
+                    self.checkout_review_current(r)
+                        && self
+                            .checkout_project_identity()
+                            .is_ok_and(|p| p == r.project)
+                }) {
+                    self.discard_checkout_review();
+                } else {
+                    self.choose_screen(Screen::RemoteTreeResult);
+                }
+            }
             Command::ReviewPublicNote(path) => {
                 if self.screen != Screen::RemoteTreeResult {
                     return Err(rescue_core::RescueError::Invalid(
@@ -4763,6 +4961,7 @@ impl Controller {
                         | Screen::RemoteTreeReview
                         | Screen::RemoteTreeWaiting
                         | Screen::RemoteTreeResult
+                        | Screen::HistoricalCheckoutReview
                         | Screen::AssociationAnchor
                         | Screen::AssociationReview
                         | Screen::AssociationSaved
@@ -4968,6 +5167,9 @@ impl Controller {
                 self.auth_page
             }
             Screen::RemoteTreeResult => self.tree_page,
+            Screen::HistoricalCheckoutReview => {
+                self.historical_checkout.as_ref().map_or(0, |r| r.page)
+            }
             Screen::PlanSelect => self.sync_plan.as_ref().map_or(0, |r| r.page),
             Screen::PlanReview => self.sync_plan.as_ref().map_or(0, |r| r.review_page),
             Screen::PlanHistory => self.sync_plan_history_page,
@@ -5033,6 +5235,7 @@ impl Controller {
             Screen::RemoteTreeReview => "Review Git tree inspection",
             Screen::RemoteTreeWaiting => "Git tree inspection",
             Screen::RemoteTreeResult => "Git tree result",
+            Screen::HistoricalCheckoutReview => "Review historical checkout plan",
             Screen::AssociationAnchor => "Choose vault association anchor",
             Screen::AssociationReview => "Review vault association",
             Screen::AssociationSaved => "Vault association saved",
@@ -5700,6 +5903,18 @@ impl Controller {
                                         ),
                                         Command::ReviewPublicNote(item.path.clone()),
                                     );
+                                    if self.tree_snapshot.is_some() {
+                                        p.button(
+                                            format!(
+                                                "Preview checkout plan for {:?}",
+                                                safe_context_text(&item.path)
+                                            ),
+                                            Command::ReviewHistoricalCheckout(
+                                                item.path.clone(),
+                                                item.object_id.clone(),
+                                            ),
+                                        );
+                                    }
                                 }
                                 if self.tree_page > 0 {
                                     p.button(
@@ -5725,6 +5940,81 @@ impl Controller {
                         "Back to refs"
                     },
                     Command::CancelRemoteTree,
+                );
+            }
+            Screen::HistoricalCheckoutReview => {
+                p.heading("One exact historical Markdown path");
+                p.secondary("Read-only generated plan. No full worktree, filesystem destination, extraction, storage, network request, sync or remote write. Nothing will be published from this screen.");
+                if let Some(r) = &self.historical_checkout
+                    && self.checkout_review_current(r)
+                {
+                    let m = r.plan.manifest();
+                    p.text(format!(
+                        "Repository label: {}/{}",
+                        safe_context_text(m.owner()),
+                        safe_context_text(m.repo())
+                    ));
+                    p.text(format!("Branch: {:?}", safe_context_text(m.branch())));
+                    p.secondary(format!("Commit: {}", m.commit_id()));
+                    p.secondary(format!("Root tree: {}", m.root_tree_id()));
+                    p.secondary(git_origin_label(m.origin()));
+                    p.text(format!(
+                        "Selected path: {:?}",
+                        safe_context_text(&r.pick.path)
+                    ));
+                    p.secondary(format!(
+                        "Blob: {} · {} exact bytes",
+                        r.pick.blob_id, r.pick.byte_count
+                    ));
+                    p.text(format!(
+                        "Generated destination label (preview only): {}",
+                        m.destination_id()
+                    ));
+                    p.secondary("No actual folder selected or created. The label is not an accessible path.");
+                    p.secondary(format!("Plan digest: {}", r.digest));
+                    p.heading(format!("Review page {} of {}", r.page + 1, r.ranges.len()));
+                    p.secondary(format!(
+                        "{} of {} pages opened · inert display of exact historical bytes",
+                        r.visited.iter().filter(|v| **v).count(),
+                        r.ranges.len()
+                    ));
+                    if let Some(range) = r.ranges.get(r.page)
+                        && let Some(body) = r
+                            .plan
+                            .review_note_body(0)
+                            .and_then(|body| body.get(range.clone()))
+                    {
+                        p.secondary(format!(
+                            "Source bytes {}–{} of {}",
+                            range.start + 1,
+                            range.end,
+                            r.pick.byte_count
+                        ));
+                        p.widgets.push(Widget::Text(safe_context_text(body), 6));
+                    }
+                    if r.page > 0 {
+                        p.button(
+                            "Previous review page",
+                            Command::HistoricalCheckoutPage(r.page - 1),
+                        );
+                    }
+                    if r.page + 1 < r.ranges.len() {
+                        p.button(
+                            "Next review page",
+                            Command::HistoricalCheckoutPage(r.page + 1),
+                        );
+                    }
+                    if r.visited.iter().all(|v| *v) {
+                        p.secondary("Every preview page opened. Read-only preview complete; nothing saved or approved for publication.");
+                    }
+                } else {
+                    p.text(
+                        "Historical checkout plan unavailable or changed; discard this preview.",
+                    );
+                }
+                p.button(
+                    "Discard preview and return to tree",
+                    Command::CancelHistoricalCheckout,
                 );
             }
             Screen::AssociationAnchor | Screen::AssociationReview | Screen::AssociationSaved => {
@@ -9009,6 +9299,7 @@ mod jni_bridge {
                     let mut current = slot.borrow_mut();
                     if let Some(s) = current.as_mut().filter(|s| s.id == session) {
                         s.controller.system_dark = dark;
+                        s.controller.discard_checkout_review();
                         #[cfg(feature = "authenticated-git")]
                         {
                             if let Some(id) = s.controller.auth_pending
@@ -9146,15 +9437,16 @@ mod jni_bridge {
                 SESSION.with(|slot| {
                     let mut current = slot.borrow_mut();
                     if let Some(s) = current.as_mut().filter(|s| s.id == session)
-                        && matches!(
-                            s.controller.screen,
-                            Screen::Main
-                                | Screen::Projects
-                                | Screen::Recovery
-                                | Screen::Memory
-                                | Screen::SyncReadiness
-                                | Screen::Notes
-                        )
+                        && (s.controller.discard_checkout_review()
+                            || matches!(
+                                s.controller.screen,
+                                Screen::Main
+                                    | Screen::Projects
+                                    | Screen::Recovery
+                                    | Screen::Memory
+                                    | Screen::SyncReadiness
+                                    | Screen::Notes
+                            ))
                         && !s.controller.import_pending
                     {
                         if s.controller.screen == Screen::Projects {
@@ -9623,7 +9915,7 @@ mod tests {
         }
     }
 
-    fn public_note_fixture(body: &str) -> (GitNotePick, GitNoteCandidate) {
+    fn fixture_note_pack(body: &str) -> (String, rescue_core::git_fetch::DecodedPack) {
         use std::io::Write;
         use std::process::{Command as Git, Stdio};
         let dir = tempfile::tempdir().unwrap();
@@ -9676,6 +9968,10 @@ mod tests {
         let envelope =
             rescue_core::git_fetch::verify_fetch_envelope(&request, &output.stdout).unwrap();
         let pack = rescue_core::git_fetch::decode_fetch_pack(&request, &envelope).unwrap();
+        (oid, pack)
+    }
+    fn public_note_fixture(body: &str) -> (GitNotePick, GitNoteCandidate) {
+        let (oid, pack) = fixture_note_pack(body);
         let snapshot = rescue_core::git_tree::validate_wanted_tree(&pack).unwrap();
         let item = &snapshot.markdown()[0];
         let pick = GitNotePick {
@@ -10598,6 +10894,124 @@ mod tests {
             .unwrap();
         c.finish_typed_remote_tree(id, &json, Some(snapshot), 1);
         assert!(c.tree_snapshot.is_some());
+    }
+
+    #[test]
+    fn historical_checkout_preview_exact_selected_bytes_and_lifecycle_no_publication() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Checkout fixture");
+        let project = c.project().unwrap().id().to_owned();
+        let body = format!(
+            "# Fixture\n{}{}\nend",
+            "🧪".repeat(200),
+            "\u{202e}".repeat(210)
+        );
+        let setup = |c: &mut Controller| {
+            let (oid, pack) = fixture_note_pack(&body);
+            let req = PublicTreeRequest {
+                owner: "fixture".into(),
+                repo: "notes".into(),
+                branch: "main".into(),
+                reviewed_oid: oid,
+            };
+            let snapshot = TypedTreeSnapshot::from_local_snapshot(
+                pack,
+                &req.owner,
+                &req.repo,
+                &req.branch,
+                &req.reviewed_oid,
+            )
+            .unwrap();
+            set_typed_tree(c, req, snapshot);
+            let pick = c.current_note_pick("Note.md").unwrap();
+            (pick.path, pick.blob_id)
+        };
+        let (path, blob) = setup(&mut c);
+        assert!(c.historical_checkout.is_none());
+        c.execute(
+            Command::Screen(Screen::HistoricalCheckoutReview),
+            String::new(),
+        );
+        assert!(!c.error.is_empty());
+        c.execute(
+            Command::ReviewHistoricalCheckout(path.clone(), "a".repeat(40)),
+            String::new(),
+        );
+        assert!(!c.error.is_empty());
+        assert!(c.historical_checkout.is_none());
+        command(
+            &mut c,
+            Command::ReviewHistoricalCheckout(path.clone(), blob.clone()),
+            "",
+        );
+        assert_eq!(c.screen, Screen::HistoricalCheckoutReview);
+        let r = c.historical_checkout.as_ref().unwrap();
+        let m = r.plan.manifest();
+        let destination = m.destination_id().to_owned();
+        assert!(destination.starts_with("checkout-preview-"));
+        assert_eq!(m.entries().len(), 1);
+        assert_eq!(m.entries()[0].path(), path);
+        assert_eq!(m.entries()[0].blob_id(), blob);
+        assert_eq!(r.plan.review_note_body(0), Some(body.as_str()));
+        assert_eq!(
+            m.origin(),
+            rescue_core::git_note_review::GitNoteOrigin::LocalSnapshot
+        );
+        assert_eq!(
+            r.ranges
+                .iter()
+                .map(|p| &body[p.clone()])
+                .collect::<String>(),
+            body
+        );
+        let pages = r.ranges.len();
+        assert!(pages > 2);
+        assert!(format!("{:?}", c.presentation().widgets).contains("preview only"));
+        command(&mut c, Command::HistoricalCheckoutPage(pages - 1), "");
+        assert_eq!(c.historical_checkout.as_ref().unwrap().page, 0);
+        for page in 1..pages {
+            command(&mut c, Command::HistoricalCheckoutPage(page), "");
+        }
+        assert!(
+            format!("{:?}", c.presentation().widgets)
+                .contains("nothing saved or approved for publication")
+        );
+        assert!(!tmp.path().join(&destination).exists());
+        assert!(c.memory_library().list().unwrap().is_empty());
+        assert!(c.back());
+        assert_eq!(c.screen, Screen::RemoteTreeResult);
+        assert!(c.historical_checkout.is_none());
+        command(
+            &mut c,
+            Command::ReviewHistoricalCheckout(path.clone(), blob.clone()),
+            "",
+        );
+        assert!(c.discard_checkout_review());
+        assert_eq!(c.screen, Screen::SyncReadiness);
+        assert!(c.tree_snapshot.is_none() && c.historical_checkout.is_none());
+        c.execute(Command::HistoricalCheckoutPage(1), String::new());
+        assert!(!c.error.is_empty());
+        let (path, blob) = setup(&mut c);
+        command(&mut c, Command::ReviewHistoricalCheckout(path, blob), "");
+        c.tree_request.as_mut().unwrap().branch = "changed".into();
+        c.execute(Command::HistoricalCheckoutPage(1), String::new());
+        assert!(!c.error.is_empty());
+        assert_eq!(c.screen, Screen::SyncReadiness);
+        assert!(c.historical_checkout.is_none());
+        let (path, blob) = setup(&mut c);
+        command(&mut c, Command::ReviewHistoricalCheckout(path, blob), "");
+        let fresh = c.store().unwrap().load(&project).unwrap();
+        c.store()
+            .unwrap()
+            .save(&fresh, Some(fresh.revision()))
+            .unwrap();
+        c.execute(Command::HistoricalCheckoutPage(1), String::new());
+        assert!(!c.error.is_empty());
+        assert_eq!(c.screen, Screen::SyncReadiness);
+        assert!(c.historical_checkout.is_none() && c.tree_snapshot.is_none());
+        assert!(c.memory_library().list().unwrap().is_empty());
     }
 
     #[test]
