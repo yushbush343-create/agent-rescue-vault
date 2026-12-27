@@ -345,9 +345,9 @@ impl<'a> ReadyProviderDispatch<'a, '_> {
     /// owns the fixed adapter invocation and proof from its exact outcome.
     /// Unknown or any error is not permission to retry a spent request.
     pub fn execute(self, credential: OpenAiHostCredential) -> Result<ProviderDispatchObservation> {
-        let (journal, authorization, grant) = self.into_authorized(credential)?;
+        let (journal, authorization, grant, deadline) = self.into_authorized(credential)?;
         journal
-            .execute_provider(authorization, grant)
+            .execute_provider(authorization, grant, deadline)
             .map_err(|_| ProviderBridgeError::JournalDenied)
     }
     fn into_authorized(
@@ -357,6 +357,7 @@ impl<'a> ReadyProviderDispatch<'a, '_> {
         &'a RelayAttemptJournal,
         RelayDispatchAuthorization,
         AuthorizedOpenAiText,
+        Instant,
     )> {
         let prepared = self.prepared;
         // The consumed grant cannot be revoked retroactively, but never
@@ -381,7 +382,12 @@ impl<'a> ReadyProviderDispatch<'a, '_> {
             .provider
             .confirm(&self.approved_digest, credential)
             .map_err(|_| ProviderBridgeError::ProviderDenied)?;
-        Ok((prepared.journal, prepared.authorization, grant))
+        Ok((
+            prepared.journal,
+            prepared.authorization,
+            grant,
+            prepared.expires,
+        ))
     }
     #[cfg(test)]
     fn execute_fixture(
@@ -389,9 +395,9 @@ impl<'a> ReadyProviderDispatch<'a, '_> {
         credential: OpenAiHostCredential,
         status: crate::provider_openai_host::OpenAiTextStatus,
     ) -> Result<ProviderDispatchObservation> {
-        let (journal, authorization, grant) = self.into_authorized(credential)?;
+        let (journal, authorization, grant, deadline) = self.into_authorized(credential)?;
         journal
-            .execute_provider_fixture(authorization, grant, status)
+            .execute_provider_fixture(authorization, grant, status, deadline)
             .map_err(|_| ProviderBridgeError::JournalDenied)
     }
 }
