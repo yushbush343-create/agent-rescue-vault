@@ -3632,7 +3632,7 @@ impl Controller {
     }
     #[cfg(feature = "relay-pairing-client")]
     fn finish_pairing_metadata_selection(&mut self, request: i64, bytes: &[u8], status: i32) {
-        use rescue_core::relay_https_client::RelayEnrollmentMetadata;
+        use rescue_core::relay_https_client::NativePairingStaging;
         if self.pairing_metadata_request() != Some(request) {
             return;
         }
@@ -3643,7 +3643,7 @@ impl Controller {
         if status != 1
             || !self.pairing_scope_current()
             || !matches!(self.pairing_provision.as_ref(), Some(PairingProvisionState::Metadata {deadline,..}) if std::time::Instant::now() < *deadline)
-            || RelayEnrollmentMetadata::parse(bytes).is_err()
+            || NativePairingStaging::validate_metadata(bytes).is_err()
         {
             self.pairing_provision_failed(request);
             return;
@@ -10443,6 +10443,13 @@ impl Controller {
                     } else {
                         p.info("Trusted operator enrollment", "No trusted enrollment metadata is available or current. Obtain the exact private operator invitation, independently verified endpoint fingerprint, and one-time code. Loopback is local to the phone; a separate host needs an authorized private peer.", "Unavailable");
                         if self.pairing_scope_current() {
+                            if let Some(project) = &self.ui.project {
+                                p.text(format!(
+                                    "Current project ID: {}",
+                                    safe_context_text(project.id())
+                                ));
+                                p.secondary("Give this exact ID privately to your trusted operator before they prepare the invitation. Do not send a pairing code or provider credential.");
+                            }
                             p.button(
                                 "Choose public enrollment metadata",
                                 Command::BeginPairingMetadataSelection,
@@ -10472,6 +10479,7 @@ impl Controller {
                     && matches!(self.pairing_provision.as_ref(),Some(PairingProvisionState::Metadata{deadline,..}) if std::time::Instant::now() < *deadline)
                 {
                     p.text("Choose the private operator's nonsecret enrollment JSON file. Do not choose a code or token file.");
+                    p.secondary("Only literal 127.0.0.1 or RFC1918 private IPv4 (not .0/.255), with a matching numeric TLS identity, is accepted. Public, DNS and IPv6 endpoints are not supported by native pairing.");
                     p.secondary("Only bounded metadata is read. No URI, filename, or content is persisted. No network request is sent.");
                 } else {
                     p.error(
@@ -15104,6 +15112,73 @@ mod tests {
             .unwrap();
         c.finish_pairing_metadata_selection(pick, &metadata, 1);
         assert!(c.pairing_provision.is_none() && !c.error.is_empty());
+    }
+
+    #[cfg(feature = "relay-pairing-client")]
+    #[test]
+    fn native_picker_denies_outside_scope_before_fingerprint_or_code_entry() {
+        use rescue_core::relay_https_client::{RelayEndpointReview, RelayEnrollmentMetadata};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Private scope fixture");
+        let project = c.project().unwrap().id().to_owned();
+        let baseline = c.store().unwrap().load(&project).unwrap();
+        command(&mut c, Command::Screen(Screen::Settings), "");
+        command(&mut c, Command::OpenProviderReadiness, "");
+        let ca = include_bytes!("../../../rescue-relay/tests/fixtures/tls/fixture-ca.der");
+        for (address, name) in [
+            ("192.0.2.22:9", "192.0.2.22"),
+            ("100.64.1.22:9", "100.64.1.22"),
+            ("169.254.169.254:9", "169.254.169.254"),
+            ("127.0.0.2:9", "127.0.0.2"),
+            ("192.168.1.0:9", "192.168.1.0"),
+            ("192.168.1.255:9", "192.168.1.255"),
+            ("127.0.0.1:9", "localhost"),
+            ("192.168.1.22:9", "192.168.1.23"),
+            ("[::1]:9", "::1"),
+        ] {
+            let address = address.parse().unwrap();
+            // Generic metadata remains valid but the native picker path
+            // must discard it before mounting a credential field.
+            let endpoint = RelayEndpointReview::prepare(address, name, ca).unwrap();
+            let metadata = RelayEnrollmentMetadata::new(address, name, ca, &project)
+                .unwrap()
+                .encode()
+                .unwrap();
+            command(&mut c, Command::OpenBackendRelayReadiness, "");
+            command(&mut c, Command::OpenRelayPairingReview, "");
+            let initial = pairing_action_snapshot(&c);
+            assert!(
+                initial.contains(&format!("Current project ID: {project}"))
+                    && initial.contains("before they prepare the invitation")
+                    && !initial.contains(endpoint.digest())
+                    && !initial.contains("ca_der_hex")
+            );
+            assert!(!c.presentation().widgets.iter().any(|w| matches!(
+                w,
+                Widget::PairingFingerprintField { .. } | Widget::PairingCodeField { .. }
+            )));
+            assert!(c.relay_pairing_observation.is_none());
+            command(&mut c, Command::BeginPairingMetadataSelection, "");
+            let token = c.pairing_metadata_request().unwrap();
+            c.finish_pairing_metadata_selection(token, &metadata, 1);
+            assert!(
+                c.pairing_provision.is_none()
+                    && c.relay_pairing_review.is_none()
+                    && c.relay_pairing_observation.is_none()
+            );
+            assert!(!c.error.is_empty());
+            let snapshot = pairing_action_snapshot(&c);
+            assert!(
+                !snapshot.contains(endpoint.digest()) && !snapshot.contains(&address.to_string())
+            );
+            assert!(!c.presentation().widgets.iter().any(|w| matches!(
+                w,
+                Widget::PairingFingerprintField { .. } | Widget::PairingCodeField { .. }
+            )));
+        }
+        assert_eq!(c.store().unwrap().load(&project).unwrap(), baseline);
     }
 
     #[cfg(feature = "relay-pairing-client")]

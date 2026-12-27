@@ -5,6 +5,33 @@
 use super::*;
 use std::fmt::Write as _;
 
+// Native acceptance preview only: exact loopback fixture or private IPv4
+// unicast with canonical matching numeric TLS identity. This is a syntactic
+// scope check, not reachability, subnet membership, TLS verification, or
+// peer admission. Generic RelayEndpointReview remains reusable elsewhere.
+fn validate_native_endpoint(endpoint: &RelayEndpointReview) -> Result<(), RelayClientError> {
+    use std::net::{Ipv4Addr, SocketAddr};
+    let SocketAddr::V4(address) = endpoint.address() else {
+        return Err(RelayClientError::InvalidEndpoint);
+    };
+    let ip = *address.ip();
+    let private = ip.is_private() && !matches!(ip.octets()[3], 0 | 255);
+    if address.port() == 0
+        || !(ip == Ipv4Addr::LOCALHOST || private)
+        || endpoint.server_name() != ip.to_string()
+    {
+        return Err(RelayClientError::InvalidEndpoint);
+    }
+    Ok(())
+}
+fn native_config(
+    metadata: &RelayEnrollmentMetadata,
+) -> Result<RelayEnrollmentConfig, RelayClientError> {
+    let config = metadata.config()?;
+    validate_native_endpoint(&config.endpoint)?;
+    Ok(config)
+}
+
 /// Immutable public metadata review, consumed by a separate secret-code
 /// submission. Non-cloneable, ephemeral random stage digest and expiry.
 /// Equality proves scope, not operator/channel provenance.
@@ -15,6 +42,13 @@ pub struct NativePairingStaging {
     digest: String,
 }
 impl NativePairingStaging {
+    /// Bounded picker preflight. Reject addresses outside the native private
+    /// IPv4 acceptance path before displaying fingerprint or code entry.
+    /// This performs no socket, DNS, handshake, or credential operation.
+    pub fn validate_metadata(metadata: &[u8]) -> Result<(), RelayClientError> {
+        native_config(&RelayEnrollmentMetadata::parse(metadata)?)?;
+        Ok(())
+    }
     pub fn review(
         metadata: &[u8],
         expected_endpoint_digest: &str,
@@ -28,9 +62,8 @@ impl NativePairingStaging {
             .checked_add(ttl)
             .ok_or(RelayClientError::Expired)?;
         let metadata = RelayEnrollmentMetadata::parse(metadata)?;
-        let reviewed = metadata
-            .config()?
-            .review(expected_endpoint_digest, current_project)?;
+        let reviewed =
+            native_config(&metadata)?.review(expected_endpoint_digest, current_project)?;
         let mut nonce = [0u8; 32];
         getrandom::fill(&mut nonce).map_err(|_| RelayClientError::ReviewUnavailable)?;
         if nonce.iter().all(|b| *b == 0) {
@@ -96,6 +129,7 @@ impl NativePairingStaging {
         if self.remaining().is_zero() {
             return Err(RelayClientError::Expired);
         }
+        validate_native_endpoint(self.endpoint())?;
         self.metadata.reject_pairing_code_echo(&code)?;
         code.rejects_metadata(&[
             &self.digest,
@@ -136,16 +170,77 @@ mod tests {
     const CA: &[u8] = include_bytes!("../../../../rescue-relay/tests/fixtures/tls/fixture-ca.der");
     fn fixture(project: &str) -> (Vec<u8>, String) {
         let address = "127.0.0.1:9".parse().unwrap();
-        let metadata = RelayEnrollmentMetadata::new(address, "localhost", CA, project)
+        let metadata = RelayEnrollmentMetadata::new(address, "127.0.0.1", CA, project)
             .unwrap()
             .encode()
             .unwrap();
-        let fingerprint = RelayEndpointReview::prepare(address, "localhost", CA)
+        let fingerprint = RelayEndpointReview::prepare(address, "127.0.0.1", CA)
             .unwrap()
             .digest()
             .to_owned();
         (metadata, fingerprint)
     }
+    #[test]
+    fn native_scope_rejects_public_nonprivate_and_nonliteral_tls_identity() {
+        let fixtures = [
+            ("127.0.0.1:9", "127.0.0.1", true),
+            ("10.0.0.1:9", "10.0.0.1", true),
+            ("172.16.1.22:9", "172.16.1.22", true),
+            ("172.31.254.22:9", "172.31.254.22", true),
+            ("192.168.1.22:9", "192.168.1.22", true),
+            ("192.168.255.254:9", "192.168.255.254", true),
+            ("127.0.0.2:9", "127.0.0.2", false),
+            ("127.0.0.1:9", "localhost", false),
+            ("192.168.1.22:9", "192.168.1.23", false),
+            ("192.168.1.22:9", "private.example.invalid", false),
+            ("10.0.0.0:9", "10.0.0.0", false),
+            ("172.16.1.255:9", "172.16.1.255", false),
+            ("192.168.1.255:9", "192.168.1.255", false),
+            ("172.15.1.22:9", "172.15.1.22", false),
+            ("172.32.1.22:9", "172.32.1.22", false),
+            ("192.0.2.22:9", "192.0.2.22", false),
+            ("8.8.8.8:9", "8.8.8.8", false),
+            ("[::ffff:192.168.1.22]:9", "::ffff:192.168.1.22", false),
+            ("100.64.1.22:9", "100.64.1.22", false),
+            ("169.254.169.254:9", "169.254.169.254", false),
+            ("[::1]:9", "::1", false),
+            ("[fd00::1]:9", "fd00::1", false),
+        ];
+        for (address, name, allowed) in fixtures {
+            let address = address.parse().unwrap();
+            // Generic endpoint review remains independently reusable. This
+            // fixture prepares metadata only; never connects to any address.
+            let endpoint = RelayEndpointReview::prepare(address, name, CA).unwrap();
+            let metadata = RelayEnrollmentMetadata::new(address, name, CA, "project")
+                .unwrap()
+                .encode()
+                .unwrap();
+            let result = NativePairingStaging::review(
+                &metadata,
+                endpoint.digest(),
+                "project",
+                Duration::from_secs(30),
+            );
+            assert_eq!(result.is_ok(), allowed, "native scope mismatch for fixture");
+            assert_eq!(
+                NativePairingStaging::validate_metadata(&metadata).is_ok(),
+                allowed
+            );
+        }
+        // Zero port and noncanonical numeric spelling are denied at parse/
+        // scope validation rather than supplying any usable native stage.
+        let (metadata, _) = fixture("project");
+        let mut wire: serde_json::Value = serde_json::from_slice(&metadata).unwrap();
+        wire["address"] = "127.0.0.1:0".into();
+        assert!(
+            NativePairingStaging::validate_metadata(&serde_json::to_vec(&wire).unwrap()).is_err()
+        );
+        wire["address"] = "127.00.0.1:9".into();
+        assert!(
+            NativePairingStaging::validate_metadata(&serde_json::to_vec(&wire).unwrap()).is_err()
+        );
+    }
+
     #[test]
     fn actual_encoded_certificate_hex_code_echo_denied_at_even_and_odd_offsets() {
         let (metadata, fingerprint) = fixture("project");
@@ -203,16 +298,35 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
-        let metadata = RelayEnrollmentMetadata::new(address, "localhost", CA, "project")
+        let metadata = RelayEnrollmentMetadata::new(address, "127.0.0.1", CA, "project")
             .unwrap()
             .encode()
             .unwrap();
-        let fp = RelayEndpointReview::prepare(address, "localhost", CA)
+        let fp = RelayEndpointReview::prepare(address, "127.0.0.1", CA)
             .unwrap()
             .digest()
             .to_owned();
         let no_connection =
             || assert!(matches!(listener.accept(),Err(e) if e.kind()==ErrorKind::WouldBlock));
+        let wrong_name = RelayEnrollmentMetadata::new(address, "localhost", CA, "project")
+            .unwrap()
+            .encode()
+            .unwrap();
+        let wrong_fp = RelayEndpointReview::prepare(address, "localhost", CA)
+            .unwrap()
+            .digest()
+            .to_owned();
+        assert!(NativePairingStaging::validate_metadata(&wrong_name).is_err());
+        assert!(
+            NativePairingStaging::review(
+                &wrong_name,
+                &wrong_fp,
+                "project",
+                Duration::from_secs(30)
+            )
+            .is_err()
+        );
+        no_connection();
         let stage =
             NativePairingStaging::review(&metadata, &fp, "project", Duration::from_secs(30))
                 .unwrap();
@@ -339,13 +453,13 @@ mod tests {
             .unwrap()
             .digest()
             .to_owned();
-        let stage =
-            NativePairingStaging::review(&metadata, &fp, "project", Duration::from_secs(30))
-                .unwrap();
-        let token = stage.digest().to_owned();
         assert!(matches!(
-            stage.prepare_code(&token, "project", code.into_bytes()),
-            Err(RelayClientError::CredentialEcho)
+            NativePairingStaging::validate_metadata(&metadata),
+            Err(RelayClientError::InvalidEndpoint)
+        ));
+        assert!(matches!(
+            NativePairingStaging::review(&metadata, &fp, "project", Duration::from_secs(30)),
+            Err(RelayClientError::InvalidEndpoint)
         ));
     }
     #[test]
