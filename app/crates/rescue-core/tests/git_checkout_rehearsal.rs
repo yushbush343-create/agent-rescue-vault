@@ -406,3 +406,60 @@ fn readback_rejects_aliases_nonregular_and_hardlinked_files_without_following() 
     std::os::unix::fs::symlink(output.join("Moved"), output.join("Docs")).unwrap();
     assert!(expected.verify_published(&parent, &digest).is_err());
 }
+
+#[test]
+fn real_git_subset_readback_rejects_continuously_unexpected_namespace_during_churn() {
+    use std::sync::{
+        Arc, Barrier,
+        atomic::{AtomicBool, Ordering},
+    };
+    let root = tempdir().unwrap();
+    let parent = private_parent(root.path());
+    let (_, snap) = fixture(root.path());
+    let selection = [selected(&snap, "Docs/Note.md")];
+    let make =
+        || prepare_private_checkout(&snap, snap.source().commit_id(), "churn", &selection).unwrap();
+    let plan = make();
+    let digest = plan.digest().to_owned();
+    plan.confirm(&digest).unwrap().materialize(&parent).unwrap();
+    let expected = make();
+    let docs = parent.join("churn/Docs");
+    let first = docs.join("Unexpected-a.md");
+    let second = docs.join("Unexpected-b.md");
+    // At least one extra path exists for the entire concurrent interval.
+    // Writer creates the next before deleting the previous, so there is
+    // never an intentionally valid subset between changes.
+    fs::write(&first, b"not selected a").unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = stop.clone();
+    let barrier = Arc::new(Barrier::new(2));
+    let worker_barrier = barrier.clone();
+    let a = first.clone();
+    let b = second.clone();
+    let writer = std::thread::spawn(move || {
+        worker_barrier.wait();
+        while !worker_stop.load(Ordering::Acquire) {
+            fs::write(&b, b"not selected b").unwrap();
+            fs::remove_file(&a).unwrap();
+            fs::write(&a, b"not selected a").unwrap();
+            fs::remove_file(&b).unwrap();
+        }
+    });
+    barrier.wait();
+    let rejected = (0..24).all(|_| expected.verify_published(&parent, &digest).is_err());
+    stop.store(true, Ordering::Release);
+    writer.join().unwrap();
+    assert!(
+        rejected,
+        "readback must not claim a continuously unexpected namespace"
+    );
+    assert_eq!(
+        fs::read(docs.join("Note.md")).unwrap(),
+        b"exact nested note\r\n"
+    );
+    assert_eq!(fs::read(&first).unwrap(), b"not selected a");
+    assert!(!second.exists());
+    // The test owner removes the unreviewed fixture file; readback never did.
+    fs::remove_file(first).unwrap();
+    assert!(expected.verify_published(&parent, &digest).is_ok());
+}

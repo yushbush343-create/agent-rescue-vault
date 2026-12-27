@@ -556,29 +556,47 @@ mod materialize {
         Ok(after)
     }
 
+    struct ObservedEntry {
+        path: String,
+        is_dir: bool,
+        metadata: Metadata,
+    }
+
     fn verify_directory(
         dir: &File,
         expected: &ExpectedDirectory<'_>,
+        prefix: &str,
+        all_observed: &mut Vec<ObservedEntry>,
     ) -> io::Result<(usize, Metadata)> {
         let before = dir.metadata()?;
         verify_names(dir, expected)?;
         let mut directories = 1;
         let mut observations = Vec::with_capacity(expected.children.len());
         for (&name, child) in &expected.children {
+            let path = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
             match child {
                 ExpectedEntry::Directory(sub) => {
-                    let (count, meta) = verify_directory(&open_dir(dir, name)?, sub)?;
+                    let (count, meta) =
+                        verify_directory(&open_dir(dir, name)?, sub, &path, all_observed)?;
                     directories += count;
                     observations.push((name, true, meta));
                 }
                 ExpectedEntry::File(bytes) => {
-                    observations.push((name, false, verify_file(dir, name, bytes)?));
+                    let meta = verify_file(dir, name, bytes)?;
+                    all_observed.push(ObservedEntry {
+                        path,
+                        is_dir: false,
+                        metadata: meta.clone(),
+                    });
+                    observations.push((name, false, meta));
                 }
             }
         }
         // Reopen every child and check metadata after sibling observation.
-        // This catches ordinary replacement races but cannot make independent
-        // filesystem reads a permanent or atomic snapshot.
         verify_names(dir, expected)?;
         for (name, is_dir, old) in observations {
             let current = if is_dir {
@@ -594,7 +612,57 @@ mod materialize {
         if !metadata_stable(&before, &after) {
             return Err(invalid("checkout directory changed during readback"));
         }
+        all_observed.push(ObservedEntry {
+            path: prefix.to_owned(),
+            is_dir: true,
+            metadata: after.clone(),
+        });
         Ok((directories, after))
+    }
+
+    /// Revisit the complete observed tree, not only directory metadata at the
+    /// root. An in-place edit of a nested file need not touch any ancestor
+    /// directory timestamps. No paths or unexpected contents are exposed.
+    /// These bounded rechecks narrow ordinary race windows; separate reads
+    /// still cannot establish a transactional, permanent filesystem snapshot.
+    fn recheck_observations(
+        root: &File,
+        expected: &ExpectedDirectory<'_>,
+        observations: &[ObservedEntry],
+    ) -> io::Result<()> {
+        for observation in observations {
+            let mut dir = root.try_clone()?;
+            let mut expected_dir = expected;
+            if observation.path.is_empty() {
+                verify_names(&dir, expected_dir)?;
+            } else {
+                let mut parts = observation.path.split('/').peekable();
+                while let Some(part) = parts.next() {
+                    match expected_dir.children.get(part) {
+                        Some(ExpectedEntry::Directory(next)) => {
+                            dir = open_dir(&dir, part)?;
+                            expected_dir = next;
+                            if parts.peek().is_none() {
+                                if !observation.is_dir {
+                                    return Err(invalid("invalid checkout readback observation"));
+                                }
+                                verify_names(&dir, expected_dir)?;
+                            }
+                        }
+                        Some(ExpectedEntry::File(_))
+                            if parts.peek().is_none() && !observation.is_dir =>
+                        {
+                            dir = open_private_read_file(&dir, part)?;
+                        }
+                        _ => return Err(invalid("invalid checkout readback observation")),
+                    }
+                }
+            }
+            if !metadata_stable(&observation.metadata, &dir.metadata()?) {
+                return Err(invalid("checkout descendant changed during readback"));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn verify(
@@ -609,7 +677,10 @@ mod materialize {
         }
         let (canonical, parent) = open_parent(parent_path)?;
         let root = open_dir(&parent, plan.manifest.destination_id())?;
-        let (verified_directories, observed) = verify_directory(&root, &expected)?;
+        let mut all_observed = Vec::new();
+        let (verified_directories, observed) =
+            verify_directory(&root, &expected, "", &mut all_observed)?;
+        recheck_observations(&root, &expected, &all_observed)?;
         if !same(&parent.metadata()?, &fs::symlink_metadata(&canonical)?)
             || !same(
                 &parent.metadata()?,
@@ -714,5 +785,74 @@ mod materialize {
             manifest: plan.manifest,
             durability_confirmed,
         })
+    }
+    #[cfg(test)]
+    mod readback_race_tests {
+        use super::*;
+        use std::sync::{Arc, Barrier};
+
+        #[test]
+        fn nested_in_place_mutation_after_initial_pass_fails_final_recheck() {
+            let temp = tempfile::tempdir().unwrap();
+            let parent = temp.path().join("private");
+            fs::create_dir(&parent).unwrap();
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+            let (_, dir) = open_parent(&parent).unwrap();
+            mkdir(&dir, "nested").unwrap();
+            let nested = open_dir(&dir, "nested").unwrap();
+            write_file(&nested, "Note.md", b"reviewed exact bytes").unwrap();
+            let mut expected = ExpectedDirectory::default();
+            expected
+                .insert("nested/Note.md", b"reviewed exact bytes")
+                .unwrap();
+            let mut observations = Vec::new();
+            let (_, root_before) =
+                verify_directory(&dir, &expected, "", &mut observations).unwrap();
+
+            let changed = parent.join("nested/Note.md");
+            let barrier = Arc::new(Barrier::new(2));
+            let other = barrier.clone();
+            let writer = std::thread::spawn(move || {
+                other.wait();
+                fs::write(changed, b"not the previously reviewed bytes").unwrap();
+            });
+            barrier.wait();
+            writer.join().unwrap();
+            // Proof of the old gap: editing a descendant in place does not
+            // alter its parent's directory entry or the root metadata.
+            assert!(metadata_stable(&root_before, &dir.metadata().unwrap()));
+            assert!(recheck_observations(&dir, &expected, &observations).is_err());
+        }
+
+        #[test]
+        fn namespace_churn_after_initial_pass_fails_final_recheck_without_reading_extras() {
+            let temp = tempfile::tempdir().unwrap();
+            let parent = temp.path().join("private");
+            fs::create_dir(&parent).unwrap();
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+            let (_, dir) = open_parent(&parent).unwrap();
+            mkdir(&dir, "nested").unwrap();
+            let nested = open_dir(&dir, "nested").unwrap();
+            write_file(&nested, "Note.md", b"reviewed exact bytes").unwrap();
+            let mut expected = ExpectedDirectory::default();
+            expected
+                .insert("nested/Note.md", b"reviewed exact bytes")
+                .unwrap();
+            let mut observations = Vec::new();
+            verify_directory(&dir, &expected, "", &mut observations).unwrap();
+
+            let extra = parent.join("nested/Unexpected.md");
+            let barrier = Arc::new(Barrier::new(2));
+            let other = barrier.clone();
+            let extra_path = extra.clone();
+            let writer = std::thread::spawn(move || {
+                other.wait();
+                fs::write(extra_path, b"not selected").unwrap();
+            });
+            barrier.wait();
+            writer.join().unwrap();
+            assert!(recheck_observations(&dir, &expected, &observations).is_err());
+            assert_eq!(fs::read(extra).unwrap(), b"not selected");
+        }
     }
 }

@@ -353,3 +353,71 @@ fn published_subset_readback_is_count_only_and_detects_tampering_without_repairs
     assert_eq!(fs::read(&manifest).unwrap(), manifest_before);
     assert!(!store.exists());
 }
+
+#[test]
+fn readback_rejects_distinct_reviewed_subset_or_wrong_destination_without_private_path_disclosure()
+{
+    let root = tempdir().unwrap();
+    let store = root.path().join("absent-store");
+    let parent = private_parent(root.path(), "private-root");
+    let f = fixture(root.path());
+    let review = success(preview(
+        &store,
+        &f,
+        "published",
+        &["Docs/Note.md", &f.note, "Docs/Second.md", &f.second],
+    ));
+    success(
+        materialize(&store, &f, "published", &parent, digest(&review))
+            .output()
+            .unwrap(),
+    );
+    let output = parent.join("published");
+    let manifest = fs::read(output.join(".agent-rescue-checkout.json")).unwrap();
+    let original_note = fs::read(output.join("Docs/Note.md")).unwrap();
+
+    // A different valid selection regenerates its own digest, but cannot
+    // verify the original two-note directory even using its own digest.
+    let single = success(preview(&store, &f, "published", &["Docs/Note.md", &f.note]));
+    let out = start(&store, &f, "verify-pack-private-checkout", "published")
+        .arg(&parent)
+        .arg(digest(&single))
+        .args(["Docs/Note.md", &f.note])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    let error = String::from_utf8_lossy(&out.stderr);
+    for forbidden in [
+        "Docs/Note.md",
+        "Docs/Second.md",
+        "private-root",
+        "private selected body",
+        "fixture-owner",
+    ] {
+        assert!(
+            !error.contains(forbidden),
+            "private metadata escaped: {forbidden}"
+        );
+    }
+
+    let wrong_dest = start(&store, &f, "verify-pack-private-checkout", "private-other")
+        .arg(&parent)
+        .arg(digest(&review))
+        .args(["Docs/Note.md", &f.note, "Docs/Second.md", &f.second])
+        .output()
+        .unwrap();
+    assert!(!wrong_dest.status.success());
+    assert!(wrong_dest.stdout.is_empty());
+    assert!(!parent.join("private-other").exists());
+
+    assert_eq!(
+        fs::read(output.join(".agent-rescue-checkout.json")).unwrap(),
+        manifest
+    );
+    assert_eq!(
+        fs::read(output.join("Docs/Note.md")).unwrap(),
+        original_note
+    );
+    assert!(!store.exists());
+}
