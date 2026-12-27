@@ -7,6 +7,9 @@ descriptor-relative creation and no-follow open. It holds and rechecks both
 directory identities (device/inode and canonical path), rejecting replacement,
 mode drift and unexpected leaf types. Existing entries are not overwritten or
 chmod'd to make them acceptable. The caller cannot choose the child name.
+History uses `PrivateCheckoutRoot::open_existing` rather than preparation: it
+never creates, syncs, or modifies the parent, and distinguishes observed absent
+child from an unsafe entry, missing app root, or identity failure.
 
 ## Android compatibility boundary
 

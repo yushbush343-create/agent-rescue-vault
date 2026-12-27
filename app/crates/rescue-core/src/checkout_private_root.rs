@@ -126,6 +126,28 @@ mod platform {
         Ok(file)
     }
 
+    fn child_is_absent(root: &File) -> io::Result<bool> {
+        let name = child_name();
+        let mut meta = std::mem::MaybeUninit::<libc::stat>::uninit();
+        let rc = unsafe {
+            libc::fstatat(
+                root.as_raw_fd(),
+                name.as_ptr(),
+                meta.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc == 0 {
+            return Ok(false);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::NotFound {
+            Ok(true)
+        } else {
+            Err(error)
+        }
+    }
+
     #[cfg(test)]
     mod permission_tests {
         use super::root_permissions_ok;
@@ -181,6 +203,39 @@ mod platform {
             Ok(authority)
         }
 
+        /// Open the fixed existing private checkout parent without creating,
+        /// syncing, changing permissions, or writing any filesystem entry.
+        /// Only observed absence of the fixed child in the same trusted root
+        /// returns None; unsafe existing entries and missing app roots fail.
+        pub fn open_existing(trusted_app_root: &Path) -> io::Result<Option<Self>> {
+            let (canonical, root) = open_root(trusted_app_root)?;
+            let child = match open_child(&root) {
+                Ok(child) => child,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let (fresh_canonical, fresh_root) = open_root(trusted_app_root)?;
+                    if canonical != fresh_canonical
+                        || !same(&root.metadata()?, &fresh_root.metadata()?)
+                        || !child_is_absent(&root)?
+                        || !child_is_absent(&fresh_root)?
+                    {
+                        return Err(invalid(
+                            "private checkout parent changed during observation",
+                        ));
+                    }
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
+            let authority = Self {
+                supplied: trusted_app_root.to_owned(),
+                canonical,
+                root,
+                child,
+            };
+            authority.verified_parent()?;
+            Ok(Some(authority))
+        }
+
         /// Recheck both live path identities before use. A path alone is not
         /// an enduring authority; native publication should consume the
         /// retained verified descriptor via the core checkout module.
@@ -218,6 +273,13 @@ pub struct PrivateCheckoutRoot {
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 impl PrivateCheckoutRoot {
     pub fn prepare(_trusted_app_root: &Path) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "private checkout root unsupported",
+        ))
+    }
+
+    pub fn open_existing(_trusted_app_root: &Path) -> io::Result<Option<Self>> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "private checkout root unsupported",
