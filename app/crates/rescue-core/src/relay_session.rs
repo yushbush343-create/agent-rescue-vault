@@ -76,6 +76,22 @@ impl RelayBearer {
         }
         RelayBearerHeader(value)
     }
+    /// Detect the exact current presented bearer value inside reviewed input
+    /// before retaining it. The temporary hex encoding is zeroized, never
+    /// returned; this is not a general secret scanner.
+    pub(crate) fn contains_presented_value(&self, text: &str) -> bool {
+        if text.len() < 64 {
+            return false;
+        }
+        let mut encoded = Zeroizing::new(String::with_capacity(64));
+        for byte in self.0.iter() {
+            write!(&mut encoded, "{byte:02x}").expect("writing to String cannot fail");
+        }
+        text.as_bytes()
+            .windows(64)
+            .any(|window| window.eq_ignore_ascii_case(encoded.as_bytes()))
+    }
+
     /// Parse a presented header into an ephemeral candidate. Format validity
     /// is not authentication: only a matching registered keyed hash grants
     /// authority. The caller must clear any owned transport header buffer.
@@ -244,6 +260,9 @@ impl RelaySessionRegistry {
         f: impl FnOnce(&mut Session) -> Result<T, RelaySessionError>,
     ) -> Result<T, RelaySessionError> {
         validate_id(project_id)?;
+        if bearer.contains_presented_value(project_id) {
+            return Err(RelaySessionError::InvalidScope);
+        }
         let mut sessions = self
             .sessions
             .lock()
@@ -712,6 +731,24 @@ mod binding_tests {
     use std::sync::{Arc, Barrier};
 
     const REQUEST: &str = "11111111111111111111111111111111";
+
+    #[test]
+    fn presented_bearer_echo_guard_is_exact_case_insensitive_and_never_returns_secret() {
+        let r = RelaySessionRegistry::new().unwrap();
+        let header = r
+            .issue("project", RelayScope::TextApproval, Duration::from_secs(30))
+            .unwrap()
+            .into_header();
+        let bearer = RelayBearer::from_header(header.as_str()).unwrap();
+        let token = header.as_str().strip_prefix("Bearer ").unwrap();
+        assert!(bearer.contains_presented_value(token));
+        let upper = Zeroizing::new(token.to_ascii_uppercase());
+        assert!(bearer.contains_presented_value(&upper));
+        let embedded = Zeroizing::new(format!("prefix {token} suffix"));
+        assert!(bearer.contains_presented_value(&embedded));
+        assert!(!bearer.contains_presented_value(&token[..63]));
+        assert!(!bearer.contains_presented_value("ordinary synthetic prompt"));
+    }
 
     #[test]
     fn retained_preview_binding_requires_exact_live_bearer_registry_and_scope() {
