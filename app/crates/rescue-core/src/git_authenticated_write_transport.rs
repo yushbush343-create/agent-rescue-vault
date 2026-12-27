@@ -110,18 +110,31 @@ impl GitWriteCredentials {
         header
     }
 
+    /// Match the complete reversible Basic payload even without its prefix.
+    /// The bounded owned authorization buffer is zeroized on drop. This is
+    /// an exact credential echo check, not a general secret scanner.
+    fn encoded_basic_echo(&self, data: &[u8]) -> bool {
+        let encoded_len = (self.username.len() + 1 + self.token.len()).div_ceil(3) * 4;
+        if data.len() < encoded_len {
+            return false;
+        }
+        let authorization = self.authorization();
+        contains_secret(data, &authorization.as_bytes()[6..])
+    }
+
     fn occurs_in(&self, data: &[u8]) -> bool {
-        contains_secret(data, self.token.as_bytes())
+        contains_secret(data, self.token.as_bytes()) || self.encoded_basic_echo(data)
     }
 
     fn unsafe_ref_metadata(&self, label: &str) -> bool {
         is_credential_shaped_git_label(label)
             || label.split('/').any(|part| part == self.token.as_str())
-            || (self.token.len() >= 8 && self.occurs_in(label.as_bytes()))
+            || self.echoed_response(label.as_bytes())
     }
 
     fn echoed_response(&self, data: &[u8]) -> bool {
-        self.token.len() >= 8 && self.occurs_in(data)
+        (self.token.len() >= 8 && contains_secret(data, self.token.as_bytes()))
+            || self.encoded_basic_echo(data)
     }
 }
 
@@ -344,7 +357,8 @@ fn verify_intent(
         return Err(GitWriteError::ReviewMismatch);
     }
     // Check every actual generated object, not just the selected body or
-    // metadata. A current token in commit author/message, tree pointer/name,
+    // metadata. A raw current token or complete Basic payload in commit
+    // author/message, tree pointer/name,
     // any object bytes or review hashes must not be uploaded.
     for label in [
         update.owner(),
@@ -1189,6 +1203,125 @@ mod tests {
             GitWriteError::CredentialInPlan
         );
         assert!(fake.calls.is_empty());
+    }
+
+    #[test]
+    fn encoded_basic_payload_in_approved_note_or_commit_never_reaches_transport() {
+        let authorization = creds().authorization();
+        let encoded = authorization.strip_prefix("Basic ").unwrap();
+        for (body, message) in [
+            (
+                format!("replacement {encoded}"),
+                "fixture update".to_owned(),
+            ),
+            (
+                "replacement".to_owned(),
+                format!("fixture update {encoded}"),
+            ),
+        ] {
+            let intent = approved(&body, &message);
+            let grant = grant(&intent);
+            let mut fake = Fake::new([
+                Ok(valid_ad()),
+                Ok(reply(WriteRequestKind::ReceivePack, report(false))),
+            ]);
+            assert_eq!(
+                execute_with_transport(grant, intent, &mut fake).err(),
+                Some(GitWriteError::CredentialInPlan)
+            );
+            assert!(fake.calls.is_empty());
+        }
+    }
+
+    #[test]
+    fn encoded_basic_payload_in_scope_or_preflight_advertisement_never_posts() {
+        let authorization = creds().authorization();
+        let encoded = authorization.strip_prefix("Basic ").unwrap();
+        let intent = approved("replacement", "fixture update");
+        let branch = format!("topic/{encoded}");
+        let path = format!("Docs/{encoded}.md");
+        for scope in [
+            GitWriteScope {
+                branch: &branch,
+                ..scope(&intent)
+            },
+            GitWriteScope {
+                path: &path,
+                ..scope(&intent)
+            },
+        ] {
+            assert_eq!(
+                authorize_github_single_note_write(scope, creds()).err(),
+                Some(GitWriteError::CredentialInPlan)
+            );
+        }
+        let mut ad = RECEIVE_SERVICE_PREFIX.to_vec();
+        ad.extend(pkt(&format!(
+            "{} refs/heads/main\0report-status object-format=sha1 agent=fixture\n",
+            old()
+        )));
+        ad.extend(pkt(&format!("{} refs/heads/{branch}\n", old())));
+        ad.extend(b"0000");
+        let grant = grant(&intent);
+        let mut fake = Fake::new([
+            Ok(reply(WriteRequestKind::ReceiveAdvertisement, ad)),
+            Ok(reply(WriteRequestKind::ReceivePack, report(false))),
+        ]);
+        assert_eq!(
+            execute_with_transport(grant, intent, &mut fake).err(),
+            Some(GitWriteError::UnsafeResponse)
+        );
+        assert_eq!(fake.calls, [WriteRequestKind::ReceiveAdvertisement]);
+    }
+
+    #[test]
+    fn encoded_basic_payload_in_post_report_is_unknown_and_after_read_is_unavailable() {
+        let authorization = creds().authorization();
+        let encoded = authorization.strip_prefix("Basic ").unwrap();
+        let intent = approved("replacement", "fixture update");
+        let g = grant(&intent);
+        let mut response = pkt("unpack ok\n");
+        response.extend(pkt(&format!("ng refs/heads/main {encoded}\n")));
+        response.extend(b"0000");
+        let mut fake = Fake::new([
+            Ok(valid_ad()),
+            Ok(reply(WriteRequestKind::ReceivePack, response)),
+        ]);
+        let result = execute_with_transport(g, intent, &mut fake).unwrap();
+        assert_eq!(result.report(), GitWriteReport::Unknown);
+        assert_eq!(result.observation(), GitWriteRefObservation::NotAttempted);
+        assert_eq!(
+            fake.calls,
+            [
+                WriteRequestKind::ReceiveAdvertisement,
+                WriteRequestKind::ReceivePack
+            ]
+        );
+
+        let intent = approved("replacement", "fixture update");
+        let g = grant(&intent);
+        let mut ad = RECEIVE_SERVICE_PREFIX.to_vec();
+        ad.extend(pkt(&format!(
+            "{} refs/heads/main\0report-status object-format=sha1 agent={encoded}\n",
+            intent.intent().new_oid()
+        )));
+        ad.extend(b"0000");
+        let mut fake = Fake::new([
+            Ok(valid_ad()),
+            Ok(reply(WriteRequestKind::ReceivePack, report(true))),
+            Ok(reply(WriteRequestKind::ReceiveAdvertisement, ad)),
+        ]);
+        let result = execute_with_transport(g, intent, &mut fake).unwrap();
+        assert_eq!(result.report(), GitWriteReport::ReportedAccepted);
+        assert_eq!(result.observation(), GitWriteRefObservation::Unavailable);
+        assert_eq!(
+            fake.calls,
+            [
+                WriteRequestKind::ReceiveAdvertisement,
+                WriteRequestKind::ReceivePack,
+                WriteRequestKind::ReceiveAdvertisement
+            ]
+        );
     }
 
     #[test]
