@@ -31,6 +31,7 @@ log = { version = "=0.4.35", default-features = false, features = ["max_level_of
 [features]
 remote-https = ["dep:ureq"]
 authenticated-git = ["remote-https", "dep:base64", "dep:zeroize", "dep:log"]
+provider-openai-host = ["remote-https", "dep:zeroize", "dep:log"]
 
 [target.'cfg(target_os = "android")'.dependencies.ureq]
 version = "=3.6.0"

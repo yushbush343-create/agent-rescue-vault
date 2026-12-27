@@ -523,3 +523,9 @@ fn encode_project(p: &Project) -> Result<Vec<u8>> {
     }
     Ok(raw)
 }
+
+#[cfg(all(
+    feature = "provider-openai-host",
+    any(target_os = "linux", target_os = "windows", target_os = "macos")
+))]
+pub mod provider_openai_host;
