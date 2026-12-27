@@ -1,4 +1,5 @@
 pub mod agents;
+pub mod checkout_private_root;
 pub mod dashboard;
 pub mod database;
 #[cfg(feature = "authenticated-git")]
