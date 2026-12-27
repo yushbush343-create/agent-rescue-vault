@@ -44,7 +44,7 @@ pub enum RelayClientError {
     LoggingUnsafe,
     #[error("relay HTTPS transport unavailable; outcome unknown, no retry")]
     Transport,
-    #[error("relay response denied or invalid; no retry")]
+    #[error("relay response denied or invalid; outcome unknown, no retry")]
     Response,
 }
 
@@ -215,6 +215,34 @@ impl RelayCatalogReview {
     pub fn endpoint(&self) -> &RelayEndpointReview {
         &self.endpoint
     }
+    /// Remaining local review lifetime, not server bearer lifetime or authority.
+    pub fn remaining(&self) -> Duration {
+        self.expires.saturating_duration_since(Instant::now())
+    }
+
+    /// Mandatory check before displaying this review beside a trusted
+    /// provisioned bearer. Do not render any metadata until this succeeds.
+    /// The same check is repeated at the consuming confirmation boundary.
+    pub fn validate_bearer_for_review(
+        &self,
+        bearer: &RelayClientBearer,
+    ) -> Result<(), RelayClientError> {
+        if self.remaining().is_zero() {
+            return Err(RelayClientError::Expired);
+        }
+        reject_endpoint_echo(&self.endpoint, bearer)?;
+        for value in [
+            self.project_id(),
+            self.request_id(),
+            self.request.digest(),
+            self.digest(),
+        ] {
+            if contains_bearer(value.as_bytes(), bearer)? {
+                return Err(RelayClientError::CredentialEcho);
+            }
+        }
+        Ok(())
+    }
     pub fn confirm(
         self,
         approved_digest: &str,
@@ -223,9 +251,7 @@ impl RelayCatalogReview {
         if self.digest != approved_digest {
             return Err(RelayClientError::ReviewMismatch);
         }
-        if Instant::now() >= self.expires {
-            return Err(RelayClientError::Expired);
-        }
+        self.validate_bearer_for_review(&bearer)?;
         let request = RelayRequest::Catalog(self.request);
         let body = Zeroizing::new(request.encode().map_err(|_| RelayClientError::Response)?);
         reject_echo(&self.endpoint, &bearer, &body)?;
@@ -265,22 +291,41 @@ impl AuthorizedRelayCatalog {
     }
 }
 
-fn reject_echo(
-    endpoint: &RelayEndpointReview,
-    bearer: &RelayClientBearer,
-    body: &[u8],
-) -> Result<(), RelayClientError> {
+fn contains_bearer(value: &[u8], bearer: &RelayClientBearer) -> Result<bool, RelayClientError> {
     let token = bearer
         .0
         .strip_prefix("Bearer ")
         .ok_or(RelayClientError::InvalidBearer)?
         .as_bytes();
-    let contains = |value: &[u8]| {
-        value
-            .windows(token.len())
-            .any(|window| window.eq_ignore_ascii_case(token))
-    };
-    if contains(body) || contains(endpoint.server_name.as_bytes()) {
+    Ok(value
+        .windows(token.len())
+        .any(|window| window.eq_ignore_ascii_case(token)))
+}
+
+fn reject_endpoint_echo(
+    endpoint: &RelayEndpointReview,
+    bearer: &RelayClientBearer,
+) -> Result<(), RelayClientError> {
+    for value in [
+        endpoint.address.to_string().as_str(),
+        endpoint.server_name(),
+        endpoint.ca_digest(),
+        endpoint.digest(),
+    ] {
+        if contains_bearer(value.as_bytes(), bearer)? {
+            return Err(RelayClientError::CredentialEcho);
+        }
+    }
+    Ok(())
+}
+
+fn reject_echo(
+    endpoint: &RelayEndpointReview,
+    bearer: &RelayClientBearer,
+    body: &[u8],
+) -> Result<(), RelayClientError> {
+    reject_endpoint_echo(endpoint, bearer)?;
+    if contains_bearer(body, bearer)? {
         return Err(RelayClientError::CredentialEcho);
     }
     Ok(())

@@ -176,3 +176,107 @@ fn catalog_review_expiry_cancel_and_echo_deny_before_connect() {
         std::io::ErrorKind::WouldBlock
     );
 }
+
+#[test]
+fn bearer_echo_pre_render_rejects_displayed_metadata_and_expiry() {
+    use rescue_core::relay_https_client::RelayClientError;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let build = |project: &str| {
+        RelayCatalogReview::prepare(
+            RelayEndpointReview::prepare(address, "127.0.0.1", CA).unwrap(),
+            project,
+            ID,
+            Duration::from_secs(30),
+        )
+        .unwrap()
+    };
+    let review = build("fixture");
+    let valid = RelayClientBearer::new(format!("Bearer {}", "1".repeat(64))).unwrap();
+    assert!(review.remaining() > Duration::ZERO);
+    assert!(review.validate_bearer_for_review(&valid).is_ok());
+    for token in [
+        review.digest(),
+        review.endpoint().digest(),
+        review.endpoint().ca_digest(),
+    ] {
+        let bearer = RelayClientBearer::new(format!("Bearer {token}")).unwrap();
+        assert!(matches!(
+            review.validate_bearer_for_review(&bearer),
+            Err(RelayClientError::CredentialEcho)
+        ));
+    }
+    let review = build("fixture");
+    let digest = review.digest().to_owned();
+    let bearer = RelayClientBearer::new(format!("Bearer {digest}")).unwrap();
+    assert!(matches!(
+        review.confirm(&digest, bearer),
+        Err(RelayClientError::CredentialEcho)
+    ));
+    let expired = RelayCatalogReview::prepare(
+        RelayEndpointReview::prepare(address, "127.0.0.1", CA).unwrap(),
+        "fixture",
+        ID,
+        Duration::from_millis(1),
+    )
+    .unwrap();
+    thread::sleep(Duration::from_millis(10));
+    assert_eq!(expired.remaining(), Duration::ZERO);
+    assert!(matches!(
+        expired.validate_bearer_for_review(&valid),
+        Err(RelayClientError::Expired)
+    ));
+    let review = build(&"A".repeat(64));
+    let bearer = RelayClientBearer::new(format!("Bearer {}", "a".repeat(64))).unwrap();
+    assert!(matches!(
+        review.validate_bearer_for_review(&bearer),
+        Err(RelayClientError::CredentialEcho)
+    ));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn dispatch_winning_before_cancel_is_unknown_on_transport_failure_and_never_retried() {
+    use rescue_core::relay_https_client::RelayClientError;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let review = RelayCatalogReview::prepare(
+        RelayEndpointReview::prepare(address, "127.0.0.1", CA).unwrap(),
+        "fixture",
+        ID,
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    let bearer = RelayClientBearer::new(format!("Bearer {}", "1".repeat(64))).unwrap();
+    let digest = review.digest().to_owned();
+    let grant = review.confirm(&digest, bearer).unwrap();
+    let cancel = grant.cancellation();
+    let worker = thread::spawn(move || grant.send());
+    listener.set_nonblocking(true).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let socket = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(std::time::Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => panic!("local fixture accept failed"),
+        }
+    };
+    assert!(!cancel.cancel()); // dispatch won; do not claim cancelled
+    drop(socket); // abort TLS, no server application request
+    assert!(matches!(
+        worker.join().unwrap(),
+        Err(RelayClientError::Transport)
+    ));
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
