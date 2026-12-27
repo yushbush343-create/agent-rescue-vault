@@ -658,3 +658,25 @@ native/DEX/all-member payload and signatures. No live provider calls,
 actual usage, real credentials, public service, or device test.
 See [QA33 evidence](app/docs/QA33-HTTPS-RELAY-BOUNDARY.md) and
 [tests](app/docs/TEST-RESULTS.md).
+
+## QA34 — Scoped one-time operator enrollment and pairing (18 assignments)
+
+Phase 5 now has actual local TLS pairing, independent endpoint/project
+review, public non-secret enrollment metadata, ephemeral random one-time
+code and catalog-only session, opaque operator revocation, conservative
+expiry, replay/rate controls, fail-safe private audit and bounded
+operator lifecycle with intentional private secret transfer (no public
+network bind or TTY CLI). Fixed credential echo, unauthorized journal
+exhaustion, expiry-under-lock and contended journal issues. Optional
+Android controller actually paired with local TLS server on host,
+then separately approved catalog; local discard does not imply remote
+revocation. Secure/transient Java policies and ARM64 optional link pass;
+normal previews remain unprovisioned and exclude optional client.
+
+768 all-feature Rust tests + one separately invoked fresh certificate
+smoke, 673 default host workspace tests; 1,073 JVM policy checks; both
+signed QA34 preview APKs verified. Actual deployment, independent
+production operator/identity and mobile provisioning, phone/runtime
+acceptance, provider credentials/paid request/real handoff and actual
+Git sync remain open. No live provider calls, charges or real credentials.
+See [QA34 local operator and pairing](app/docs/QA34-LOCAL-OPERATOR-PAIRING.md).

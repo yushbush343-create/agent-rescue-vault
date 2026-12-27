@@ -101,6 +101,9 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [x] QA33 actual synthetic authenticated HTTPS numeric-loopback mock relay, reviewed CA/SAN and bounded one-shot client, replay and revocation checks (host)
 - [x] QA33 host provider bridge with separate exact cost acknowledgement, sealed adapter invocation, durable uncertainty and immediate issuing-session revalidation (synthetic adapter only, no live call)
 - [x] QA33 optional typed Android catalog lifecycle and explicit review, pre-render credential guard and stale callback suppression (host synthetic TLS and ARM64 compile; default APK unprovisioned)
+- [x] QA34 one-time scoped catalog enrollment, exact independent endpoint/project review, real local TLS pairing, server-side revoke/expiry/replay protection, private metadata journal (host software)
+- [x] QA34 bounded consuming local operator lifecycle and explicit private code transfer, conservative TTL and busy-lock regressions (host fixture, no public listener)
+- [x] QA34 optional Android typed pairing/catalog controller against actual local operator server and secure transient Java view policy (host/ARM64 compile; default APK unprovisioned)
 - [ ] User-authorized server backend deployment and identity, secure server-side credentials, actual provider catalog/text request acceptance, real agent health/usage and scoped execution/handoff
 - [ ] Physical Android profile/readiness/secure UI verification; authenticated relay session and explicit context-delivery authorization
 - [ ] Authorized fallback policy respecting account restrictions and rate limits, never quota circumvention

@@ -635,3 +635,59 @@ Signed ARM64 preview package `dev.agentrescue.mobile.qa33`, versionCode
   `2017ba97f679e70a384f4f804d2dc3453f01c89e8523624f117468d146d0530a`.
 - v2/v3, ZIP/ELF 16 KiB alignment, CRC, actual bytes and non-debug launcher
   verified. New package preserves prior QA versions.
+
+## QA34 — three six-specialist waves (18 assignments)
+
+QA33 public main `2c18d8b` fetched and matched; baseline 716 all-feature
+tests. Integrated QA34 progression:
+
+| Wave | All-feature Rust passing | Default host workspace passing |
+| --- | ---: | ---: |
+| 1 | 735 | 519 |
+| 2 | 754 | 519 |
+| 3 | 768 | 673 |
+
+Zero failures. One optional OpenSSL smoke is ignored in the ordinary suites;
+explicitly executed separately on fresh disposable CA/leaf/PKCS8 material:
+**1/1 passed**. Default host workspace test count rises after the deliberately
+non-Android-only operator fixture dev dependency; actual Android normal/build
+feature graphs exclude host/server authority. Strict host all-target Clippy
+both configurations, formatting and diff passed. Strict ARM64 Clippy for
+default, Git-auth and combined optional pairing/Git-auth, native link and
+exact rebuilt stripped bytes verified for both shipped previews. Optional
+pairing client linked ARM64 but is not in either preview.
+
+Android API35 Java policy: 1,073 JVM cases; 319 layout cases include exact
+secure/transient relay review screens, 142 opt-in credential and 102 checkout
+repeats, auth build24, checkout source30, provider build75/source73,
+payload420, relay source138. Initial W1 integrated source gate refused
+a mismatched enrollment journal cfg; repaired exact dual-feature desktop
+gate, not weakened. APK actual DEX/native and all-member marker/key/fixture
+checks, JNI inventories and locked target-tree checks pass.
+
+Actual loopback TLS demo: two pairing responses, one mock catalog response,
+two rejected replay/revoked requests, six local enrollment observations,
+temporary fixture removed. Eight-way competing redemption yields one
+session; unknown/rate-limited requests write no durable enrollment history.
+Wrong CA, wrong project, expiry during journal and session lock waits,
+credential-shaped labels, raw code/bearer echoes, aborted response,
+operator cancellation and stale Android callbacks tested. Reproduced and
+fixed contended relay attempt lock (baseline 2-second timeout, bounded
+500ms poll; 25/25 targeted journal tests pass), alongside enrollment
+lock bound. Filesystem I/O itself remains an OS/trusted-root limitation.
+Actual host controller paired against actual local operator TLS server;
+catalog separate consent and local discard distinct from operator revoke.
+Fresh certificate positive smoke and exact operator lifecycle runner
+completed. No deployed service, provider API request, paid request,
+real account credentials or physical phone installation.
+
+Signed non-debug ARM64 package `dev.agentrescue.mobile.qa34`, versionCode
+34/versionName 0.1.34:
+- Default: 6,107,733 bytes, SHA256
+  `047024710571e0bb76eed2257d9dc04feefd6e1f5f9a17a04970d85fa3d55249`.
+- Auth-read (Git only): 6,210,133 bytes, SHA256
+  `b362a8a09becb9a2d89a2078bd39e9f75be07e79ff8f734233b4bef04c9cffc6`.
+- Signing certificate SHA256
+  `e1f76177e61afc5f25fc8fd006f795a337442a6c0f4fb6a725fd8ee7e4a5fe18`.
+- APK v2/v3, CRC, ELF/ZIP 16KiB, exact payload, package/launcher and
+  non-debug badging verified. New package preserves prior QA versions.
