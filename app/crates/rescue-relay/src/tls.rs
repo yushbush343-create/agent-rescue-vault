@@ -8,7 +8,7 @@ use crate::transport::{
 use rescue_core::relay_mock_backend::MockRelayBackend;
 use rustls::{
     ServerConfig, ServerConnection, StreamOwned,
-    pki_types::{CertificateDer, PrivateKeyDer},
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
 };
 use std::{
     io::{self, Read, Write},
@@ -19,6 +19,18 @@ use std::{
     },
     time::Instant,
 };
+
+use zeroize::Zeroizing;
+
+/// Move a guarded DER allocation only at the next owning call boundary.
+/// The previous guard retains an empty key; all earlier error paths still
+/// zeroize the original allocation. AWS-LC's rustls key provider itself
+/// wraps the consumed DER in Zeroizing when it loads the signing key.
+pub(crate) fn take_guarded_private_key(
+    key: &mut Zeroizing<PrivateKeyDer<'static>>,
+) -> PrivateKeyDer<'static> {
+    std::mem::replace(&mut **key, PrivatePkcs8KeyDer::from(Vec::new()).into())
+}
 
 const MAX_CERTIFICATES: usize = 8;
 const MAX_CERT_BYTES: usize = 16 * 1024;
@@ -109,6 +121,7 @@ impl TlsLoopbackRelay {
         certificates: Vec<CertificateDer<'static>>,
         private_key: PrivateKeyDer<'static>,
     ) -> Result<ServerConfig, RelayTransportError> {
+        let mut private_key = Zeroizing::new(private_key);
         if certificates.is_empty()
             || certificates.len() > MAX_CERTIFICATES
             || certificates
@@ -125,7 +138,7 @@ impl TlsLoopbackRelay {
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|_| RelayTransportError::Transport)?
         .with_no_client_auth()
-        .with_single_cert(certificates, private_key)
+        .with_single_cert(certificates, take_guarded_private_key(&mut private_key))
         .map_err(|_| RelayTransportError::Transport)?;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         config.max_early_data_size = 0;
@@ -365,6 +378,18 @@ mod private_network_tests {
             assert!(PrivateRelayNetwork::review(SocketAddrV4::new(invalid, 8443), valid).is_err());
             assert!(PrivateRelayNetwork::review(SocketAddrV4::new(valid, 8443), invalid).is_err());
         }
+    }
+
+    #[test]
+    fn guarded_private_key_transfer_leaves_empty_placeholder() {
+        let fixture = include_bytes!("../tests/fixtures/tls/fixture-server-key.der");
+        let mut owned = Zeroizing::new(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            fixture.to_vec(),
+        )));
+        let transferred = Zeroizing::new(take_guarded_private_key(&mut owned));
+        assert!(owned.secret_der().is_empty());
+        // Deliberately public test fixture; compare without printing bytes.
+        assert!(transferred.secret_der() == fixture);
     }
 
     #[test]

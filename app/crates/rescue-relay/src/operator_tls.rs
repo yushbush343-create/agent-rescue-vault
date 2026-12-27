@@ -2,7 +2,7 @@
 //! automatic loop, remote approval route, or persistent bearer authority.
 use crate::{
     HttpRelayRequest, HttpRelayResponse, RelayHttpStatus, RelayTransportError, ServeOutcome,
-    TlsLoopbackRelay,
+    TlsLoopbackRelay, tls::take_guarded_private_key,
 };
 use rescue_core::{
     relay_enrollment_journal::{EnrollmentRow, RelayEnrollmentJournal},
@@ -24,6 +24,8 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
+
+use zeroize::Zeroizing;
 
 /// One request's result, with a separate consuming local revocation handle
 /// only on successful pairing response delivery. A socket write is not
@@ -91,8 +93,9 @@ impl OperatorTlsRelay {
         certificates: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
     ) -> Result<Self, RelayTransportError> {
+        let mut key = Zeroizing::new(key);
         validate_identity(ca_der, &certificates, "127.0.0.1")?;
-        let tls = TlsLoopbackRelay::bind(certificates, key)?;
+        let tls = TlsLoopbackRelay::bind(certificates, take_guarded_private_key(&mut key))?;
         Self::from_bound(root, ca_der, tls, "127.0.0.1")
     }
 
@@ -106,6 +109,7 @@ impl OperatorTlsRelay {
         certificates: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
     ) -> Result<Self, RelayTransportError> {
+        let mut key = Zeroizing::new(key);
         let name = network.local().ip().to_string();
         validate_identity(ca_der, &certificates, &name)?;
         let journal =
@@ -121,7 +125,11 @@ impl OperatorTlsRelay {
             .map_err(|_| RelayTransportError::Transport)?;
         // The TLS binder validates the exact leaf/key and binds only the
         // reviewed non-wildcard private IPv4 socket/peer, without fallback.
-        let tls = TlsLoopbackRelay::bind_private(network, certificates, key)?;
+        let tls = TlsLoopbackRelay::bind_private(
+            network,
+            certificates,
+            take_guarded_private_key(&mut key),
+        )?;
         if tls.local_addr()? != expected {
             return Err(RelayTransportError::Transport);
         }

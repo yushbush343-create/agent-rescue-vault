@@ -4,7 +4,7 @@
 //! execution time are outside the runner's trust boundary.
 use crate::{
     ApprovedPrivateDeployment, OperatorTlsRelay, PrivateDeploymentPlan, PrivateRelayNetwork,
-    RelayTransportError, ServeOutcome,
+    RelayTransportError, ServeOutcome, tls::take_guarded_private_key,
 };
 use rescue_core::{
     relay_https_client::RelayEnrollmentMetadata,
@@ -204,12 +204,12 @@ impl OperatorRunReview {
             .map_err(|_| denied())?;
         let ca = private_der(root, ca, false)?;
         let leaf = private_der(root, leaf, false)?;
-        let key = read_private_key(root, key)?;
+        let mut key = Zeroizing::new(read_private_key(root, key)?);
         Self::prepare_material(
             root,
             &ca,
             CertificateDer::from(leaf.to_vec()),
-            key,
+            take_guarded_private_key(&mut key),
             project,
             limits,
         )
@@ -222,9 +222,11 @@ impl OperatorRunReview {
         project: &str,
         limits: OperatorRunLimits,
     ) -> Result<Self> {
+        let mut key = Zeroizing::new(key);
         RelayCatalogRequest::new(project, "11111111111111111111111111111111")
             .map_err(|_| denied())?;
-        let server = OperatorTlsRelay::bind(root, ca, vec![leaf], key)?;
+        let server =
+            OperatorTlsRelay::bind(root, ca, vec![leaf], take_guarded_private_key(&mut key))?;
         Ok(Self {
             server,
             ca: ca.to_vec(),
@@ -537,7 +539,7 @@ impl AuthorizedPrivateOperatorRun {
         if private_root_stamp(&self.root)? != self.root_stamp {
             return Err(denied());
         }
-        let key = read_private_key(&self.root, &self.key)?;
+        let mut key = Zeroizing::new(read_private_key(&self.root, &self.key)?);
         if self.cancel.is_cancelled() {
             return Ok(cancelled());
         }
@@ -550,7 +552,7 @@ impl AuthorizedPrivateOperatorRun {
             *plan.network(),
             plan.ca_der(),
             vec![CertificateDer::from(plan.leaf_der().to_vec())],
-            key,
+            take_guarded_private_key(&mut key),
         )?;
         if server.endpoint_digest() != plan.endpoint_digest()
             || server.local_addr()? != SocketAddr::V4(plan.network().local())
