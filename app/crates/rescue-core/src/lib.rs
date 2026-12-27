@@ -598,3 +598,9 @@ pub mod relay_pairing_protocol;
     any(target_os = "linux", target_os = "windows", target_os = "macos")
 ))]
 pub mod relay_pairing;
+#[cfg(all(
+    feature = "provider-openai-host",
+    feature = "relay-pairing",
+    any(target_os = "linux", target_os = "windows", target_os = "macos")
+))]
+pub mod relay_enrollment_journal;
