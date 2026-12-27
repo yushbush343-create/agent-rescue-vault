@@ -1315,33 +1315,66 @@ struct ProviderRegistrationDraft {
     project_id: String,
     revision: u64,
 }
-fn valid_provider_display_name(value: &str) -> bool {
+// Conservative shape guard shared by offline agent/profile forms and legacy
+// label rendering. It cannot establish that arbitrary text contains no secret.
+fn provider_label_credential_like(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "sk-",
+        "sk_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "xapp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+        "api_key",
+        "apikey",
+        "token_",
+        "token-",
+        "secret_",
+        "secret-",
+        "password_",
+        "bearer",
+        "api key",
+        "aiza",
+        "eyj",
+    ];
+    value.contains('@')
+        || value.contains("://")
+        || PREFIXES.iter().any(|prefix| {
+            lower.match_indices(prefix).any(|(offset, _)| {
+                offset == 0 || !lower.as_bytes()[offset - 1].is_ascii_alphanumeric()
+            })
+        })
+        || value
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|part| part.len() > 24)
+}
+fn valid_provider_display_name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && value.trim() == value
         && safe_context_text(value) == value
         && value
             .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '\u{0300}'..='\u{036f}'))
         && value.chars().any(char::is_alphabetic)
-        && ![
-            "ghp_",
-            "gho_",
-            "ghu_",
-            "ghs_",
-            "ghr_",
-            "github_pat_",
-            "sk-",
-            "xoxb-",
-            "xoxp-",
-            "aiza",
-            "bearer ",
-            "api key",
-            "token ",
-        ]
-        .iter()
-        .any(|prefix| lower.contains(prefix))
+        && !provider_label_credential_like(value)
+}
+fn private_provider_label(value: &str) -> String {
+    if provider_label_credential_like(value) {
+        "[Credential-like legacy label hidden]".into()
+    } else {
+        safe_context_text(value)
+    }
 }
 struct ProfileRegistrationDraft {
     provider: rescue_core::provider_catalog::ProviderKind,
@@ -1365,31 +1398,7 @@ fn valid_profile_label(label: &str) -> bool {
     {
         return false;
     }
-    // Keep known token-like input out of the generic draft. Core remains
-    // authoritative; syntax cannot positively prove a label is non-secret.
-    let lower = label.to_ascii_lowercase();
-    !lower.split(' ').any(|word| {
-        [
-            "sk-",
-            "sk_",
-            "ghp_",
-            "gho_",
-            "github_pat_",
-            "glpat-",
-            "xoxb-",
-            "xoxp-",
-            "aiza",
-            "eyj",
-            "bearer",
-            "api_key",
-            "apikey",
-            "token-",
-            "secret-",
-        ]
-        .iter()
-        .any(|prefix| word.starts_with(prefix))
-            || word.split(['-', '_']).any(|segment| segment.len() > 24)
-    })
+    !provider_label_credential_like(label)
 }
 struct Controller {
     ui: Ui,
@@ -5571,6 +5580,15 @@ impl Controller {
                     return Err(rescue_core::RescueError::Invalid("handoff editor closed"));
                 }
                 let original = self.project()?;
+                if self
+                    .ui
+                    .current_task()
+                    .is_some_and(|task| provider_owned_task(original, task))
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "legacy provider ownership has no verified stopped execution",
+                    ));
+                }
                 let revision = original.revision();
                 if self.edit_revision != Some(revision) {
                     return Err(rescue_core::RescueError::Invalid(
@@ -5618,6 +5636,15 @@ impl Controller {
                     ));
                 }
                 let original = self.project()?;
+                if self
+                    .ui
+                    .current_task()
+                    .is_some_and(|task| provider_owned_task(original, task))
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "legacy provider ownership has no verified stopped execution",
+                    ));
+                }
                 let revision = original.revision();
                 if self.edit_revision != Some(revision) {
                     return Err(rescue_core::RescueError::Invalid(
@@ -8976,6 +9003,12 @@ impl Controller {
                         p.button("Next page", Command::DependencyPage(page + 1));
                     }
                     p.button("Save prerequisites", Command::SaveDependencies);
+                } else if self
+                    .ui
+                    .current_task()
+                    .is_some_and(|task| provider_owned_task(project, task))
+                {
+                    p.text("Historical provider ownership is retained. No verified stopped execution or authorized relay; local assignment or handoff is unavailable.");
                 } else {
                     p.text(
                         if self.screen==Screen::Handoff {"Choose an available simulator. The task stays interrupted. A checkpoint that matches this exact revision will be included; otherwise a basic local simulation context is recorded."}else{"Select an available local simulator. Assignment does not start execution."},
@@ -9015,8 +9048,20 @@ impl Controller {
                 p.button("Cancel", Command::Screen(Screen::Main));
             }
             Screen::ProviderReadiness => {
-                p.heading("Provider connections · Not connected");
-                p.secondary("Only offline metadata profiles and separate project agent records are supported here. A separately authorized server relay and verified execution capability are required before any provider agent can run. No API request, account connection, model selection, usage tracking, account switching or limit bypass.");
+                p.heading("Provider readiness · Not connected");
+                p.info(
+                    "1 · Device profiles",
+                    "Descriptive local metadata only; no connection",
+                    "Disconnected",
+                );
+                p.info(
+                    "2 · Workspace agents",
+                    "Named project records; only local simulators can run",
+                    "Local records",
+                );
+                p.info("3 · Server execution capability","OpenAI text adapter and historical usage receipt foundation tested with host mocks only. No Android relay connection or live authentication is configured.","Unavailable");
+                p.info("Provider usage","Unavailable in this app. Missing evidence is not zero tokens, a quota, pricing or an account estimate.","Not observed");
+                p.secondary("A separately authorized server relay and verified execution capability are required before any provider agent can run. No API key entry, request, account connection, model selection, automatic fallback, account switching or limit bypass.");
                 if !self.provider_notice.is_empty() {
                     p.text(&self.provider_notice);
                 }
@@ -9052,10 +9097,21 @@ impl Controller {
                         .filter(|a| matches!(a.kind(), AgentKind::Provider { .. }))
                         .count();
                     p.heading(format!("{count} provider agent records"));
+                    let historical = project
+                        .agents()
+                        .agents()
+                        .iter()
+                        .filter(|a| a.historical_provider_status().is_some())
+                        .count();
+                    let other=project.agents().agents().iter().filter(|a|matches!(a.kind(),AgentKind::Provider{name} if !ProviderChoice::ALL.iter().any(|p|p.label()==name))).count();
+                    p.secondary(format!("{historical} with historical provider evidence · no verified live authority"));
+                    if other > 0 {
+                        p.secondary(format!("{other} additional legacy provider labels (not mapped to supported choices)."));
+                    }
                     for provider in ProviderChoice::ALL {
                         let count=project.agents().agents().iter().filter(|a|matches!(a.kind(),AgentKind::Provider{name} if name==provider.label())).count();
                         p.row(
-                            provider.label(),
+                            format!("Register {} agent", provider.label()),
                             format!("{count} locally registered · no verified execution authority"),
                             "Disconnected",
                             Command::ChooseProvider(provider),
@@ -9300,14 +9356,13 @@ impl Controller {
                         if project.agents().agents().is_empty(){p.empty("No agents registered");p.text("Register a simulated agent to test assignment and recovery offline.");}
                         for agent in project.agents().agents().iter().skip(page*layout.rows).take(layout.rows) {
                             let owner = project.tasks().iter().find(|t| project.agents().assignee(t.id()) == Some(agent.id())).map(|t|t.title()).unwrap_or("No assigned task");
-                            let kind = match agent.evidence() {
-                                rescue_core::agents::EvidenceSource::LocalSimulation => "Simulated",
-                                rescue_core::agents::EvidenceSource::Unverified => "Unverified provider record",
-                                rescue_core::agents::EvidenceSource::ProviderObservation => "Historical provider observation",
-                            };
-                            let provider=match agent.kind(){AgentKind::Provider{name}=>format!(" · {}",safe_context_text(name)),AgentKind::Simulated=>String::new()};
-                            let status=if matches!(agent.kind(),AgentKind::Provider{..}){"Disconnected · no execution authority".into()}else{format!("{:?}",agent.status())};
-                            p.info(safe_context_text(agent.name()),format!("{kind}{provider} · {:?}\n{owner}",agent.role()),status);
+                            if matches!(agent.kind(),AgentKind::Provider{..}){
+                                let (name,detail,status)=provider_agent_presentation(agent);
+                                p.info(name,format!("{detail}\n{owner}"),status);
+                            }else{
+                                p.info(safe_context_text(agent.name()),format!("Simulated · {:?}\n{owner}",agent.role()),format!("{:?}",agent.status()));
+                            }
+
                         }
                         if page>0 {p.action("Previous page",Action::PreviousPage);}
                         if page+1<self.ui.pages(layout){p.action("Next page",Action::NextPage);}
@@ -9316,10 +9371,11 @@ impl Controller {
                         if let Some(task)=self.ui.current_task() {
                             p.empty(task.title());
                             p.widgets.push(Widget::FocusRow(format!("{:?}",task.state()),task.id().to_owned(),"Task state".to_owned()));
-                            p.secondary(format!("Assignee: {}",project.agents().assignee(task.id()).and_then(|id|project.agents().agent(id)).map(|a|a.name()).unwrap_or("Unassigned")));
+                            p.secondary(format!("Assignee: {}",project.agents().assignee(task.id()).and_then(|id|project.agents().agent(id)).map(display_agent_name).unwrap_or_else(||"Unassigned".into())));
+                            if provider_owned_task(project,task){p.secondary("Historical provider ownership only. No verified connection or stopped execution; local run, assignment and handoff are unavailable.");}
                             let blocked=unfinished_count(project,task);
                             if matches!(task.state(),TaskState::Pending|TaskState::Interrupted) {
-                                p.info("Readiness", if blocked==0 {"All prerequisites completed".to_owned()}else{format!("{blocked} unfinished prerequisite{}",if blocked==1{""}else{"s"})}, if blocked==0{"Ready"}else{"Waiting"});
+                                p.info("Prerequisites", if blocked==0 {"All prerequisites completed".to_owned()}else{format!("{blocked} unfinished prerequisite{}",if blocked==1{""}else{"s"})}, if blocked==0{"Ready"}else{"Waiting"});
                             }
                             p.widgets.push(Widget::Progress(task.reported_progress()));
                             if task.state()==TaskState::Interrupted{
@@ -9416,10 +9472,47 @@ fn unfinished_count(project: &Project, task: &rescue_core::Task) -> usize {
         })
         .count()
 }
+fn is_available_simulator(agent: &rescue_core::agents::Agent) -> bool {
+    matches!(agent.kind(), AgentKind::Simulated)
+        && matches!(agent.status(), AgentStatus::Idle | AgentStatus::Completed)
+        && agent.evidence() == rescue_core::agents::EvidenceSource::LocalSimulation
+}
+fn display_agent_name(agent: &rescue_core::agents::Agent) -> String {
+    if matches!(agent.kind(), AgentKind::Provider { .. }) {
+        private_provider_label(agent.name())
+    } else {
+        safe_context_text(agent.name())
+    }
+}
+fn provider_agent_presentation(agent: &rescue_core::agents::Agent) -> (String, String, String) {
+    let name = display_agent_name(agent);
+    let provider = match agent.kind() {
+        AgentKind::Provider { name } => private_provider_label(name),
+        _ => String::new(),
+    };
+    let detail = if let Some(status) = agent.historical_provider_status() {
+        format!(
+            "Historical provider observation: {status:?} · {provider} · {:?}",
+            agent.role()
+        )
+    } else {
+        format!(
+            "Unverified provider record · {provider} · {:?}",
+            agent.role()
+        )
+    };
+    (name, detail, "Disconnected · no execution authority".into())
+}
+fn provider_owned_task(project: &Project, task: &rescue_core::Task) -> bool {
+    project
+        .agents()
+        .assignee(task.id())
+        .and_then(|id| project.agents().agent(id))
+        .is_some_and(|agent| matches!(agent.kind(), AgentKind::Provider { .. }))
+}
 fn available_agents(project: &Project) -> impl Iterator<Item = &rescue_core::agents::Agent> {
     project.agents().agents().iter().filter(|a| {
-        matches!(a.kind(), AgentKind::Simulated)
-            && matches!(a.status(), AgentStatus::Idle | AgentStatus::Completed)
+        is_available_simulator(a)
             && !project
                 .agents()
                 .assignments()
@@ -9432,8 +9525,8 @@ fn task_detail(project: &Project, task: &rescue_core::Task) -> String {
         .agents()
         .assignee(task.id())
         .and_then(|id| project.agents().agent(id))
-        .map(|a| a.name())
-        .unwrap_or("Unassigned");
+        .map(display_agent_name)
+        .unwrap_or_else(|| "Unassigned".into());
     let progress = task
         .reported_progress()
         .map(|v| format!(" · {v}% reported"))
@@ -12411,6 +12504,125 @@ mod tests {
             .unwrap();
         c.finish_typed_remote_tree(id, &json, Some(snapshot), 1);
         assert!(c.tree_snapshot.is_some());
+    }
+
+    #[test]
+    fn provider_readiness_paginated_counts_and_historical_evidence_never_authorize_execution() {
+        use rescue_core::{
+            agents::{AgentRegistry, EvidenceSource},
+            provider_catalog::ProviderKind,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut c = Controller::new(tmp.path(), true);
+        let mut revision = 0;
+        for i in 0..9 {
+            revision = c
+                .profiles()
+                .register(
+                    revision,
+                    &format!("profile-{i:02}"),
+                    ProviderKind::OpenAi,
+                    &format!("Profile {i}"),
+                )
+                .unwrap()
+                .revision();
+        }
+        command(&mut c, Command::Screen(Screen::Settings), "");
+        command(&mut c, Command::OpenProviderReadiness, "");
+        let first = format!("{:?}", c.presentation().widgets);
+        assert!(
+            first.contains("9 of 32 disconnected profiles")
+                && first.contains("Profiles page 1 of 3")
+        );
+        assert!(
+            first.contains("host mocks only")
+                && first.contains("Unavailable in this app")
+                && first.contains("not zero tokens")
+        );
+        assert!(!first.contains("Profile 8"));
+        c.execute(
+            Command::ReviewProviderProfileRemoval("profile-08".into()),
+            String::new(),
+        );
+        assert!(!c.error.is_empty());
+        command(&mut c, Command::ProviderProfilePage(usize::MAX), "");
+        let last = format!("{:?}", c.presentation().widgets);
+        assert!(last.contains("Profiles page 3 of 3") && last.contains("Profile 8"));
+        assert!(!last.contains("Profile 0"));
+        command(
+            &mut c,
+            Command::ReviewProviderProfileRemoval("profile-08".into()),
+            "",
+        );
+        assert!(c.back());
+        assert_eq!(c.profiles().load().unwrap().profiles().len(), 9);
+        // Synthetic historical registry is deserialized by the same core agent
+        // getters used by the native rows; no provider contact or observation
+        // may be invented by runtime status mutation.
+        let mut registry:AgentRegistry=serde_json::from_value(serde_json::json!({
+            "agents":[{"id":"legacy","name":"Legacy fixture","role":"developer","kind":{"kind":"provider","name":"OpenAI"},"status":"idle","evidence":"provider_observation"},{"id":"sim","name":"Simulator","role":"developer","kind":{"kind":"simulated"},"status":"recovering","evidence":"local_simulation"}],
+            "assignments":[{"task":"task","agent":"sim"}]
+        })).unwrap();
+        let legacy = registry.agent("legacy").unwrap();
+        assert_eq!(legacy.status(), AgentStatus::Disconnected);
+        assert_eq!(legacy.historical_provider_status(), Some(AgentStatus::Idle));
+        assert!(!is_available_simulator(legacy));
+        let (_, detail, badge) = provider_agent_presentation(legacy);
+        assert!(
+            detail.contains("Historical provider observation: Idle")
+                && badge.contains("no execution authority")
+        );
+        assert!(
+            registry
+                .record_status(
+                    "legacy",
+                    AgentStatus::Idle,
+                    EvidenceSource::ProviderObservation
+                )
+                .is_err()
+        );
+        let mut project = Project::new("fixture", "Fixture").unwrap();
+        project.add_task("task", "Task").unwrap();
+        project.add_task("other", "Other").unwrap();
+        assert!(registry.assign(&project.tasks()[1], "legacy").is_err());
+        project
+            .register_agent(
+                "sim",
+                "Simulator",
+                AgentRole::Developer,
+                AgentKind::Simulated,
+            )
+            .unwrap();
+        project.assign("task", "sim").unwrap();
+        project.transition("task", TaskState::Running).unwrap();
+        project.transition("task", TaskState::Interrupted).unwrap();
+        assert!(
+            registry
+                .handoff(&project.tasks()[0], "sim", "legacy")
+                .is_err()
+        );
+        assert_eq!(registry.assignee("task"), Some("sim"));
+        // Profile and agent label guards refuse newly supported secret shapes.
+        for label in [
+            "token_fixture",
+            "xapp-fixture",
+            "xoxa-fixture",
+            "eyJfixture",
+            "APIKEY fixture",
+            "name AAAAAAAAAAAAAAAAAAAAAAAAA",
+        ] {
+            assert!(!valid_profile_label(label) && !valid_provider_display_name(label));
+        }
+        assert!(valid_provider_display_name("José Review") && valid_profile_label("Local review"));
+        assert_eq!(
+            private_provider_label("sk_fixture"),
+            "[Credential-like legacy label hidden]"
+        );
     }
 
     #[test]
