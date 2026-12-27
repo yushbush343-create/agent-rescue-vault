@@ -586,3 +586,52 @@ Signed non-debug ARM64 previews, separate package
 - Exact packaged bytes, CRC, v2/v3 signing, ELF/ZIP 16KiB alignment,
   launcher/non-debug badging, provider/relay host implementation exclusion
   verified. No physical installation or Android runtime acceptance.
+
+## QA33 — three six-specialist waves (18 assignments)
+
+QA32 published independently to main `689d03f` (22 approved commits,
+exact tree). QA33 verified integration:
+
+| Wave | All-feature Rust tests | Default Rust tests |
+| --- | ---: | ---: |
+| Baseline QA32 | 672 | 517 previously verified |
+| 1 | 690 | 518 |
+| 2 | 703 | 518 |
+| 3 | 716 | 518 |
+
+Final all-feature/default tests: zero failures or ignores; strict
+all-target Clippy both host configurations, format and diff checks pass.
+ARM64 strict Clippy both standard preview configurations and combined
+optional catalog/Git auth configuration. Final rebuilt stripped native
+libraries match the corresponding actual packaged bytes **exactly**.
+Android API35 Java policy: 928 JVM cases; 142 opt-in credential and 102
+checkout repeats; auth build 24, checkout source 30, provider build 60,
+provider source 68, payload 304, relay source 86. Duplicate test fixture
+inventory caused an initial integrated policy failure; corrected to
+exact canonical four DER files, not relaxed. Both native and DEX
+payloads plus all unsigned archive members passed known-marker/key and
+synthetic fixture exclusion, feature graph and exact JNI checks.
+
+Actual reviewed TLS client/server diagnostic: 1 catalog, 1 exact preview,
+1 mock completion, 5 rejected requests, 2 durable records verified after
+restart, temporary fixture removed. TLS 1.2/1.3, wrong SAN/CA, stalled
+partial handshake and request, plaintext/invalid records, cancellation,
+one-dispatch pipelining, wrong project/session/scope, revocation and
+replay tested via actual local sockets. Fixed reproduced revoked-session
+dispatch vulnerability: exact issuing grant revalidated atomically at
+the irreversible adapter-invocation boundary after durable checks.
+Synthetic adapter tests only; no real provider requests, costs, usage or
+credentials. Optional Android typed catalog controller proved host local
+TLS and stale result rejection; regular APKs remain unprovisioned and
+exclude the optional client/host modules. No live service or phone test.
+
+Signed ARM64 preview package `dev.agentrescue.mobile.qa33`, versionCode
+33/versionName 0.1.33:
+- Default: 6,107,733 bytes, SHA256
+  `97c3978a74a01af9ab026df9840b8bd698acff9e84a78e36346ef0c35821747c`.
+- Auth-read (Git only): 6,210,133 bytes, SHA256
+  `dee6395be804a69fe8bbd14009227bcd0bc71f69660c64406c12df9d3e6e1206`.
+- Signing certificate SHA256
+  `2017ba97f679e70a384f4f804d2dc3453f01c89e8523624f117468d146d0530a`.
+- v2/v3, ZIP/ELF 16 KiB alignment, CRC, actual bytes and non-debug launcher
+  verified. New package preserves prior QA versions.

@@ -638,3 +638,23 @@ server code is excluded. Phase 5 remains in progress pending a separately
 authorized real secure backend, real provider/account acceptance, and
 physical Android. Phase 4 live sync still open. QA32 publication awaits
 owner approval.
+
+## QA33 — Secure reviewed relay transport (18 assignments, 3 waves)
+
+Phase 5 software progress: real local TLS 1.2/1.3 mock relay and reviewed
+client, exact expiring catalog consent and no auto retry; separate
+host-only budgeted provider approval, sealed one-shot invocation and
+durable uncertainty. Revocation-before-invocation and cross-session
+credential echo regressions reproduced and fixed. The optional Android
+catalog controller passed actual host TLS fixture and lifecycle tests,
+and ARM64 compilation; normal APKs remain disconnected with no trusted
+provisioning. Real deployment, provider account/paid acceptance,
+production identity/credential and billing controls, physical Tecno
+test, actual Git sync and real-agent workflow remain open.
+
+716 all-feature and 518 default Rust tests; 928 JVM cases; strict host
+and ARM64 Clippy; signed QA33 default and Git-auth-read APKs, verified
+native/DEX/all-member payload and signatures. No live provider calls,
+actual usage, real credentials, public service, or device test.
+See [QA33 evidence](app/docs/QA33-HTTPS-RELAY-BOUNDARY.md) and
+[tests](app/docs/TEST-RESULTS.md).
