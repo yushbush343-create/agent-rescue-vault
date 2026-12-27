@@ -63,6 +63,22 @@ if declared:
 else:
     require(not declared, "no host provider module in standalone Android base")
 
+# The response/text SDK code is a child of the same desktop-only module;
+# Android may display provider labels but may not import host transport.
+response_child = module.parent / "provider_openai_host/text.rs"
+if response_child.is_file():
+    require(declared and bool(re.search(r"\bmod\s+text\s*;", module.read_text())),
+            "host response implementation stays inside desktop-only provider module")
+else:
+    require(not response_child.is_file(), "no standalone response child before host integration")
+android_rust = "\n".join(path.read_text() for path in (APP / "crates/rescue-android/src").rglob("*.rs"))
+for marker in ("provider_openai_host", "OPENAI_API_KEY", "api.openai.com", "/v1/responses",
+               "/v1/models", "probe-openai-models", "generate-openai-text"):
+    require(marker not in android_rust and marker not in JAVA, "no host adapter/endpoint/key route in Android")
+require("provider_openai_host/text.rs" not in CORE_LIB
+        and "provider_openai_host::text" not in CORE_LIB,
+        "no alternate unguarded host response module")
+
 common = {
     "nativeCreate", "nativeAction", "nativeConfiguration", "nativeDestroy", "nativeBack", "nativeResume",
     "nativeApprovedMarkdown", "nativeExportResult", "nativeImportedMarkdown", "nativeImportedGitIndex",
@@ -85,8 +101,11 @@ multi_method = compact(between(JAVA, "private void addContextInput(", "private v
 require(multi_method.index("ordinaryInputAllowed(") < multi_method.index("newEditText("),
         "provider multiline input denied before widget creation")
 action = compact(between(JAVA, "private String ordinaryActionValue(", "private void addRow("))
-require(action.index("looksCredentialLikeProviderName(text)") < action.index("returntext.toString()"),
-        "known credential paste guard before generic String")
+require(action.index("looksCredentialLikeProviderName(text)") < action.index("returntext.toString()")
+        and action.index("looksCredentialLikeProviderProfileLabel(text)") < action.index("returntext.toString()"),
+        "known credential and profile segment guard before generic String")
+require("fitsProviderProfileLabelReplacement(" in compact(between(JAVA, "private InputFilter privateDraftFilter(", "private void configurePrivateMetadataInput(")),
+        "profile label whole-edit ASCII/segment filter")
 require("providerProfileInput(displayedTitle)" in compact(between(JAVA, "private void clearPrivateMetadataInput(", "private String ordinaryActionValue(")),
         "profile metadata cleared on lifecycle/navigation")
 
@@ -99,4 +118,8 @@ require("--no-default-features" in compact(between(BUILD, "cargo tree", 'NATIVE=
         "Android build uses explicit no-default feature selection")
 require(build.index("llvm-nm\"-D--defined-only") < build.index("apk_android_verify_jni_inventory"),
         "actual packaged native export inventory checked")
+require(build.index("apk_android_verify_jni_inventory")
+        < build.index("check-provider-apk-payload.py")
+        < build.index('apksigner"sign'),
+        "actual DEX/native provider marker check before signing")
 print(f"Provider Android source contract: {checked} cases passed")

@@ -1370,10 +1370,12 @@ public final class RescueActivity extends Activity {
         boolean provider=LayoutPolicy.providerProfileInput(displayedTitle);
         if((target&&CredentialWorkerPolicy.looksCredentialLikeTarget(text))
                 ||(draft&&PrivateDraftInputPolicy.looksCredentialLikeMetadata(text))
-                ||(provider&&PrivateDraftInputPolicy.looksCredentialLikeProviderName(text))){
+                ||(provider&&PrivateDraftInputPolicy.looksCredentialLikeProviderName(text))
+                ||(LayoutPolicy.providerProfileLabelInput(displayedTitle)
+                    &&PrivateDraftInputPolicy.looksCredentialLikeProviderProfileLabel(text))){
             // Never turn a known token-shaped metadata paste into a generic JNI String.
             try{text.clear();input.setText("");}catch(RuntimeException ignored){}
-            Toast.makeText(this,provider?"Enter a nonsecret agent display name only. Provider keys are not accepted."
+            Toast.makeText(this,provider?"Enter a nonsecret profile label or agent name only. Provider keys are not accepted."
                     :draft?"Do not enter credentials in commit details."
                     :"Enter only the repository owner/name; use the masked token field after review.",
                     Toast.LENGTH_LONG).show();
@@ -1414,11 +1416,14 @@ public final class RescueActivity extends Activity {
     private InputFilter privateDraftFilter(final String title){
         final int cap=PrivateDraftInputPolicy.byteCap(pendingTitle,title);
         final boolean provider=LayoutPolicy.providerProfileInput(pendingTitle);
+        final boolean profile=LayoutPolicy.providerProfileLabelInput(pendingTitle);
         return new InputFilter(){@Override public CharSequence filter(CharSequence source,int start,int end,
                 Spanned dest,int dstart,int dend){
-            if(provider?PrivateDraftInputPolicy.fitsProviderNameReplacement(dest,dstart,dend,source,start,end,cap)
+            if(profile?PrivateDraftInputPolicy.fitsProviderProfileLabelReplacement(dest,dstart,dend,source,start,end,cap)
+                    :provider?PrivateDraftInputPolicy.fitsProviderNameReplacement(dest,dstart,dend,source,start,end,cap)
                     :PrivateDraftInputPolicy.fitsReplacement(dest,dstart,dend,source,start,end,cap))return null;
-            Toast.makeText(RescueActivity.this,provider?"Enter a nonsecret display name within the field limit; edit not inserted."
+            Toast.makeText(RescueActivity.this,profile?"Enter a nonsecret ASCII profile label within 64 bytes; edit not inserted."
+                    :provider?"Enter a nonsecret display name within the field limit; edit not inserted."
                     :"Input exceeds the reviewed field limit or is invalid; edit not inserted.",
                     Toast.LENGTH_SHORT).show();
             return dest.subSequence(dstart,dend);

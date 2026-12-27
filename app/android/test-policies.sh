@@ -58,7 +58,7 @@ echo "Default refs/tree/note credential-entry methods and common mount bytecode 
 # Explicit inventory keeps omitted or renamed tests from silently disappearing.
 # Minimum case counts are an additional regression guard; adding cases is fine.
 HARNESS=(LayoutPolicyTest MotionPolicyTest PublicTreeGateTest VaultImportGateTest VaultTreePolicyTest MarkdownExportPolicyTest CredentialEntryPolicyTest VaultAssociationPolicyTest CredentialWorkerPolicyTest PrivateDraftInputPolicyTest CheckoutWorkerPolicyTest)
-MINIMUM=(164 59 46 39 44 47 47 67 142 72 102)
+MINIMUM=(170 59 46 39 44 47 47 67 142 98 102)
 SOURCES=()
 for name in "${HARNESS[@]}"; do
     test -f "$HERE/tests/$name.java"
@@ -124,3 +124,5 @@ python3 "$HERE/test-checkout-bridge-contract.py"
 
 bash "$HERE/test-provider-build-policy.sh"
 python3 "$HERE/test-provider-android-contract.py"
+
+python3 "$HERE/check-provider-apk-payload.py" --self-test

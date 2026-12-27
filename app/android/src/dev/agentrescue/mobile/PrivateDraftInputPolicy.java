@@ -5,6 +5,8 @@ final class PrivateDraftInputPolicy {
     private PrivateDraftInputPolicy(){}
 
     static int byteCap(String screen,String field){
+        if(LayoutPolicy.providerProfileLabelInput(screen))
+            return "Profile label".equals(field)?64:0;
         if(LayoutPolicy.providerProfileInput(screen))
             return "Agent display name".equals(field)?128:0;
         if(!LayoutPolicy.privateDraftInput(screen)||field==null)return 0;
@@ -109,20 +111,54 @@ final class PrivateDraftInputPolicy {
         }
         return i-first;
     }
-    static boolean fitsProviderNameReplacement(CharSequence destination,int dstart,int dend,
-            CharSequence source,int start,int end,int cap){
-        if(!fitsReplacement(destination,dstart,dend,source,start,end,cap))return false;
+    private static CharSequence prospectiveEdit(CharSequence destination,int dstart,int dend,
+            CharSequence source,int start,int end){
         final int inserted=end-start;
         final int units=destination.length()-(dend-dstart)+inserted;
         // Read the prospective edit, never copy it to an immutable String.
-        CharSequence proposed=new CharSequence(){
+        return new CharSequence(){
             @Override public int length(){return units;}
             @Override public char charAt(int index){
                 return editedChar(destination,dstart,dend,source,start,inserted,index);
             }
             @Override public CharSequence subSequence(int first,int last){throw new UnsupportedOperationException();}
         };
-        return !looksCredentialLikeProviderName(proposed);
+    }
+    static boolean fitsProviderNameReplacement(CharSequence destination,int dstart,int dend,
+            CharSequence source,int start,int end,int cap){
+        if(!fitsReplacement(destination,dstart,dend,source,start,end,cap))return false;
+        return !looksCredentialLikeProviderName(prospectiveEdit(destination,dstart,dend,source,start,end));
+    }
+
+    /** Mirror the catalog's conservative token/long-segment guard before JNI. */
+    static boolean looksCredentialLikeProviderProfileLabel(CharSequence value){
+        if(looksCredentialLikeProviderName(value))return true;
+        if(value==null)return false;
+        int segment=0;
+        for(int i=0;i<value.length();i++){
+            if(i==0||value.charAt(i-1)==' '){
+                for(String prefix:new String[]{"sk-","sk_","ghp_","gho_","github_pat_","glpat-",
+                        "xoxb-","xoxp-","aiza","eyj","bearer","api_key","apikey","token-","secret-"})
+                    if(prefixAt(value,i,prefix))return true;
+            }
+            char c=value.charAt(i);
+            if(c==' '||c=='-'||c=='_')segment=0;
+            else if(++segment>24)return true;
+        }
+        return false;
+    }
+
+    /** Profile labels are bounded ASCII descriptive labels; format remains Rust's authority. */
+    static boolean fitsProviderProfileLabelReplacement(CharSequence destination,int dstart,int dend,
+            CharSequence source,int start,int end,int cap){
+        if(!fitsReplacement(destination,dstart,dend,source,start,end,cap))return false;
+        CharSequence proposed=prospectiveEdit(destination,dstart,dend,source,start,end);
+        if(looksCredentialLikeProviderProfileLabel(proposed))return false;
+        for(int i=0;i<proposed.length();i++){
+            char c=proposed.charAt(i);
+            if(!((c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||c==' '||c=='-'||c=='_'))return false;
+        }
+        return true;
     }
 
     private static boolean wordChar(char c){

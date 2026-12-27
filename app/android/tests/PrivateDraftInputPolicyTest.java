@@ -78,6 +78,29 @@ public final class PrivateDraftInputPolicyTest {
         ok(PrivateDraftInputPolicy.fitsProviderNameReplacement("sk-test-only",0,12,"Planner",0,7,128));
         ok(PrivateDraftInputPolicy.fitsProviderNameReplacement("",0,0,noString,0,2,128));
         ok(!PrivateDraftInputPolicy.fitsProviderNameReplacement("",0,0,"x",0,1,0));
+        String profile="Register disconnected provider profile";
+        ok(PrivateDraftInputPolicy.byteCap(profile,"Profile label")==64);
+        ok(PrivateDraftInputPolicy.byteCap(profile,"Agent display name")==0);
+        ok(PrivateDraftInputPolicy.byteCap(profile,"Token")==0);
+        ok(PrivateDraftInputPolicy.byteCap(provider,"Profile label")==0);
+        ok(PrivateDraftInputPolicy.byteCap("Review provider profile removal","Profile label")==0);
+        String maxLabel="a".repeat(24)+"-"+ "b".repeat(24)+"_"+ "c".repeat(14);
+        ok(PrivateDraftInputPolicy.fitsProviderProfileLabelReplacement("",0,0,maxLabel,0,64,64));
+        ok(!PrivateDraftInputPolicy.fitsProviderProfileLabelReplacement("",0,0,maxLabel+"c",0,65,64));
+        ok(!PrivateDraftInputPolicy.fitsProviderProfileLabelReplacement("",0,0,"a".repeat(25),0,25,64));
+        ok(PrivateDraftInputPolicy.looksCredentialLikeProviderProfileLabel("Dev "+"x".repeat(25)));
+        ok(!PrivateDraftInputPolicy.looksCredentialLikeProviderProfileLabel(maxLabel));
+        for(String fake:new String[]{"sk_dummy","glpat-dummy","eyj_dummy","bearer","apikey","token-dummy","secret-dummy"})
+            ok(PrivateDraftInputPolicy.looksCredentialLikeProviderProfileLabel(fake));
+        ok(!PrivateDraftInputPolicy.fitsProviderProfileLabelReplacement("",0,0,"é",0,1,64));
+        ok(!PrivateDraftInputPolicy.fitsProviderProfileLabelReplacement("",0,0,"A\nB",0,3,64));
+        ok(!PrivateDraftInputPolicy.fitsProviderProfileLabelReplacement("",0,0,"A\u202eB",0,3,64));
+        ok(!PrivateDraftInputPolicy.fitsProviderProfileLabelReplacement("",0,0,"A:B",0,3,64));
+        ok(!PrivateDraftInputPolicy.fitsProviderProfileLabelReplacement("",0,0,"https://example",0,15,64));
+        ok(!PrivateDraftInputPolicy.fitsProviderProfileLabelReplacement("sk",2,2,"-test-only",0,10,64));
+        ok(!PrivateDraftInputPolicy.fitsProviderProfileLabelReplacement("",0,0,"AIza"+"x".repeat(30),0,34,64));
+        ok(PrivateDraftInputPolicy.fitsProviderProfileLabelReplacement("",0,0,"Dev profile_1",0,13,64));
+        ok(PrivateDraftInputPolicy.fitsProviderProfileLabelReplacement("Dev",0,3,"",0,0,64));
         System.out.println("Private draft input policy: "+checked+" cases passed");
     }
 }

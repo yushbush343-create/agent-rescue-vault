@@ -27,6 +27,8 @@ final class LayoutPolicy {
         switch(title){
             case "Sync readiness": case "Memory": case "Git conflict snapshot": case "Git tree result":
             case "Provider readiness": case "Register disconnected provider agent": case "Agents":
+            case "Choose provider profile kind": case "Register disconnected provider profile":
+            case "Review provider profile removal":
             case "Select context notes": case "Review exact context": case "Local review approved":
             case "Context preparation history": case "Vault source path": case "Vault source selection":
             case "Review vault source": case "Review Git note request": case "Public Git note retrieval":
@@ -77,7 +79,8 @@ final class LayoutPolicy {
     static boolean checkoutHistoryScreen(String title){return "Private checkout attempt history".equals(title);}
     static boolean detachTransientReview(String title){
         return transientCredentialedScreen(title)||historicalCheckoutReview(title)||"Git tree result".equals(title)
-                ||checkoutPublicationScreen(title)||providerProfileInput(title);
+                ||checkoutPublicationScreen(title)||providerProfileInput(title)
+                ||"Choose provider profile kind".equals(title)||"Review provider profile removal".equals(title);
     }
     static boolean canClearSecureWindow(boolean sameMountedRoot,boolean attached,boolean drawn,String title) {
         return canClearSecureWindow(sameMountedRoot,attached,drawn,title,false);
@@ -102,9 +105,14 @@ final class LayoutPolicy {
         return "Vault source path".equals(title)||"Import with path label".equals(title)||"Reconciliation label".equals(title)
                 ||credentialTargetInput(title)||privateDraftInput(title)||providerProfileInput(title);
     }
-    static boolean providerProfileInput(String title){return "Register disconnected provider agent".equals(title);}
+    static boolean providerProfileLabelInput(String title){return "Register disconnected provider profile".equals(title);}
+    static boolean providerProfileInput(String title){
+        return "Register disconnected provider agent".equals(title)||providerProfileLabelInput(title);
+    }
     static boolean ordinaryInputAllowed(String screen,String field,boolean numeric,boolean multiline){
-        if("Provider readiness".equals(screen))return false;
+        if("Provider readiness".equals(screen)||"Choose provider profile kind".equals(screen)
+                ||"Review provider profile removal".equals(screen))return false;
+        if(providerProfileLabelInput(screen))return "Profile label".equals(field)&&!numeric&&!multiline;
         if(providerProfileInput(screen))return "Agent display name".equals(field)&&!numeric&&!multiline;
         return true;
     }
@@ -126,7 +134,8 @@ final class LayoutPolicy {
                 ||"Context preparation history".equals(title)||"Review private note export".equals(title)
                 ||"Review local sync plan".equals(title)||"Credentialed Git refs result".equals(title)
                 ||"Credentialed Git tree result".equals(title)||"Credentialed Git note review".equals(title)||"Review offline replacement".equals(title)
-                ||"Sync attempt journal".equals(title)||historicalCheckoutReview(title)||checkoutHistoryScreen(title);
+                ||"Sync attempt journal".equals(title)||historicalCheckoutReview(title)||checkoutHistoryScreen(title)
+                ||"Provider readiness".equals(title);
     }
     static boolean reviewPageButton(String screen,String button) {
         if("Review exact context".equals(screen)||"Review vault source".equals(screen)||"Review local sync plan".equals(screen)
@@ -146,6 +155,8 @@ final class LayoutPolicy {
             return "Next paths".equals(button)||"Previous paths".equals(button);
         if("Sync attempt journal".equals(screen)||checkoutHistoryScreen(screen))
             return "Next attempts".equals(button)||"Previous attempts".equals(button);
+        if("Provider readiness".equals(screen))
+            return "Next profiles".equals(button)||"Previous profiles".equals(button);
         return false;
     }
     static boolean reviewPageAnchor(String screen,String text,int role) {
@@ -176,6 +187,8 @@ final class LayoutPolicy {
             return (role==1||role==2)&&text.matches("Attempts page [1-9][0-9]* of [1-9][0-9]*");
         if(checkoutHistoryScreen(screen))
             return role==2&&text.matches("Checkout attempts page [1-9][0-9]* of [1-9][0-9]*");
+        if("Provider readiness".equals(screen))
+            return role==2&&text.matches("Profiles page [1-9][0-9]* of [1-9][0-9]*");
         return false;
     }
     static boolean jumpReviewPage(boolean pageAction,boolean sameDestination,String oldScreen,String newScreen) {

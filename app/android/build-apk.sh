@@ -74,6 +74,7 @@ cp "$NATIVE" "$PACKAGED_NATIVE"
 "$BIN/llvm-strip" --strip-debug "$PACKAGED_NATIVE"
 SYMBOLS="$("$BIN/llvm-nm" -D --defined-only "$PACKAGED_NATIVE")"
 apk_android_verify_jni_inventory "$APK_AUTH_GIT" "$SYMBOLS"
+python3 "$HERE/check-provider-apk-payload.py" "$STAGE/dex/classes.dex" "$PACKAGED_NATIVE"
 # Every load segment must have at least 16 KiB p_align and be congruent.
 "$BIN/llvm-readelf" -lW "$PACKAGED_NATIVE" | python3 -c 'import sys
 loads=[l.split() for l in sys.stdin if l.strip().startswith("LOAD ")]

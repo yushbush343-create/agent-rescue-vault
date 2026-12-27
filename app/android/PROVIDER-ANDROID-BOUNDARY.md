@@ -50,3 +50,50 @@ synthetic token-shaped fixtures, never actual credentials; verify whole edit
 rejection, no profile draft restoration, no key field and no automatic
 network or account setup. Confirm both APK feature variants enforce the
 same provider-host exclusion.
+
+## QA31 wave 2: separate disconnected profiles; host text transport exclusion
+
+Choose provider profile kind, Register disconnected provider profile and
+Review provider profile removal are explicitly private secure screens.
+The only editable profile value is the exact nonsecret Profile label
+field, separate from Agent display name (which remains 128 UTF-8 bytes).
+Profile labels allow up to 64 ASCII bytes of letters, digits, spaces,
+hyphens and underscores. The whole-edit filter rejects known credential
+prefixes and segments over 24 characters, including token shapes assembled
+over multiple edits. It permits empty/intermediate edge spaces while typing;
+Rust retains final nonempty, whitespace, alpha and exact profile validation.
+A second provider-profile guard checks the complete value before any
+ordinary JNI String is constructed. There is no secret, model, URL or
+multiline input. The fixed provider picker and removal review have no input.
+No registration draft is restored. On OS pause/configuration Java detaches
+the transient profile picker/form/removal hierarchy with FLAG_SECURE held;
+Rust returns to the durable readiness screen before redraw. Provider readiness
+uses only the exact role-2 Profiles page X of Y heading and Previous/Next
+profiles controls for page focus; inert text and action-like controls are
+not paging anchors.
+
+The host text/Responses implementation is a child of the existing
+`provider_openai_host` module behind the same explicit desktop OS allowlist
+and feature. It is not enabled by Android's authenticated-Git variant.
+The source contract checks the child stays inside the gated module and
+that Android Java/Rust sources contain no host module import, OpenAI key
+environment, endpoint or host command route. Both APK variants still check
+the actual Android target feature tree and exact JNI export inventory.
+
+As an additional defense, packaging now checks the generated DEX and
+stripped native library before signing for known host provider endpoint,
+credential-environment and module markers (ASCII or UTF-16LE), and
+recognizable OpenAI/Anthropic/OpenRouter/Gemini key shapes in ordinary
+ASCII bytes. It reports only a generic category on failure, never the
+matched bytes. This bounded static check uses synthetic fixtures only;
+it cannot recognize arbitrary or obfuscated secrets and is not a
+substitute for the host-only compile gate. No provider credential,
+generation, backend deployment or live request is authorized by this
+local profile management work.
+
+Physical acceptance pending: profile picker/form/removal and readiness
+page counters at 200% font/TalkBack, rotation/background and stale control
+activation; try synthetic long-segment/credential-like and multibyte
+pastes without any genuine token. Confirm only descriptive labels persist
+and no network/provider account action starts. Verify the actual packaged
+payload gate in both APK feature variants.

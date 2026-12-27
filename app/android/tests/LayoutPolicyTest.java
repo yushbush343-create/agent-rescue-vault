@@ -42,7 +42,7 @@ public class LayoutPolicyTest {
                 "Review authenticated access","Authenticated Git credential entry","Authenticated Git read",
                 "Review credentialed Git target","Review one-time Git read","One-time Git credential entry","Credentialed Git refs result",
                 "Credentialed Git tree result","Replacement commit details","Review offline replacement",
-                "Local replacement planned","Sync attempt journal","Review cancel planned attempt","Credentialed Git note review","Credentialed Git note reviewed","Sync readiness","Memory","Git conflict snapshot","Confirm keep private Git note","Credentialed Git note kept","Review historical checkout plan","Git tree result","Confirm isolated checkout publication","Private checkout publication pending","Private checkout publication result","Private checkout attempt history","Provider readiness","Register disconnected provider agent","Agents"};
+                "Local replacement planned","Sync attempt journal","Review cancel planned attempt","Credentialed Git note review","Credentialed Git note reviewed","Sync readiness","Memory","Git conflict snapshot","Confirm keep private Git note","Credentialed Git note kept","Review historical checkout plan","Git tree result","Confirm isolated checkout publication","Private checkout publication pending","Private checkout publication result","Private checkout attempt history","Provider readiness","Register disconnected provider agent","Agents","Choose provider profile kind","Register disconnected provider profile","Review provider profile removal"};
         for(String title:privateScreens){
             if(!LayoutPolicy.secureWindow(title))throw new AssertionError("private screen unprotected: "+title);
             checked++;
@@ -163,6 +163,24 @@ public class LayoutPolicyTest {
                 ||!LayoutPolicy.ordinaryInputAllowed("Read note","Search",false,false))
             throw new AssertionError("provider input is exact nonsecret name only");
         checked++;
+        if(!LayoutPolicy.providerProfileInput("Register disconnected provider profile")
+                ||!LayoutPolicy.exactPrivateInput("Register disconnected provider profile")
+                ||LayoutPolicy.preserveInputDraft(true,true,"Register disconnected provider profile")
+                ||!LayoutPolicy.detachTransientReview("Register disconnected provider profile")
+                ||!LayoutPolicy.detachTransientReview("Review provider profile removal")
+                ||!LayoutPolicy.detachTransientReview("Choose provider profile kind"))
+            throw new AssertionError("profile registration/removal lifecycle");
+        checked++;
+        if(!LayoutPolicy.ordinaryInputAllowed("Register disconnected provider profile","Profile label",false,false)
+                ||LayoutPolicy.ordinaryInputAllowed("Register disconnected provider profile","Agent display name",false,false)
+                ||LayoutPolicy.ordinaryInputAllowed("Register disconnected provider agent","Profile label",false,false)
+                ||LayoutPolicy.ordinaryInputAllowed("Register disconnected provider profile","Profile label",true,false)
+                ||LayoutPolicy.ordinaryInputAllowed("Register disconnected provider profile","Profile label",false,true)
+                ||LayoutPolicy.ordinaryInputAllowed("Register disconnected provider profile","API key",false,false)
+                ||LayoutPolicy.ordinaryInputAllowed("Review provider profile removal","Profile label",false,false)
+                ||LayoutPolicy.ordinaryInputAllowed("Choose provider profile kind","Profile label",false,false))
+            throw new AssertionError("profile only exact nonsecret label input");
+        checked++;
         if(!LayoutPolicy.privateDraftInput("Replacement commit details")
                 ||!LayoutPolicy.exactPrivateInput("Replacement commit details")
                 ||LayoutPolicy.privateDraftInput("Review offline replacement")
@@ -204,7 +222,8 @@ public class LayoutPolicyTest {
                 {"Review historical checkout plan","Next review page","Previous review page","Review page 2 of 4","2"},
                 {"Review offline replacement","Next review page","Previous review page","Review page 2 of 4","2"},
                 {"Sync attempt journal","Next attempts","Previous attempts","Attempts page 2 of 5","1"},
-                {"Private checkout attempt history","Next attempts","Previous attempts","Checkout attempts page 2 of 5","2"}};
+                {"Private checkout attempt history","Next attempts","Previous attempts","Checkout attempts page 2 of 5","2"},
+                {"Provider readiness","Next profiles","Previous profiles","Profiles page 2 of 5","2"}};
         for(String[] page:pages){
             int role=Integer.parseInt(page[4]);
             if(!LayoutPolicy.pagedReview(page[0])
