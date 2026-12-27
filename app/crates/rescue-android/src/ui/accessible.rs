@@ -89,6 +89,7 @@ enum Screen {
     ProviderReadiness,
     BackendRelayReadiness,
     RelayScopeRehearsal,
+    RelayConnectionReview,
     ProviderRegistration,
     ProviderProfileKind,
     ProviderProfileRegistration,
@@ -242,6 +243,8 @@ enum Command {
     CloseBackendRelayReadiness,
     OpenRelayScopeRehearsal(RelaySample),
     CloseRelayScopeRehearsal,
+    OpenRelayConnectionReview,
+    CloseRelayConnectionReview,
     ChooseProvider(ProviderChoice),
     SaveProviderAgent,
     CancelProviderRegistration,
@@ -1470,6 +1473,19 @@ impl RelayScopeRehearsal {
     }
 }
 
+// Display metadata only. It is not an approved endpoint, authenticated
+// session, or execution grant. The production provisioning path is absent
+// until the typed transport is integrated; the fixture exercises exact layout.
+struct RelayEndpointDisplay {
+    address: std::net::SocketAddr,
+    server_name: String,
+    ca_digest: String,
+    review_digest: String,
+}
+struct RelayConnectionReviewState {
+    endpoint: Option<RelayEndpointDisplay>,
+}
+
 struct Controller {
     ui: Ui,
     screen: Screen,
@@ -1485,6 +1501,7 @@ struct Controller {
     provider_notice: String,
     relay_preview: Option<RelayReadinessPreview>,
     relay_rehearsal: Option<RelayScopeRehearsal>,
+    relay_connection_review: Option<RelayConnectionReviewState>,
     profile_snapshot: Option<rescue_core::provider_catalog::ProviderProfileSnapshot>,
     profile_snapshot_root: Option<CheckoutRootStamp>,
     profile_page: usize,
@@ -1627,6 +1644,7 @@ impl Controller {
             provider_notice: String::new(),
             relay_preview: None,
             relay_rehearsal: None,
+            relay_connection_review: None,
             profile_snapshot: None,
             profile_snapshot_root: None,
             profile_page: 0,
@@ -1850,6 +1868,7 @@ impl Controller {
             Screen::ProviderReadiness => Command::LeaveProviderReadiness,
             Screen::BackendRelayReadiness => Command::CloseBackendRelayReadiness,
             Screen::RelayScopeRehearsal => Command::CloseRelayScopeRehearsal,
+            Screen::RelayConnectionReview => Command::CloseRelayConnectionReview,
             Screen::ProviderRegistration => Command::CancelProviderRegistration,
             Screen::ProviderProfileKind
             | Screen::ProviderProfileRegistration
@@ -1896,9 +1915,14 @@ impl Controller {
     fn choose_screen(&mut self, screen: Screen) {
         if !matches!(
             screen,
-            Screen::BackendRelayReadiness | Screen::RelayScopeRehearsal
+            Screen::BackendRelayReadiness
+                | Screen::RelayScopeRehearsal
+                | Screen::RelayConnectionReview
         ) {
             self.relay_preview = None;
+        }
+        if screen != Screen::RelayConnectionReview {
+            self.relay_connection_review = None;
         }
         if screen != Screen::RelayScopeRehearsal {
             self.relay_rehearsal = None;
@@ -5890,6 +5914,7 @@ impl Controller {
                         | Screen::ProviderReadiness
                         | Screen::BackendRelayReadiness
                         | Screen::RelayScopeRehearsal
+                        | Screen::RelayConnectionReview
                         | Screen::ProviderRegistration
                         | Screen::ProviderProfileKind
                         | Screen::ProviderProfileRegistration
@@ -6126,6 +6151,41 @@ impl Controller {
                 } else {
                     self.close_profile_edit();
                 }
+            }
+            Command::OpenRelayConnectionReview => {
+                if self.screen != Screen::BackendRelayReadiness {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "open backend relay readiness first",
+                    ));
+                }
+                if !self
+                    .relay_preview
+                    .as_ref()
+                    .is_some_and(|r| self.relay_preview_current(r))
+                {
+                    self.close_profile_edit();
+                    return Err(rescue_core::RescueError::Invalid("relay scope changed"));
+                }
+                match self.build_relay_preview() {
+                    Ok(preview) => self.relay_preview = Some(preview),
+                    Err(_) => {
+                        self.ui.refresh();
+                        self.close_profile_edit();
+                        return Err(rescue_core::RescueError::Invalid("relay scope changed"));
+                    }
+                }
+                self.relay_connection_review = Some(RelayConnectionReviewState { endpoint: None });
+                self.choose_screen(Screen::RelayConnectionReview);
+            }
+            Command::CloseRelayConnectionReview => {
+                if self.screen != Screen::RelayConnectionReview {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "connection review closed",
+                    ));
+                }
+                // An exit always discards the review. A fresh open is needed
+                // even when no connection attempt was possible.
+                self.close_profile_edit();
             }
             Command::CloseBackendRelayReadiness => {
                 if self.screen != Screen::BackendRelayReadiness {
@@ -6648,6 +6708,7 @@ impl Controller {
             Screen::ProviderReadiness => "Provider readiness",
             Screen::BackendRelayReadiness => "Backend relay readiness",
             Screen::RelayScopeRehearsal => "Local relay scope rehearsal",
+            Screen::RelayConnectionReview => "Review backend connection",
             Screen::ProviderRegistration => "Register disconnected provider agent",
             Screen::ProviderProfileKind => "Choose provider profile kind",
             Screen::ProviderProfileRegistration => "Register disconnected provider profile",
@@ -9454,6 +9515,10 @@ impl Controller {
                 p.info("Catalog","Read-only capability discovery only. Local provider labels are not a server capability response.","Unavailable");
                 p.info("Paid execution","Requires independently verified relay permission and explicit reviewed request. No execution or spending is authorized.","Unavailable");
                 p.info("Usage receipts","Read-only historical provider-reported counters only after verified execution. No price, quota, balance or estimate is available.","Unavailable");
+                p.button(
+                    "Review backend connection",
+                    Command::OpenRelayConnectionReview,
+                );
                 p.heading("Rehearse a synthetic protocol scope locally");
                 p.secondary("Choose a fixed non-sensitive example. This only constructs and validates protocol bytes on-device; no server, mock server, provider, account or task is contacted.");
                 if self
@@ -9478,6 +9543,55 @@ impl Controller {
                 p.button(
                     "Back to Provider readiness",
                     Command::CloseBackendRelayReadiness,
+                );
+            }
+            Screen::RelayConnectionReview => {
+                p.heading("Connection review · Not connected");
+                p.secondary("Review only. No network request, session, provider key, task context or paid execution is authorized.");
+                if let Some(review) = &self.relay_connection_review
+                    && self
+                        .relay_preview
+                        .as_ref()
+                        .is_some_and(|r| self.relay_preview_current(r))
+                {
+                    if let Some(project) =
+                        self.relay_preview.as_ref().and_then(|r| r.project.as_ref())
+                    {
+                        p.text(format!(
+                            "Workspace: {} · revision {}",
+                            project.title, project.revision
+                        ));
+                    } else {
+                        p.text("No workspace selected; a scoped session cannot be requested.");
+                    }
+                    if let Some(endpoint) = &review.endpoint {
+                        p.heading("Endpoint identity · display metadata only");
+                        p.text(format!("Socket address: {}", endpoint.address));
+                        p.text(format!(
+                            "TLS server name: {}",
+                            safe_context_text(&endpoint.server_name)
+                        ));
+                        p.text(format!(
+                            "CA fingerprint (BLAKE3 DER): {}",
+                            safe_context_text(&endpoint.ca_digest)
+                        ));
+                        p.text(format!(
+                            "Endpoint review digest: {}",
+                            safe_context_text(&endpoint.review_digest)
+                        ));
+                        p.secondary("Display metadata does not authenticate an endpoint or prove trusted provisioning. No connection approval is available in this build.");
+                    } else {
+                        p.info("Trusted endpoint", "No trusted endpoint provisioned in this build. A reviewed socket address, TLS server name and CA fingerprint are required.", "Unavailable");
+                    }
+                    p.info("Initial session scope", "Catalog discovery only. No text approval, provider execution, note or task content transfer, or usage access.", "Not granted");
+                    p.info("Session lifetime", "Future sessions must expire and be held in memory only. Leaving, cancellation or backgrounding discards local approval; a fresh review is required.", "No session");
+                    p.text("Connection is unavailable until trusted provisioning and device verification are complete. No endpoint or token entry is offered.");
+                } else {
+                    p.error("Connection review changed or unavailable; reopen readiness.");
+                }
+                p.button(
+                    "Discard connection review",
+                    Command::CloseRelayConnectionReview,
                 );
             }
             Screen::RelayScopeRehearsal => {
@@ -11259,6 +11373,7 @@ mod jni_bridge {
                             Screen::ProviderRegistration
                                 | Screen::BackendRelayReadiness
                                 | Screen::RelayScopeRehearsal
+                                | Screen::RelayConnectionReview
                                 | Screen::ProviderProfileKind
                                 | Screen::ProviderProfileRegistration
                                 | Screen::ProviderProfileRemoval
@@ -11443,6 +11558,7 @@ mod jni_bridge {
                                 Screen::ProviderRegistration
                                     | Screen::BackendRelayReadiness
                                     | Screen::RelayScopeRehearsal
+                                    | Screen::RelayConnectionReview
                                     | Screen::ProviderProfileKind
                                     | Screen::ProviderProfileRegistration
                                     | Screen::ProviderProfileRemoval
@@ -12923,6 +13039,82 @@ mod tests {
     }
 
     #[test]
+    fn backend_connection_review_requires_fresh_scope_and_never_claims_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Connection fixture");
+        let project = c.project().unwrap().id().to_owned();
+        let baseline = c.store().unwrap().load(&project).unwrap();
+        command(&mut c, Command::Screen(Screen::Settings), "");
+        command(&mut c, Command::OpenProviderReadiness, "");
+        c.execute(
+            Command::Screen(Screen::RelayConnectionReview),
+            String::new(),
+        );
+        assert!(!c.error.is_empty());
+        command(&mut c, Command::OpenBackendRelayReadiness, "");
+        command(&mut c, Command::OpenRelayConnectionReview, "");
+        let view = c.presentation();
+        let text = format!("{:?}", view.widgets);
+        assert_eq!(view.title, "Review backend connection");
+        assert!(
+            text.contains("Not connected")
+                && text.contains("No trusted endpoint provisioned")
+                && text.contains("Catalog discovery only")
+                && text.contains("No session")
+        );
+        assert!(view.widgets.iter().all(|w| matches!(
+            w,
+            Widget::Text(..)
+                | Widget::InfoRow(..)
+                | Widget::Button(_, Command::CloseRelayConnectionReview)
+        )));
+        // Non-authoritative synthetic metadata fixture: no endpoint object,
+        // network request or authenticated session is created by this display.
+        c.relay_connection_review.as_mut().unwrap().endpoint = Some(RelayEndpointDisplay {
+            address: "127.0.0.1:9443".parse().unwrap(),
+            server_name: "relay.example.invalid".into(),
+            ca_digest: "a".repeat(64),
+            review_digest: "b".repeat(64),
+        });
+        let preview = c.presentation();
+        let exact = format!("{:?}", preview.widgets);
+        assert!(
+            exact.contains("127.0.0.1:9443")
+                && exact.contains("relay.example.invalid")
+                && exact.contains(&"a".repeat(64))
+                && exact.contains(&"b".repeat(64))
+                && exact.contains("display metadata only")
+                && exact.contains("Not granted")
+        );
+        assert!(preview.widgets.iter().all(|w| matches!(
+            w,
+            Widget::Text(..)
+                | Widget::InfoRow(..)
+                | Widget::Button(_, Command::CloseRelayConnectionReview)
+        )));
+        assert!(c.back());
+        assert!(c.relay_connection_review.is_none() && c.relay_preview.is_none());
+        c.execute(Command::CloseRelayConnectionReview, String::new());
+        assert!(!c.error.is_empty());
+        command(&mut c, Command::OpenBackendRelayReadiness, "");
+        command(&mut c, Command::OpenRelayConnectionReview, "");
+        c.close_profile_edit();
+        assert!(c.relay_connection_review.is_none() && c.relay_preview.is_none());
+        command(&mut c, Command::OpenBackendRelayReadiness, "");
+        assert_eq!(c.store().unwrap().load(&project).unwrap(), baseline);
+        let current = c.store().unwrap().load(&project).unwrap();
+        c.store()
+            .unwrap()
+            .save(&current, Some(current.revision()))
+            .unwrap();
+        c.execute(Command::OpenRelayConnectionReview, String::new());
+        assert!(!c.error.is_empty() && c.relay_connection_review.is_none());
+        assert_eq!(c.screen, Screen::ProviderReadiness);
+    }
+
+    #[test]
     fn relay_scope_rehearsal_is_synthetic_exact_and_never_dispatches() {
         use rescue_core::relay_protocol::{RelayCatalogRequest, RelayRequest, RelayTextPreview};
         let tmp = tempfile::tempdir().unwrap();
@@ -13079,6 +13271,7 @@ mod tests {
                 | Widget::Button(
                     _,
                     Command::OpenRelayScopeRehearsal(_)
+                        | Command::OpenRelayConnectionReview
                         | Command::RefreshBackendRelayReadiness
                         | Command::CloseBackendRelayReadiness
                 )
