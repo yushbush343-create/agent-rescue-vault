@@ -29,7 +29,11 @@ def between(source, start, end):
     return source[source.index(start):source.index(end, source.index(start))]
 
 
-require(set(ANDROID["features"]) == {"authenticated-git"}, "explicit Android feature allowlist")
+require(set(ANDROID["features"]) in ({"authenticated-git"}, {"authenticated-git", "relay-catalog-client"}),
+        "explicit Android feature allowlist")
+if "relay-catalog-client" in ANDROID["features"]:
+    require(ANDROID["features"]["relay-catalog-client"] == ["rescue-core/relay-https-client"],
+            "optional reviewed catalog client enables only typed HTTPS client")
 require(ANDROID["features"]["authenticated-git"] == ["rescue-core/authenticated-git", "dep:zeroize"],
         "auth Git does not enable provider transport")
 require(ANDROID["dependencies"]["rescue-core"]["features"] == ["remote-https"],
@@ -51,6 +55,34 @@ while todo:
     seen.add(feature)
     todo.extend(value for value in core_features.get(feature, []) if value in core_features)
 require(host not in seen, "core feature graph excludes host adapter")
+require("relay-https-client" not in seen, "ordinary/auth Git feature graph excludes optional relay client")
+client = "relay-https-client"
+require(client in core_features and set(core_features[client]) == {"dep:rustls", "dep:zeroize", "dep:log"},
+        "safe typed HTTPS client has no host provider/server dependency")
+client_seen = set()
+client_todo = [client, "remote-https", "authenticated-git", "default"]
+while client_todo:
+    feature = client_todo.pop()
+    if feature in client_seen:
+        continue
+    client_seen.add(feature)
+    client_todo.extend(value for value in core_features.get(feature, []) if value in core_features)
+require(host not in client_seen, "optional client closure excludes host feature")
+client_source = (APP / "crates/rescue-core/src/relay_https_client.rs").read_text().split("#[cfg(test)]", 1)[0]
+require("include_bytes!" not in client_source and "include_str!" not in client_source
+        and "PrivateKeyDer" not in client_source and "ServerConfig" not in client_source
+        and "with_no_client_auth()" in client_source,
+        "typed client production code embeds no test keys or TLS server configuration")
+require("RootCertStore::empty()" in client_source and ".with_root_certificates(roots)" in client_source
+        and ".dangerous()" not in client_source and "set_certificate_verifier" not in client_source
+        and "log::STATIC_MAX_LEVEL != log::LevelFilter::Off" in client_source,
+        "typed client keeps reviewed CA validation and statically disabled logging")
+require('#[cfg(feature="relay-https-client")]pubmodrelay_https_client;'
+        in compact(CORE_LIB).replace(",)", ")"), "optional client module has independent feature gate")
+for module_name in ("relay_session", "relay_attempt_journal", "relay_mock_backend", "relay_provider_bridge"):
+    module_cfg = '#[cfg(all(feature="provider-openai-host",any(target_os="linux",target_os="windows",target_os="macos")))]pubmod' + module_name + ';'
+    require(module_cfg in compact(CORE_LIB).replace(",)", ")"), "host relay authority desktop-only module")
+    require((APP / "crates/rescue-core/src" / (module_name + ".rs")).is_file(), "host relay authority file exists")
 module = APP / "crates/rescue-core/src/provider_openai_host.rs"
 declared = bool(re.search(r"\b(?:pub\s+)?mod\s+provider_openai_host\s*;", CORE_LIB))
 # Standalone Android contract can be developed before the host module lands.
@@ -84,6 +116,8 @@ android_rust = "\n".join(path.read_text() for path in (APP / "crates/rescue-andr
 for marker in ("provider_openai_host", "provider_usage_receipt", ".provider-usage.json",
                ".provider-usage-key", ".provider-usage.lock", "OPENAI_API_KEY", "api.openai.com",
                "/v1/responses", "/v1/models", "probe-openai-models", "generate-openai-text",
+               "relay_session", "relay_attempt_journal", "relay_mock_backend", "relay_provider_bridge",
+               ".relay-attempts.json", ".relay-attempts-key", "TlsLoopbackRelay",
                "preview-openai-text", "execute-openai-text"):
     require(marker not in android_rust and marker not in JAVA, "no host adapter/endpoint/key route in Android")
 require("provider_openai_host/text.rs" not in CORE_LIB
@@ -154,4 +188,9 @@ require(build.index("apk_android_verify_jni_inventory")
         < build.index("check-provider-apk-payload.py")
         < build.index('apksigner"sign'),
         "actual DEX/native provider marker check before signing")
+require(build.index('check-provider-apk-payload.py"--apk"$STAGE/unsigned.apk"')
+        < build.index('apksigner"sign'),
+        "all unsigned APK members checked before signing")
+require("relay-catalog-client" not in BUILD and "relay-https-client" not in BUILD,
+        "optional client is not an APK build mode")
 print(f"Provider Android source contract: {checked} cases passed")

@@ -69,7 +69,7 @@ apk_provider_host_verify_feature_tree() {
         echo "Missing Android Cargo feature graph." >&2
         return 65
     fi
-    if grep -Eiq 'provider[-_]openai[-_]host|provider[-_]usage[-_]receipt|relay[-_]session|relay[-_]attempt[-_]journal|relay[-_]mock[-_]backend|rescue[-_]relay' <<<"$tree"; then
+    if grep -Eiq 'provider[-_]openai[-_]host|provider[-_]usage[-_]receipt|relay[-_]session|relay[-_]attempt[-_]journal|relay[-_]mock[-_]backend|relay[-_]provider[-_]bridge|relay[-_]https[-_]client|relay[-_]catalog[-_]client|rescue[-_]relay' <<<"$tree"; then
         echo "Host-only provider/relay transport must not be enabled for Android." >&2
         return 65
     fi
@@ -89,7 +89,7 @@ apk_android_verify_jni_inventory() {
         nativeDiscardAuthenticatedGitState)
     names="$(awk 'NF {print $NF}' <<<"$symbols")"
     case "$enabled" in 0|1) ;; *) return 64 ;; esac
-    if grep -Eiq 'provider[-_]openai[-_]host|provider[-_]usage[-_]receipt|relay[-_]session|relay[-_]attempt[-_]journal|relay[-_]mock[-_]backend|rescue[-_]relay' <<<"$names"; then
+    if grep -Eiq 'provider[-_]openai[-_]host|provider[-_]usage[-_]receipt|relay[-_]session|relay[-_]attempt[-_]journal|relay[-_]mock[-_]backend|relay[-_]provider[-_]bridge|relay[-_]https[-_]client|relay[-_]catalog[-_]client|rescue[-_]relay' <<<"$names"; then
         echo "Host-only provider/relay transport symbol found in APK." >&2
         return 65
     fi

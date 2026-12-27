@@ -87,6 +87,7 @@ assert loads and all(int(l[-1],16)>=16384 and (int(l[1],16)-int(l[2],16))%16384=
     cd "$STAGE/payload"
     zip -q -9 "$STAGE/unsigned.apk" classes.dex lib/arm64-v8a/librescue_android.so
 )
+python3 "$HERE/check-provider-apk-payload.py" --apk "$STAGE/unsigned.apk"
 "$TOOLS/zipalign" -P 16 -f 4 "$STAGE/unsigned.apk" "$STAGE/aligned.apk"
 "$TOOLS/apksigner" sign --ks "$SIGNING_KEYSTORE" --ks-key-alias "$SIGNING_ALIAS" \
     --ks-pass env:APK_SIGN_PASSWORD --key-pass env:APK_SIGN_KEY_PASSWORD \

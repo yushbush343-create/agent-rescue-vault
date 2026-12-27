@@ -45,7 +45,11 @@ def dependencies(manifest):
 host_feature = "provider-openai-host"
 require("rescue-relay" not in set(dependencies(ANDROID)), "Android has no server crate dependency")
 require("rescue-relay" not in set(dependencies(CORE)), "core has no server crate dependency")
-require(set(ANDROID["features"]) == {"authenticated-git"}, "no relay Android transport feature")
+require(set(ANDROID["features"]) in ({"authenticated-git"}, {"authenticated-git", "relay-catalog-client"}),
+        "explicit optional client feature allowlist")
+if "relay-catalog-client" in ANDROID["features"]:
+    require(ANDROID["features"]["relay-catalog-client"] == ["rescue-core/relay-https-client"],
+            "optional catalog client has no host/server feature edge")
 core_features = CORE["features"]
 seen = set()
 todo = ["remote-https", "authenticated-git", "default"]
@@ -56,10 +60,11 @@ while todo:
     seen.add(feature)
     todo.extend(value for value in core_features.get(feature, []) if value in core_features)
 require(host_feature not in seen, "Android reachable core features exclude relay host feature")
+require("relay-https-client" not in seen, "ordinary and auth Git builds exclude optional client")
 
 # These modules may land in parallel with the standalone Android policy.
 # If present, both file and declaration must exist with exact desktop cfg.
-for module in ("relay_session", "relay_attempt_journal", "relay_mock_backend"):
+for module in ("relay_session", "relay_attempt_journal", "relay_mock_backend", "relay_provider_bridge"):
     path = CORE_ROOT / f"src/{module}.rs"
     declared = bool(re.search(r"\b(?:pub\s+)?mod\s+" + module + r"\s*;", CORE_LIB))
     require(declared == path.is_file(), module + " file/declaration consistency")
@@ -82,10 +87,16 @@ server_main = server_manifest.parent / "src/main.rs"
 require(demo.is_file() == server_main.is_file(), "demo module/executable consistency")
 expected_edges = {"dep:rescue-core", "rescue-core/provider-openai-host", "dep:zeroize"}
 expected_deps = {"rescue-core", "zeroize"}
+tls = server_manifest.parent / "src/tls.rs"
+if tls.is_file():
+    expected_edges.add("dep:rustls")
+    expected_deps.add("rustls")
 if demo.is_file():
     expected_edges.add("dep:tempfile")
     expected_deps.add("tempfile")
     demo_main = compact(server_main.read_text()).replace(",)", ")")
+    if "relay_https_client" in demo.read_text() or "RelayEndpointReview" in demo.read_text():
+        expected_edges.add("rescue-core/relay-https-client")
     demo_cfg = '#[cfg(all(feature="provider-openai-host",any(target_os="linux",target_os="macos")))]'
     require(demo_cfg + "moddemo;" in demo_main and demo_main.count(demo_cfg) >= 2,
             "host demo module and execution gated to opted-in Unix desktop")
@@ -112,6 +123,12 @@ server_lib = compact((server_manifest.parent / "src/lib.rs").read_text()).replac
 transport_cfg = '#[cfg(any(target_os="linux",target_os="macos",target_os="windows"))]'
 require(transport_cfg + "modtransport;" in server_lib and transport_cfg + "pubusetransport::*;" in server_lib,
         "actual local TCP module and exports desktop-only")
+if tls.is_file():
+    tls_cfg = '#[cfg(all(feature="provider-openai-host",any(target_os="linux",target_os="macos",target_os="windows")))]'
+    require(tls_cfg + "modtls;" in server_lib and tls_cfg + "pubusetls::*;" in server_lib,
+            "TLS server module and exports are desktop-only host opt-in")
+    require("TcpListener::bind((Ipv4Addr::LOCALHOST,0))" in compact(tls.read_text()),
+            "TLS fixture listener is fixed numeric loopback")
 transport = compact((server_manifest.parent / "src/transport.rs").read_text())
 require("TcpListener::bind((Ipv4Addr::LOCALHOST,0))" in transport
         and '#[cfg(feature="provider-openai-host")]pubfnserve_mock_once(' in transport,
@@ -122,11 +139,19 @@ require("RelayBearer::from_header(value)" in transport
 
 # A pure relay_protocol module may be linked as bounded wire metadata. Do
 # not reject generic words such as relay/session/readiness or pure fields.
-android_source = "\n".join(path.read_text() for path in (APP / "crates/rescue-android/src").rglob("*.rs"))
-for marker in ("relay_session", "relay_attempt_journal", "relay_mock_backend", "rescue-relay", "rescue_relay",
+# Any in-source synthetic TLS listener belongs only to the explicit
+# accessible.rs #[cfg(test)] module; do not exempt other sources.
+def production_source(path):
+    text = path.read_text()
+    if path.name == "accessible.rs" and "#[cfg(test)]\nmod tests {" in text:
+        return text.split("#[cfg(test)]\nmod tests {", 1)[0]
+    return text
+
+android_source = "\n".join(production_source(path) for path in (APP / "crates/rescue-android/src").rglob("*.rs"))
+for marker in ("relay_session", "relay_attempt_journal", "relay_mock_backend", "relay_provider_bridge", "rescue-relay", "rescue_relay",
                ".relay-attempts.json", ".relay-attempts-key", ".relay-attempts.lock",
                "agent-rescue/relay-session-bearer/v1", "agent-rescue/relay-attempt-journal/v1",
-               "agent-rescue/relay-retained-preview-binding/v1", "/v1/relay", "LoopbackRelay", "serve_mock_once",
+               "agent-rescue/relay-retained-preview-binding/v1", "LoopbackRelay", "TlsLoopbackRelay", "serve_mock_once",
                "MockRelayBackend", "approve_retained_text", "RelayBearerHeader", "RelaySessionBinding",
                "HttpRelayRequest", "RelayTransportError", "loopback relay transport failure",
                "loopback relay deadline exceeded", "invalid bounded relay response", "usage: rescue-relay demo",

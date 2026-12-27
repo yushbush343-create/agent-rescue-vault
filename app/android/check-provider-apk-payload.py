@@ -6,9 +6,11 @@ module cfg and exact JNI inventory, not a general secret scanner. It never
 prints matched values or payload contents.
 """
 from pathlib import Path
+import base64
 import re
 import sys
 import tempfile
+import zipfile
 
 MAX_PAYLOAD = 256 * 1024 * 1024
 HOST_MARKERS = (
@@ -17,15 +19,53 @@ HOST_MARKERS = (
     b"probe-openai-models", b"generate-openai-text", b"preview-openai-text",
     b"execute-openai-text", b"provider_usage_receipt", b"provider-usage-receipt",
     b".provider-usage.json", b".provider-usage-key", b".provider-usage.lock",
-    b"relay_session", b"relay_attempt_journal", b"relay_mock_backend", b"rescue-relay", b"rescue_relay",
+    b"relay_session", b"relay_attempt_journal", b"relay_mock_backend", b"relay_provider_bridge", b"rescue-relay", b"rescue_relay",
     b".relay-attempts.json", b".relay-attempts-key", b".relay-attempts.lock",
     b"agent-rescue/relay-session-bearer/v1", b"agent-rescue/relay-attempt-journal/v1",
-    b"agent-rescue/relay-retained-preview-binding/v1", b"/v1/relay", b"LoopbackRelay", b"serve_mock_once",
+    b"agent-rescue/relay-retained-preview-binding/v1", b"LoopbackRelay", b"TlsLoopbackRelay", b"serve_mock_once",
     b"MockRelayBackend", b"approve_retained_text", b"RelayBearerHeader", b"RelaySessionBinding",
     b"HttpRelayRequest", b"RelayTransportError", b"loopback relay transport failure",
     b"loopback relay deadline exceeded", b"invalid bounded relay response",
     b"usage: rescue-relay demo", b"Mock-only local demo", b"Durable mock attempts verified:",
+    b"ProviderDispatchBridge", b"ProviderDispatchReview", b"PreparedProviderDispatch",
+    b"ApprovedProviderDispatch", b"ProviderBudgetPolicy",
+    b"Agent Rescue Loopback Test", b"Agent Rescue Test Root",
+    b"Agent Rescue synthetic unrelated test CA", b"Agent Rescue Unrelated Test Root",
+    b"-----BEGIN PRIVATE KEY-----", b"-----BEGIN RSA PRIVATE KEY-----",
+    b"-----BEGIN EC PRIVATE KEY-----", b"-----BEGIN ENCRYPTED PRIVATE KEY-----",
+    b"-----BEGIN OPENSSH PRIVATE KEY-----",
 )
+# Shared typed client route is safe *only* in an explicitly accepted client
+# build. Current preview APKs never enable this option.
+CLIENT_MARKERS = (
+    b"relay_https_client", b"RelayClientBearer", b"ApprovedRelayEndpoint",
+    b"agent-rescue/relay-https-endpoint/v1", b"/v1/relay",
+)
+FIXTURE_DIRS = (
+    Path(__file__).resolve().parent.parent / "crates/rescue-relay/tests/fixtures/tls",
+    Path(__file__).resolve().parent.parent / "crates/rescue-core/tests/fixtures/relay_tls",
+)
+def fixture_signatures():
+    signatures = []
+    for directory in FIXTURE_DIRS:
+        files = sorted(directory.glob("*.der"))
+        if not files or not any("key" in path.name for path in files):
+            raise SystemExit("Provider APK payload check failed: TLS fixture inventory unavailable")
+        for path in files:
+            if not path.is_file() or not 0 < path.stat().st_size <= 16 * 1024:
+                raise SystemExit("Provider APK payload check failed: invalid TLS fixture")
+            data = path.read_bytes()
+            encoded = base64.b64encode(data)
+            # DER and conventional PEM-body encoding. Never print either.
+            chunks = [encoded[i:i+64] for i in range(0, len(encoded), 64)]
+            representations = (encoded, b"\n".join(chunks), b"\r\n".join(chunks))
+            signatures.append(data)
+            signatures.extend(representations)
+            signatures.extend(value.decode("ascii").encode("utf-16-le") for value in representations)
+    return tuple(signatures)
+
+FIXTURE_SIGNATURES = fixture_signatures()
+
 KEY_SHAPES = (
     re.compile(rb"(?<![A-Za-z0-9_-])sk[-_](?:(?:proj|svcacct|ant|or)-[A-Za-z0-9_-]{16,}|[A-Za-z0-9]{32,})", re.I),
     re.compile(rb"(?<![A-Za-z0-9_-])AIza[A-Za-z0-9_-]{35}"),
@@ -36,26 +76,54 @@ KEY_SHAPES = (
 )
 
 
-def violation(payload):
+def violation(payload, allow_client=False):
     lower = payload.lower()
-    for marker in HOST_MARKERS:
+    for marker in HOST_MARKERS + (() if allow_client else CLIENT_MARKERS):
         if marker.lower() in lower or marker.decode("ascii").lower().encode("utf-16-le") in lower:
             return "host provider/relay route or authority marker"
+    if any(signature in payload for signature in FIXTURE_SIGNATURES):
+        return "embedded TLS test fixture material"
     if any(pattern.search(payload) for pattern in KEY_SHAPES):
         return "known provider/relay key shape"
     return None
 
 
-def check_file(path):
+def check_file(path, allow_client=False):
     if not path.is_file() or not 0 < path.stat().st_size <= MAX_PAYLOAD:
         raise SystemExit("Provider APK payload check failed: invalid payload size")
     with path.open("rb") as value:
         payload = value.read(MAX_PAYLOAD + 1)
     if not payload or len(payload) > MAX_PAYLOAD:
         raise SystemExit("Provider APK payload check failed: invalid payload size")
-    reason = violation(payload)
+    reason = violation(payload, allow_client)
     if reason:
         raise SystemExit("Provider APK payload check failed: " + reason)
+
+
+def check_apk(path):
+    # Inspect all actual uncompressed ZIP members, including resources and
+    # future assets; never extract or print entry names. This is invoked on
+    # the unsigned package, so the user's signing certificate is not scanned.
+    try:
+        with zipfile.ZipFile(path) as apk:
+            entries = apk.infolist()
+            if len(entries) > 4096 or len({entry.filename for entry in entries}) != len(entries):
+                raise ValueError
+            total = sum(entry.file_size for entry in entries)
+            if total > MAX_PAYLOAD or not entries:
+                raise ValueError
+            for entry in entries:
+                if entry.is_dir():
+                    continue
+                with apk.open(entry) as stream:
+                    payload = stream.read(MAX_PAYLOAD + 1)
+                if len(payload) != entry.file_size:
+                    raise ValueError
+                reason = violation(payload)
+                if reason:
+                    raise SystemExit("Provider APK payload check failed: " + reason)
+    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile):
+        raise SystemExit("Provider APK payload check failed: invalid archive")
 
 
 def self_test():
@@ -86,14 +154,23 @@ def self_test():
         (b"\x00glpat-" + b"X" * 30 + b"\x00", True),
         (b"\x00ghp_\x00sk-\x00xoxb-\x00", False),
     ]
-    for marker in HOST_MARKERS:
+    for marker in HOST_MARKERS + CLIENT_MARKERS:
         cases.extend(((b"\x00" + marker + b"\x00", True),
                       (marker.decode("ascii").encode("utf-16-le"), True)))
     for payload, rejected in cases:
         if bool(violation(payload)) != rejected:
             raise SystemExit("Provider APK payload synthetic regression failed")
+    for marker in CLIENT_MARKERS:
+        if violation(marker, True):
+            raise SystemExit("Provider APK safe-client marker rejected by optional client policy")
+    for marker in HOST_MARKERS:
+        if not violation(marker, True):
+            raise SystemExit("Provider APK host marker accepted by optional client policy")
+    for signature in FIXTURE_SIGNATURES:
+        if not violation(signature, True):
+            raise SystemExit("Provider APK fixture accepted by optional client policy")
     # Exercise actual file-reading/failure path on synthetic payloads only.
-    checked = len(cases)
+    checked = len(cases) + len(CLIENT_MARKERS) + len(HOST_MARKERS) + len(FIXTURE_SIGNATURES)
     with tempfile.TemporaryDirectory(prefix="provider-payload-test-") as stage:
         path = Path(stage) / "fixture.bin"
         path.write_bytes(b"offline provider display metadata")
@@ -101,7 +178,7 @@ def self_test():
         checked += 1
         for sample in (b"sk-" + b"X" * 40, b".provider-usage.json", b".relay-attempts-key",
                        b"agent-rescue/relay-session-bearer/v1", b"agent-rescue/relay-attempt-journal/v1",
-    b"agent-rescue/relay-retained-preview-binding/v1", b"/v1/relay", b"LoopbackRelay", b"serve_mock_once",
+    b"agent-rescue/relay-retained-preview-binding/v1", b"LoopbackRelay", b"TlsLoopbackRelay", b"serve_mock_once",
     b"MockRelayBackend", b"approve_retained_text", b"RelayBearerHeader", b"RelaySessionBinding",
     b"HttpRelayRequest", b"RelayTransportError", b"loopback relay transport failure",
     b"loopback relay deadline exceeded", b"invalid bounded relay response",
@@ -115,6 +192,21 @@ def self_test():
                 checked += 1
             else:
                 raise SystemExit("Provider APK payload failed to reject synthetic file")
+        archive = Path(stage) / "fixture.apk"
+        with zipfile.ZipFile(archive, "w") as apk:
+            apk.writestr("classes.dex", b"offline relay readiness")
+        check_apk(archive)
+        checked += 1
+        for signature in FIXTURE_SIGNATURES:
+            with zipfile.ZipFile(archive, "w") as apk:
+                apk.writestr("classes.dex", b"offline relay readiness")
+                apk.writestr("assets/synthetic-fixture", signature)
+            try:
+                check_apk(archive)
+            except SystemExit:
+                checked += 1
+            else:
+                raise SystemExit("Provider APK fixture asset accepted")
         path.unlink()
         try:
             check_file(path)
@@ -128,9 +220,12 @@ def self_test():
 if __name__ == "__main__":
     if sys.argv[1:] == ["--self-test"]:
         self_test()
+    elif len(sys.argv) == 3 and sys.argv[1] == "--apk":
+        check_apk(Path(sys.argv[2]))
+        print("Provider APK all-member known-marker/key-shape check passed.")
     elif len(sys.argv) == 3:
         for argument in sys.argv[1:]:
             check_file(Path(argument))
         print("Provider APK known-marker/key-shape check passed for DEX and native library.")
     else:
-        raise SystemExit("Usage: check-provider-apk-payload.py CLASSES_DEX NATIVE_SO | --self-test")
+        raise SystemExit("Usage: check-provider-apk-payload.py CLASSES_DEX NATIVE_SO | --apk UNSIGNED_APK | --self-test")
