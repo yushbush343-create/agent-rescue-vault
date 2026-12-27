@@ -16,7 +16,7 @@ zeroize = { version = "=1.9.2", optional = true }
 [features]
 authenticated-git = ["rescue-core/authenticated-git", "dep:zeroize"]
 relay-catalog-client = ["rescue-core/relay-https-client"]
-relay-pairing-client = ["relay-catalog-client", "rescue-core/relay-pairing-client"]
+relay-pairing-client = ["relay-catalog-client", "rescue-core/relay-pairing-client", "dep:zeroize"]
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6", features = ["native-activity"] }

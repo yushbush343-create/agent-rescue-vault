@@ -92,6 +92,12 @@ enum Screen {
     RelayConnectionReview,
     RelayPairingReview,
     #[cfg(feature = "relay-pairing-client")]
+    RelayPairingMetadataSelection,
+    #[cfg(feature = "relay-pairing-client")]
+    RelayPairingFingerprint,
+    #[cfg(feature = "relay-pairing-client")]
+    RelayPairingCode,
+    #[cfg(feature = "relay-pairing-client")]
     RelayPairingObservation,
     #[cfg(feature = "relay-pairing-client")]
     RelayPairedCatalogReview,
@@ -255,6 +261,10 @@ enum Command {
     OpenRelayPairingReview,
     CloseRelayPairingReview,
     #[cfg(feature = "relay-pairing-client")]
+    BeginPairingMetadataSelection,
+    #[cfg(feature = "relay-pairing-client")]
+    CancelPairingProvisioning,
+    #[cfg(feature = "relay-pairing-client")]
     ConfirmRelayPairing(String),
     #[cfg(feature = "relay-pairing-client")]
     RefreshRelayPairing,
@@ -319,6 +329,14 @@ enum Widget {
         oid: String,
         purpose: i32,
         note: Option<(String, String)>,
+    },
+    #[cfg(feature = "relay-pairing-client")]
+    PairingFingerprintField {
+        request_id: i64,
+    },
+    #[cfg(feature = "relay-pairing-client")]
+    PairingCodeField {
+        request_id: i64,
     },
     SecondaryButton(String, Command),
     FocusRow(String, String, String),
@@ -1511,6 +1529,32 @@ struct RelayPairingReviewState {
     review: Option<rescue_core::relay_https_client::RelayPairingReview>,
 }
 #[cfg(feature = "relay-pairing-client")]
+enum PairingProvisionState {
+    Metadata {
+        request: i64,
+        deadline: std::time::Instant,
+    },
+    Fingerprint {
+        request: i64,
+        metadata: zeroize::Zeroizing<Vec<u8>>,
+        deadline: std::time::Instant,
+    },
+    Code {
+        request: i64,
+        staging: Box<rescue_core::relay_https_client::NativePairingStaging>,
+    },
+}
+#[cfg(feature = "relay-pairing-client")]
+impl PairingProvisionState {
+    fn request(&self) -> i64 {
+        match self {
+            Self::Metadata { request, .. }
+            | Self::Fingerprint { request, .. }
+            | Self::Code { request, .. } => *request,
+        }
+    }
+}
+#[cfg(feature = "relay-pairing-client")]
 struct RelayPairingObservationState {
     cancellation: rescue_core::relay_https_client::RelayCatalogCancellation,
     receiver: std::sync::mpsc::Receiver<
@@ -1602,6 +1646,9 @@ struct Controller {
     relay_rehearsal: Option<RelayScopeRehearsal>,
     relay_connection_review: Option<RelayConnectionReviewState>,
     relay_pairing_review: Option<RelayPairingReviewState>,
+    #[cfg(feature = "relay-pairing-client")]
+    pairing_provision: Option<PairingProvisionState>,
+
     #[cfg(feature = "relay-pairing-client")]
     relay_pairing_observation: Option<RelayPairingObservationState>,
     #[cfg(feature = "relay-pairing-client")]
@@ -1753,6 +1800,9 @@ impl Controller {
             relay_rehearsal: None,
             relay_connection_review: None,
             relay_pairing_review: None,
+            #[cfg(feature = "relay-pairing-client")]
+            pairing_provision: None,
+
             #[cfg(feature = "relay-pairing-client")]
             relay_pairing_observation: None,
             #[cfg(feature = "relay-pairing-client")]
@@ -1986,6 +2036,11 @@ impl Controller {
             Screen::RelayConnectionReview => Command::CloseRelayConnectionReview,
             Screen::RelayPairingReview => Command::CloseRelayPairingReview,
             #[cfg(feature = "relay-pairing-client")]
+            Screen::RelayPairingMetadataSelection
+            | Screen::RelayPairingFingerprint
+            | Screen::RelayPairingCode => Command::CancelPairingProvisioning,
+
+            #[cfg(feature = "relay-pairing-client")]
             Screen::RelayPairingObservation | Screen::RelayPairedCatalogReview => {
                 Command::DiscardPairingLease
             }
@@ -2046,12 +2101,24 @@ impl Controller {
         #[cfg(feature = "relay-pairing-client")]
         let pairing_screen = matches!(
             screen,
-            Screen::RelayPairingObservation | Screen::RelayPairedCatalogReview
+            Screen::RelayPairingObservation
+                | Screen::RelayPairedCatalogReview
+                | Screen::RelayPairingMetadataSelection
+                | Screen::RelayPairingFingerprint
+                | Screen::RelayPairingCode
         );
         #[cfg(not(feature = "relay-pairing-client"))]
         let pairing_screen = false;
         #[cfg(feature = "relay-pairing-client")]
         {
+            if !matches!(
+                screen,
+                Screen::RelayPairingMetadataSelection
+                    | Screen::RelayPairingFingerprint
+                    | Screen::RelayPairingCode
+            ) {
+                self.pairing_provision = None;
+            }
             if screen != Screen::RelayPairingObservation {
                 self.relay_pairing_observation = None;
             }
@@ -3483,51 +3550,163 @@ impl Controller {
             && self.build_relay_preview().is_ok()
             && self.ui.project.is_some()
     }
-    // Host-only provisioning seam. Production has no independently trusted
-    // operator channel or Android secret entry; untrusted imported metadata
-    // cannot populate this controller. A future platform provisioner must
-    // reproduce the same scope checks and use opaque code ownership.
-    #[cfg(all(test, feature = "relay-pairing-client", not(target_os = "android")))]
-    fn review_host_enrollment(
-        &mut self,
-        metadata: &[u8],
-        independently_verified_digest: &str,
-        independently_verified_project: &str,
-        request_id: &str,
-        code: rescue_core::relay_pairing_protocol::PairingCode,
-    ) -> rescue_core::Result<()> {
-        use rescue_core::relay_https_client::RelayEnrollmentMetadata;
-        if self.screen != Screen::RelayPairingReview
-            || !self.pairing_scope_current()
-            || self.project()?.id() != independently_verified_project
-        {
-            self.close_profile_edit();
-            return Err(rescue_core::RescueError::Invalid(
-                "enrollment outside current workspace",
-            ));
+    #[cfg(feature = "relay-pairing-client")]
+    fn pairing_metadata_request(&self) -> Option<i64> {
+        match (&self.pairing_provision, self.screen) {
+            (
+                Some(PairingProvisionState::Metadata { request, .. }),
+                Screen::RelayPairingMetadataSelection,
+            ) => Some(*request),
+            _ => None,
         }
-        // Old ephemeral review is discarded before accepting new metadata.
-        let state = self
-            .relay_pairing_review
-            .as_mut()
-            .ok_or(rescue_core::RescueError::Invalid("pairing review closed"))?;
-        state.review = None;
-        let review = RelayEnrollmentMetadata::parse(metadata)
-            .and_then(|m| m.into_config())
-            .and_then(|c| {
-                c.review(
-                    independently_verified_digest,
-                    independently_verified_project,
-                )
-            })
-            .and_then(|c| c.prepare_pairing(request_id, code, std::time::Duration::from_secs(60)))
-            .map_err(|_| {
-                rescue_core::RescueError::Invalid("enrollment not independently verified")
-            })?;
-        state.review = Some(review);
-        Ok(())
     }
-
+    #[cfg(feature = "relay-pairing-client")]
+    fn pairing_fingerprint_request(&self) -> Option<i64> {
+        match (&self.pairing_provision, self.screen) {
+            (
+                Some(PairingProvisionState::Fingerprint { request, .. }),
+                Screen::RelayPairingFingerprint,
+            ) => Some(*request),
+            _ => None,
+        }
+    }
+    #[cfg(feature = "relay-pairing-client")]
+    fn pairing_code_request(&self) -> Option<i64> {
+        match (&self.pairing_provision, self.screen) {
+            (Some(PairingProvisionState::Code { request, .. }), Screen::RelayPairingCode) => {
+                Some(*request)
+            }
+            _ => None,
+        }
+    }
+    #[cfg(feature = "relay-pairing-client")]
+    fn cancel_pairing_provisioning(&mut self) -> bool {
+        if matches!(
+            self.screen,
+            Screen::RelayPairingMetadataSelection
+                | Screen::RelayPairingFingerprint
+                | Screen::RelayPairingCode
+        ) {
+            self.close_profile_edit();
+            true
+        } else {
+            false
+        }
+    }
+    #[cfg(feature = "relay-pairing-client")]
+    fn pairing_provision_failed(&mut self, request: i64) {
+        if self
+            .pairing_provision
+            .as_ref()
+            .is_some_and(|s| s.request() == request)
+        {
+            self.cancel_pairing_provisioning();
+            self.error = "Enrollment invalid, expired or unavailable. Begin a fresh review.".into();
+        }
+    }
+    #[cfg(feature = "relay-pairing-client")]
+    fn finish_pairing_metadata_selection(&mut self, request: i64, bytes: &[u8], status: i32) {
+        use rescue_core::relay_https_client::RelayEnrollmentMetadata;
+        if self.pairing_metadata_request() != Some(request) {
+            return;
+        }
+        if status == 0 {
+            self.cancel_pairing_provisioning();
+            return;
+        }
+        if status != 1
+            || !self.pairing_scope_current()
+            || !matches!(self.pairing_provision.as_ref(), Some(PairingProvisionState::Metadata {deadline,..}) if std::time::Instant::now() < *deadline)
+            || RelayEnrollmentMetadata::parse(bytes).is_err()
+        {
+            self.pairing_provision_failed(request);
+            return;
+        }
+        let Ok(next) = next_public_note_request() else {
+            self.pairing_provision_failed(request);
+            return;
+        };
+        self.pairing_provision = Some(PairingProvisionState::Fingerprint {
+            request: next,
+            metadata: zeroize::Zeroizing::new(bytes.to_vec()),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(120),
+        });
+        self.choose_screen(Screen::RelayPairingFingerprint);
+        self.error.clear();
+    }
+    #[cfg(feature = "relay-pairing-client")]
+    fn submit_pairing_fingerprint(&mut self, request: i64, digest: &str) {
+        use rescue_core::relay_https_client::NativePairingStaging;
+        if self.pairing_fingerprint_request() != Some(request) {
+            return;
+        }
+        if !self.pairing_scope_current()
+            || !matches!(self.pairing_provision.as_ref(), Some(PairingProvisionState::Fingerprint {deadline,..}) if std::time::Instant::now() < *deadline)
+        {
+            self.pairing_provision_failed(request);
+            return;
+        }
+        let Some(PairingProvisionState::Fingerprint { metadata, .. }) =
+            self.pairing_provision.take()
+        else {
+            return;
+        };
+        let staged = self.project().ok().and_then(|p| {
+            NativePairingStaging::review(
+                &metadata,
+                digest,
+                p.id(),
+                std::time::Duration::from_secs(120),
+            )
+            .ok()
+        });
+        let (Some(staging), Ok(next)) = (staged, next_public_note_request()) else {
+            self.cancel_pairing_provisioning();
+            self.error = "Independent fingerprint or current project did not match. Begin a fresh enrollment.".into();
+            return;
+        };
+        self.pairing_provision = Some(PairingProvisionState::Code {
+            request: next,
+            staging: Box::new(staging),
+        });
+        self.choose_screen(Screen::RelayPairingCode);
+        self.error.clear();
+    }
+    #[cfg(feature = "relay-pairing-client")]
+    fn submit_pairing_code(
+        &mut self,
+        request: i64,
+        code: rescue_core::relay_pairing_protocol::PairingCode,
+    ) {
+        if self.pairing_code_request() != Some(request) {
+            return;
+        }
+        if !self.pairing_scope_current() {
+            self.pairing_provision_failed(request);
+            return;
+        }
+        let Some(PairingProvisionState::Code { staging, .. }) = self.pairing_provision.take()
+        else {
+            return;
+        };
+        let digest = staging.digest().to_owned();
+        let review = self
+            .project()
+            .ok()
+            .and_then(|p| staging.prepare_pairing(&digest, p.id(), code).ok());
+        let Some(review) = review else {
+            self.cancel_pairing_provisioning();
+            self.error =
+                "Pairing code or enrollment review invalid or expired. Begin a fresh enrollment."
+                    .into();
+            return;
+        };
+        self.relay_pairing_review = Some(RelayPairingReviewState {
+            review: Some(review),
+        });
+        self.choose_screen(Screen::RelayPairingReview);
+        self.error.clear();
+    }
     fn apply(&mut self, cmd: Command) -> rescue_core::Result<()> {
         match cmd {
             Command::OpenContext => {
@@ -6164,7 +6343,11 @@ impl Controller {
                 #[cfg(feature = "relay-pairing-client")]
                 if matches!(
                     screen,
-                    Screen::RelayPairingObservation | Screen::RelayPairedCatalogReview
+                    Screen::RelayPairingObservation
+                        | Screen::RelayPairedCatalogReview
+                        | Screen::RelayPairingMetadataSelection
+                        | Screen::RelayPairingFingerprint
+                        | Screen::RelayPairingCode
                 ) {
                     return Err(rescue_core::RescueError::Invalid(
                         "pairing lease requires exact reviewed enrollment",
@@ -6448,6 +6631,28 @@ impl Controller {
                     review: None,
                 });
                 self.choose_screen(Screen::RelayPairingReview);
+            }
+            #[cfg(feature = "relay-pairing-client")]
+            Command::BeginPairingMetadataSelection => {
+                if self.screen != Screen::RelayPairingReview || !self.pairing_scope_current() {
+                    self.close_profile_edit();
+                    return Err(rescue_core::RescueError::Invalid(
+                        "open current workspace pairing review first",
+                    ));
+                }
+                self.pairing_provision = Some(PairingProvisionState::Metadata {
+                    request: next_public_note_request()?,
+                    deadline: std::time::Instant::now() + std::time::Duration::from_secs(120),
+                });
+                self.choose_screen(Screen::RelayPairingMetadataSelection);
+            }
+            #[cfg(feature = "relay-pairing-client")]
+            Command::CancelPairingProvisioning => {
+                if !self.cancel_pairing_provisioning() {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "enrollment review closed",
+                    ));
+                }
             }
             #[cfg(feature = "relay-pairing-client")]
             Command::ConfirmRelayPairing(digest) => {
@@ -7282,6 +7487,13 @@ impl Controller {
             Screen::RelayScopeRehearsal => "Local relay scope rehearsal",
             Screen::RelayConnectionReview => "Review backend connection",
             Screen::RelayPairingReview => "Review backend pairing",
+            #[cfg(feature = "relay-pairing-client")]
+            Screen::RelayPairingMetadataSelection => "Choose backend enrollment metadata",
+            #[cfg(feature = "relay-pairing-client")]
+            Screen::RelayPairingFingerprint => "Verify backend fingerprint",
+            #[cfg(feature = "relay-pairing-client")]
+            Screen::RelayPairingCode => "Enter one-time pairing code",
+
             #[cfg(feature = "relay-pairing-client")]
             Screen::RelayPairingObservation => "Backend pairing observation",
             #[cfg(feature = "relay-pairing-client")]
@@ -10183,19 +10395,78 @@ impl Controller {
                         );
                     } else {
                         p.info("Trusted operator enrollment", "No trusted enrollment metadata is available or current. A numeric socket, verified TLS SAN, exact CA fingerprint and project must be provisioned independently.", "Unavailable");
+                        if self.pairing_scope_current() {
+                            p.button(
+                                "Choose public enrollment metadata",
+                                Command::BeginPairingMetadataSelection,
+                            );
+                        }
                     }
                     #[cfg(not(feature = "relay-pairing-client"))]
                     {
                         let _ = review;
                         p.info("Trusted operator enrollment", "No trusted enrollment metadata is available or current. A numeric socket, verified TLS SAN, exact CA fingerprint and project must be provisioned independently.", "Unavailable");
                     }
-                    p.info("One-time pairing code", "A future verified route will use a dedicated masked field, never a provider key or a saved credential. Code entry is unavailable here.", "Not accepted");
+                    p.info("One-time pairing code", "Code entry is separate and masked, only after independent fingerprint verification. Never enter a provider key here.", "Not displayed");
                     p.info("Catalog discovery only", "No task or note content, paid run, account connection, usage, or provider authority is granted.", "Not granted");
                     p.secondary("No network request or session. Discarding or backgrounding clears this review; a fresh operator enrollment is required.");
                 } else {
                     p.error("Pairing review changed or unavailable; reopen readiness.");
                 }
                 p.button("Discard pairing review", Command::CloseRelayPairingReview);
+            }
+            #[cfg(feature = "relay-pairing-client")]
+            Screen::RelayPairingMetadataSelection => {
+                p.heading("Select public enrollment metadata");
+                p.text("Choose the operator's nonsecret enrollment JSON file. Do not choose a code or token file. No network request is sent.");
+                p.secondary(
+                    "Only bounded metadata is read. No URI, filename, or content is stored.",
+                );
+                p.button("Cancel enrollment", Command::CancelPairingProvisioning);
+            }
+            #[cfg(feature = "relay-pairing-client")]
+            Screen::RelayPairingFingerprint => {
+                p.heading("Independently verify operator fingerprint");
+                p.text("Obtain the endpoint fingerprint directly from your trusted operator using a separate trusted channel, not from the imported file.");
+                p.secondary("Match the current workspace to the operator's intended project. No metadata contents are displayed or sent until independently verified.");
+                if self.pairing_scope_current()
+                    && let Some(PairingProvisionState::Fingerprint {
+                        request, deadline, ..
+                    }) = &self.pairing_provision
+                    && std::time::Instant::now() < *deadline
+                {
+                    if let Some(project) = &self.ui.project {
+                        p.text(format!(
+                            "Current project ID: {}",
+                            safe_context_text(project.id())
+                        ));
+                    }
+                    p.widgets.push(Widget::PairingFingerprintField {
+                        request_id: *request,
+                    });
+                } else {
+                    p.error("Enrollment review expired or scope changed. Cancel and begin fresh.");
+                }
+                p.button("Cancel enrollment", Command::CancelPairingProvisioning);
+            }
+            #[cfg(feature = "relay-pairing-client")]
+            Screen::RelayPairingCode => {
+                p.heading("Enter one-time pairing code");
+                p.secondary("The independent endpoint fingerprint and current project matched. Enter the separately issued one-time code in the masked field. No network request is sent.");
+                if self.pairing_scope_current()
+                    && let Some(PairingProvisionState::Code { request, staging }) =
+                        &self.pairing_provision
+                    && !staging.remaining().is_zero()
+                {
+                    // Do not show imported endpoint strings before the code
+                    // echo guard has validated every metadata field against it.
+                    p.widgets.push(Widget::PairingCodeField {
+                        request_id: *request,
+                    });
+                } else {
+                    p.error("Enrollment review expired or scope changed. Cancel and begin fresh.");
+                }
+                p.button("Cancel enrollment", Command::CancelPairingProvisioning);
             }
             #[cfg(feature = "relay-pairing-client")]
             Screen::RelayPairingObservation => {
@@ -14125,6 +14396,98 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "relay-pairing-client")]
+    #[test]
+    fn production_pairing_provisioning_requires_independent_fingerprint_and_opaque_code() {
+        use rescue_core::{
+            relay_https_client::{RelayEndpointReview, RelayEnrollmentMetadata},
+            relay_pairing_protocol::PairingCode,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Provision fixture");
+        let project = c.project().unwrap().id().to_owned();
+        let baseline = c.store().unwrap().load(&project).unwrap();
+        command(&mut c, Command::Screen(Screen::Settings), "");
+        command(&mut c, Command::OpenProviderReadiness, "");
+        command(&mut c, Command::OpenBackendRelayReadiness, "");
+        command(&mut c, Command::OpenRelayPairingReview, "");
+        let ca = include_bytes!("../../../rescue-relay/tests/fixtures/tls/fixture-ca.der");
+        let addr = "127.0.0.1:9443".parse().unwrap();
+        let metadata = RelayEnrollmentMetadata::new(addr, "127.0.0.1", ca, &project)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let fingerprint = RelayEndpointReview::prepare(addr, "127.0.0.1", ca)
+            .unwrap()
+            .digest()
+            .to_owned();
+        command(&mut c, Command::BeginPairingMetadataSelection, "");
+        let pick = c.pairing_metadata_request().unwrap();
+        c.finish_pairing_metadata_selection(pick + 1, &metadata, 1);
+        assert_eq!(c.pairing_metadata_request(), Some(pick));
+        c.finish_pairing_metadata_selection(pick, &metadata, 1);
+        let finger = c.pairing_fingerprint_request().unwrap();
+        assert_ne!(pick, finger);
+        assert!(c.presentation().widgets.iter().any(
+            |w| matches!(w,Widget::PairingFingerprintField{request_id} if *request_id==finger)
+        ));
+        c.submit_pairing_fingerprint(finger + 1, &fingerprint);
+        assert_eq!(c.pairing_fingerprint_request(), Some(finger));
+        c.submit_pairing_fingerprint(finger, &fingerprint);
+        let code = c.pairing_code_request().unwrap();
+        assert_ne!(finger, code);
+        assert!(
+            c.presentation()
+                .widgets
+                .iter()
+                .any(|w| matches!(w,Widget::PairingCodeField{request_id} if *request_id==code))
+        );
+        c.submit_pairing_code(code, PairingCode::from_transfer("f".repeat(32)).unwrap());
+        assert_eq!(c.screen, Screen::RelayPairingReview);
+        let rendered = format!("{:?}", c.presentation().widgets);
+        assert!(
+            rendered.contains("Authorize one pairing request")
+                && !rendered.contains(&"f".repeat(32))
+        );
+        assert!(c.relay_pairing_observation.is_none());
+        assert!(c.pairing_code_request().is_none());
+        assert!(c.back());
+        assert_eq!(c.store().unwrap().load(&project).unwrap(), baseline);
+        command(&mut c, Command::OpenBackendRelayReadiness, "");
+        command(&mut c, Command::OpenRelayPairingReview, "");
+        command(&mut c, Command::BeginPairingMetadataSelection, "");
+        let new_pick = c.pairing_metadata_request().unwrap();
+        assert_ne!(new_pick, pick);
+        c.finish_pairing_metadata_selection(pick, &metadata, 1); // stale callback
+        assert_eq!(c.pairing_metadata_request(), Some(new_pick));
+        c.finish_pairing_metadata_selection(new_pick, &metadata, 1);
+        let fresh_fingerprint = c.pairing_fingerprint_request().unwrap();
+        c.submit_pairing_fingerprint(fresh_fingerprint, &fingerprint);
+        let fresh_code = c.pairing_code_request().unwrap();
+        assert!(c.cancel_pairing_provisioning()); // native lifecycle helper
+        c.submit_pairing_code(
+            fresh_code,
+            PairingCode::from_transfer("f".repeat(32)).unwrap(),
+        );
+        assert!(
+            c.pairing_provision.is_none()
+                && c.relay_pairing_review.is_none()
+                && c.relay_pairing_observation.is_none()
+        );
+        command(&mut c, Command::OpenBackendRelayReadiness, "");
+        command(&mut c, Command::OpenRelayPairingReview, "");
+        command(&mut c, Command::BeginPairingMetadataSelection, "");
+        let pick = c.pairing_metadata_request().unwrap();
+        c.store()
+            .unwrap()
+            .save(&baseline, Some(baseline.revision()))
+            .unwrap();
+        c.finish_pairing_metadata_selection(pick, &metadata, 1);
+        assert!(c.pairing_provision.is_none() && !c.error.is_empty());
+    }
+
     #[cfg(all(
         feature = "relay-pairing-client",
         any(target_os = "linux", target_os = "macos")
@@ -14172,35 +14535,34 @@ mod tests {
                 .unwrap();
         // Trusted operator supplied fingerprint separately from untrusted metadata.
         let digest = operator.endpoint_digest().to_owned();
-        let request = "1234567890abcdef1234567890abcdef";
-        assert!(
-            c.review_host_enrollment(
-                &metadata,
-                "wrong",
-                &project,
-                request,
-                PairingCode::from_transfer("f".repeat(32)).unwrap()
-            )
-            .is_err()
-        );
-        assert!(c.relay_pairing_review.as_ref().unwrap().review.is_none());
+        command(&mut c, Command::BeginPairingMetadataSelection, "");
+        let pick = c.pairing_metadata_request().unwrap();
+        c.finish_pairing_metadata_selection(pick, &metadata, 1);
+        let fingerprint_request = c.pairing_fingerprint_request().unwrap();
+        c.submit_pairing_fingerprint(fingerprint_request, "wrong");
+        assert!(!c.error.is_empty() && c.pairing_provision.is_none());
         assert!(operator.enrollment_history().unwrap().is_empty());
+        command(&mut c, Command::OpenBackendRelayReadiness, "");
+        command(&mut c, Command::OpenRelayPairingReview, "");
+        command(&mut c, Command::BeginPairingMetadataSelection, "");
+        let pick = c.pairing_metadata_request().unwrap();
+        c.finish_pairing_metadata_selection(pick, &metadata, 1);
+        let fingerprint_request = c.pairing_fingerprint_request().unwrap();
+        c.submit_pairing_fingerprint(fingerprint_request, &digest);
+        let code_request = c.pairing_code_request().unwrap();
         let issued = operator
             .issue_pairing(&project, &digest, Duration::from_secs(60))
             .unwrap();
         let (code, _cancel) = issued.into_parts();
-        // Test fixture can inspect a synthetic operator code only to prove
-        // no UI/file echo; the controller consumes opaque ownership.
+        // Test-only operator code transfer to prove no UI/file echo, then
+        // production controller consumes opaque code ownership.
         let transfer = code.into_transfer();
         let secret = transfer.as_str();
-        c.review_host_enrollment(
-            &metadata,
-            &digest,
-            &project,
-            request,
+        c.submit_pairing_code(
+            code_request,
             PairingCode::from_transfer(secret.to_owned()).unwrap(),
-        )
-        .unwrap();
+        );
+        assert_eq!(c.screen, Screen::RelayPairingReview);
         let approval = c
             .relay_pairing_review
             .as_ref()
@@ -14740,12 +15102,18 @@ mod tests {
                 && rendered.contains("masked")
                 && rendered.contains("Catalog discovery only")
         );
-        assert!(view.widgets.iter().all(|w| matches!(
-            w,
-            Widget::Text(..)
-                | Widget::InfoRow(..)
-                | Widget::Button(_, Command::CloseRelayPairingReview)
-        )));
+        assert!(view.widgets.iter().all(|w| {
+            #[cfg(feature = "relay-pairing-client")]
+            if matches!(w, Widget::Button(_, Command::BeginPairingMetadataSelection)) {
+                return true;
+            }
+            matches!(
+                w,
+                Widget::Text(..)
+                    | Widget::InfoRow(..)
+                    | Widget::Button(_, Command::CloseRelayPairingReview)
+            )
+        }));
         c.execute(
             Command::CloseRelayPairingReview,
             "synthetic-secret-canary".into(),
@@ -16724,6 +17092,8 @@ mod tests {
                     Widget::Check(t,cmd,selected)=>{assert!(matches!(cmd,Command::ToggleDependency(_) | Command::SelectContextNote(_) | Command::ToggleSyncPlanCopy(_)));writeln!(out,"<div class=row><strong>{}</strong><small>{}</small></div>",escape(&t),if selected{"Checked"}else{"Unchecked"})},
                     #[cfg(feature="authenticated-git")]
                     Widget::CredentialFields{..}=>writeln!(out,"<div class=row>Dedicated masked credential fields (not populated)</div>"),
+                    #[cfg(feature="relay-pairing-client")]
+                    Widget::PairingFingerprintField{..}|Widget::PairingCodeField{..}=>writeln!(out,"<div class=row>Dedicated masked pairing field (not populated)</div>"),
                     Widget::ContextInput(label,value)=>writeln!(out,"<label>{}<textarea readonly>{}</textarea></label>",escape(&label),escape(&value)),
                     Widget::Progress(v)=>writeln!(out,"<div class=row><strong>Reported progress</strong><small>{}</small></div>",v.map(|n|format!("{n}%")).unwrap_or("Not reported".into())),
                     Widget::Toolbar(t,_) => { assert_eq!(t,"Settings"); Ok(()) },
@@ -17828,6 +18198,10 @@ mod tests {
                 }
                 #[cfg(feature = "authenticated-git")]
                 Widget::CredentialFields { .. } => panic!("unexpected credential fields"),
+                #[cfg(feature = "relay-pairing-client")]
+                Widget::PairingFingerprintField { .. } | Widget::PairingCodeField { .. } => {
+                    panic!("unexpected pairing field")
+                }
                 Widget::Button(label, cmd) => {
                     assert!(!label.is_empty());
                     assert!(matches!(
