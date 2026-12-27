@@ -285,6 +285,16 @@ impl RelaySessionRegistry {
         scope: RelayScope,
         ttl: Duration,
     ) -> Result<RelayBearer, RelaySessionError> {
+        self.issue_with_deadline(project_id, scope, ttl, None)
+            .map(|(bearer, _)| bearer)
+    }
+    fn issue_with_deadline(
+        &self,
+        project_id: &str,
+        scope: RelayScope,
+        ttl: Duration,
+        deadline: Option<Instant>,
+    ) -> Result<(RelayBearer, Instant), RelaySessionError> {
         validate_id(project_id)?;
         if ttl.is_zero() || ttl > MAX_RELAY_SESSION_TTL {
             return Err(RelaySessionError::InvalidScope);
@@ -294,6 +304,9 @@ impl RelaySessionRegistry {
             .lock()
             .map_err(|_| RelaySessionError::Unavailable)?;
         let now = (self.clock)();
+        if deadline.is_some_and(|deadline| now >= deadline) {
+            return Err(RelaySessionError::SessionUnavailable);
+        }
         sessions.retain(|_, session| now < session.expires);
         if self.contains_live_bearer_locked(&sessions, project_id, now) {
             return Err(RelaySessionError::InvalidScope);
@@ -301,14 +314,20 @@ impl RelaySessionRegistry {
         if sessions.len() >= MAX_RELAY_SESSIONS {
             return Err(RelaySessionError::Capacity);
         }
-        let expires = now
-            .checked_add(ttl)
-            .ok_or(RelaySessionError::InvalidScope)?;
         let mut bytes = Zeroizing::new([0; 32]);
         getrandom::fill(bytes.as_mut()).map_err(|_| RelaySessionError::Unavailable)?;
         if bytes.iter().all(|b| *b == 0) {
             return Err(RelaySessionError::Unavailable);
         }
+        // Entropy acquisition and mutex wait must not mint beyond the
+        // original one-time pairing code deadline. Check just before insert.
+        let now = (self.clock)();
+        if deadline.is_some_and(|deadline| now >= deadline) {
+            return Err(RelaySessionError::SessionUnavailable);
+        }
+        let expires = now
+            .checked_add(ttl)
+            .ok_or(RelaySessionError::InvalidScope)?;
         let bearer = RelayBearer(bytes);
         let key = self.hash(&bearer);
         if sessions.contains_key(&key) {
@@ -323,7 +342,7 @@ impl RelaySessionRegistry {
                 requests: HashMap::new(),
             },
         );
-        Ok(bearer)
+        Ok((bearer, expires))
     }
     fn with_session<T>(
         &self,
@@ -542,20 +561,34 @@ impl RelaySessionRegistry {
             })
         })
     }
-    /// Pairing-only issuance retains an independent opaque revocation
-    /// handle. The caller chooses no scope other than CatalogRead.
+    /// Pairing-only issuance, with exact original one-time code deadline
+    /// verified while holding the session mutex immediately before mint.
     #[cfg(feature = "relay-pairing")]
-    pub(crate) fn issue_paired_catalog(
+    pub(crate) fn issue_paired_catalog_before(
         &self,
         project_id: &str,
         ttl: Duration,
-    ) -> Result<(RelayBearer, RelaySessionRevocationHandle), RelaySessionError> {
-        let bearer = self.issue(project_id, RelayScope::CatalogRead, ttl)?;
+        deadline: Instant,
+    ) -> Result<(RelayBearer, RelaySessionRevocationHandle, Instant), RelaySessionError> {
+        let (bearer, expires) =
+            self.issue_with_deadline(project_id, RelayScope::CatalogRead, ttl, Some(deadline))?;
         let handle = RelaySessionRevocationHandle {
             key: self.hash(&bearer),
             project_id: project_id.into(),
         };
-        Ok((bearer, handle))
+        Ok((bearer, handle, expires))
+    }
+    #[cfg(all(test, feature = "relay-pairing"))]
+    fn issue_paired_catalog(
+        &self,
+        project_id: &str,
+        ttl: Duration,
+    ) -> Result<(RelayBearer, RelaySessionRevocationHandle), RelaySessionError> {
+        let deadline = (self.clock)()
+            .checked_add(MAX_RELAY_SESSION_TTL)
+            .ok_or(RelaySessionError::InvalidScope)?;
+        self.issue_paired_catalog_before(project_id, ttl, deadline)
+            .map(|(bearer, handle, _)| (bearer, handle))
     }
     /// Exact same issuing registry and project/scope, no bearer needed.
     /// Revocation wins only against future consumption; it cannot undo an
@@ -644,6 +677,29 @@ fn reserve_request(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "relay-pairing")]
+    #[test]
+    fn paired_mint_deadline_checked_after_session_mutex_wait() {
+        let clock = std::sync::Arc::new(Mutex::new(Instant::now()));
+        let c = clock.clone();
+        let registry = RelaySessionRegistry::with_clock(move || *c.lock().unwrap()).unwrap();
+        let deadline = *clock.lock().unwrap() + Duration::from_secs(1);
+        let held = registry.sessions.lock().unwrap();
+        std::thread::scope(|scope| {
+            let (started, wait) = std::sync::mpsc::channel();
+            let r = &registry;
+            let job = scope.spawn(move || {
+                started.send(()).unwrap();
+                r.issue_paired_catalog_before("project", Duration::from_secs(60), deadline)
+                    .is_err()
+            });
+            wait.recv().unwrap();
+            *clock.lock().unwrap() = deadline;
+            drop(held);
+            assert!(job.join().unwrap());
+        });
+        assert!(registry.sessions.lock().unwrap().is_empty());
+    }
     #[cfg(feature = "relay-pairing")]
     #[test]
     fn paired_revocation_exact_registry_expiry_and_consume_race() {

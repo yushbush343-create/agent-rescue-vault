@@ -68,10 +68,16 @@ pub struct PairingSessionRevocation {
 pub struct PairingRedemption {
     bearer: RelayBearer,
     revocation: PairingSessionRevocation,
+    expires: Instant,
 }
 impl PairingRedemption {
+    /// Conservative whole seconds remaining at observation, not a fresh
+    /// lease. Zero means do not deliver a response; revoke the handle.
     pub fn ttl_seconds(&self) -> u32 {
-        PAIRING_SESSION_TTL.as_secs() as u32
+        self.expires
+            .saturating_duration_since(Instant::now())
+            .as_secs()
+            .min(PAIRING_SESSION_TTL.as_secs()) as u32
     }
     /// Trusted delivery must retain the independent handle for revocation
     /// on response failure or later operator cancellation.
@@ -135,6 +141,14 @@ impl RelayPairingRegistry {
             }),
             clock: Box::new(clock),
         })
+    }
+    #[cfg(test)]
+    pub(crate) fn with_test_clock(
+        backend_digest: &str,
+        sessions: Arc<RelaySessionRegistry>,
+        clock: impl Fn() -> Instant + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Self::with_clock(backend_digest, sessions, clock)
     }
     fn tag_bytes(&self, code: &[u8]) -> Tag {
         let mut h = blake3::Hasher::new_keyed(&self.key);
@@ -287,6 +301,17 @@ impl RelayPairingRegistry {
         {
             return Err(PairingRegistryError::Denied);
         }
+        // Reject currently live relay bearer echoes before producing a
+        // journal-eligible claim. No raw bearer leaves the session registry.
+        for field in [&project, &request_id, &reviewed_backend] {
+            if self
+                .sessions
+                .contains_live_bearer(field)
+                .map_err(|_| PairingRegistryError::Unavailable)?
+            {
+                return Err(PairingRegistryError::Denied);
+            }
+        }
         let pending = state
             .pending
             .get_mut(&tag)
@@ -319,9 +344,9 @@ impl RelayPairingRegistry {
         if claim.registry_binding != self.registry_binding() || (self.clock)() >= claim.expires {
             return Err(PairingRegistryError::Denied);
         }
-        let (bearer, handle) = self
+        let (bearer, handle, expires) = self
             .sessions
-            .issue_paired_catalog(&claim.project_id, PAIRING_SESSION_TTL)
+            .issue_paired_catalog_before(&claim.project_id, PAIRING_SESSION_TTL, claim.expires)
             .map_err(|_| PairingRegistryError::Unavailable)?;
         // No encoded bearer is exposed to pairing registry. Check presented
         // and currently live pairing code tags before delivering it.
@@ -335,13 +360,17 @@ impl RelayPairingRegistry {
             }
             Err(_) => true,
         };
-        if collision || (self.clock)() >= claim.expires {
+        if collision
+            || (self.clock)() >= claim.expires
+            || expires.saturating_duration_since(Instant::now()).as_secs() == 0
+        {
             let _ = self.sessions.revoke_paired_catalog(handle);
             return Err(PairingRegistryError::Denied);
         }
         Ok(PairingRedemption {
             bearer,
             revocation: PairingSessionRevocation { handle },
+            expires,
         })
     }
 }
@@ -383,14 +412,32 @@ mod redemption_tests {
         .unwrap()
     }
     #[test]
+    fn redemption_ttl_is_remaining_floor_not_renewed() {
+        let sessions = Arc::new(RelaySessionRegistry::new().unwrap());
+        let registry = RelayPairingRegistry::new(&backend(), sessions).unwrap();
+        let (code, _) = registry
+            .issue("project", &backend(), MAX_PAIRING_TTL)
+            .unwrap()
+            .into_parts();
+        let t = code.into_transfer();
+        let mut redemption = registry
+            .redeem(request(t.as_str(), "project", &backend(), 1))
+            .unwrap();
+        assert!((1..=120).contains(&redemption.ttl_seconds()));
+        redemption.expires = Instant::now() + Duration::from_millis(500);
+        assert_eq!(redemption.ttl_seconds(), 0);
+        registry.discard_redemption(redemption).unwrap();
+    }
+    #[test]
     fn valid_claim_is_spent_and_cannot_mint_in_other_registry_or_after_expiry() {
         let sessions = Arc::new(RelaySessionRegistry::new().unwrap());
         let clock = Arc::new(Mutex::new(Instant::now()));
         let c = clock.clone();
-        let registry = RelayPairingRegistry::with_clock(&backend(), sessions.clone(), move || {
-            *c.lock().unwrap()
-        })
-        .unwrap();
+        let registry =
+            RelayPairingRegistry::with_test_clock(&backend(), sessions.clone(), move || {
+                *c.lock().unwrap()
+            })
+            .unwrap();
         let foreign = RelayPairingRegistry::new(&backend(), sessions).unwrap();
         let (code, _) = registry
             .issue("project", &backend(), MAX_PAIRING_TTL)
@@ -485,7 +532,7 @@ mod redemption_tests {
         });
         assert_eq!(successes.len(), 1);
         let redemption = successes.into_iter().next().unwrap();
-        assert_eq!(redemption.ttl_seconds(), 120);
+        assert!((1..=120).contains(&redemption.ttl_seconds()));
         let bearer = redemption.into_bearer();
         assert!(
             sessions
@@ -627,6 +674,41 @@ mod redemption_tests {
 #[cfg(test)]
 mod echo_tests {
     use super::*;
+    #[test]
+    fn live_session_bearer_echo_never_creates_claim_or_burns_code() {
+        use crate::relay_session::RelayScope;
+        let sessions = Arc::new(RelaySessionRegistry::new().unwrap());
+        let digest = "a".repeat(64);
+        let registry = RelayPairingRegistry::new(&digest, sessions.clone()).unwrap();
+        let issued = sessions
+            .issue("other", RelayScope::CatalogRead, Duration::from_secs(60))
+            .unwrap();
+        let header = issued.into_header();
+        let raw = header.as_str().strip_prefix("Bearer ").unwrap();
+        let (code, _) = registry
+            .issue("project", &digest, MAX_PAIRING_TTL)
+            .unwrap()
+            .into_parts();
+        let t = code.into_transfer();
+        for i in 1..=3 {
+            let req = PairingRequest::new(
+                "project",
+                &format!("{i:032x}"),
+                raw,
+                PairingCode::from_transfer(t.as_str().to_owned()).unwrap(),
+            )
+            .unwrap();
+            assert!(registry.claim_redemption(req).is_err());
+        }
+        let valid = PairingRequest::new(
+            "project",
+            &"4".repeat(32),
+            &digest,
+            PairingCode::from_transfer(t.as_str().to_owned()).unwrap(),
+        )
+        .unwrap();
+        assert!(registry.redeem(valid).is_ok());
+    }
     #[test]
     fn live_other_code_metadata_echo_is_denied_without_consuming_valid_code() {
         let sessions = Arc::new(RelaySessionRegistry::new().unwrap());
