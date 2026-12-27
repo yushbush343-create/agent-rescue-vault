@@ -24,6 +24,8 @@ enum Screen {
     AuthNoteReview,
     #[cfg_attr(not(feature = "authenticated-git"), allow(dead_code))]
     AuthNoteReviewed,
+    AuthNoteKeepReview,
+    AuthNoteKept,
     Notes,
     GitSnapshot,
     RemoteRefs,
@@ -97,6 +99,12 @@ enum Command {
     SelectAuthenticatedNote(usize),
     #[cfg(feature = "authenticated-git")]
     ConfirmAuthenticatedNote,
+    #[cfg(feature = "authenticated-git")]
+    PrepareAuthenticatedNoteKeep,
+    #[cfg(feature = "authenticated-git")]
+    ConfirmAuthenticatedNoteKeep,
+    #[cfg(feature = "authenticated-git")]
+    OpenKeptAuthenticatedNote,
     SearchNotes,
     ProjectNotes,
     AllNotes,
@@ -863,6 +871,7 @@ struct SyncReadinessFacts {
     provider_relative: usize,
     local_git: usize,
     public_git: usize,
+    authenticated_git: usize,
 }
 impl SyncReadinessFacts {
     fn from_notes(
@@ -888,6 +897,8 @@ impl SyncReadinessFacts {
                     GitNoteOrigin::LocalSnapshot => facts.local_git += 1,
                     GitNoteOrigin::PublicGitHubShallowFetch => facts.public_git += 1,
                 }
+            } else if note.authenticated_git_source().is_some() {
+                facts.authenticated_git += 1;
             } else {
                 facts.manual_copies += 1;
             }
@@ -942,6 +953,20 @@ impl AuthNotePick {
         target.is_some_and(|(owner, repo)| owner == &self.owner && repo == &self.repo)
             && branch.is_some_and(|(name, tip)| name == &self.branch && tip == &self.commit)
     }
+    fn matches_import(
+        &self,
+        review: &rescue_core::memory_library::AuthenticatedGitImportReview,
+    ) -> bool {
+        let source = review.source();
+        source.owner() == self.owner
+            && source.repo() == self.repo
+            && source.branch() == self.branch
+            && source.commit_id() == self.commit
+            && source.path() == self.path
+            && source.blob_id() == self.blob
+            && source.root_tree_id() == self.root_tree
+            && review.byte_count() == self.byte_count
+    }
     fn matches_review(
         &self,
         review: &rescue_core::git_authenticated_transport::AuthenticatedGitNoteReview,
@@ -956,6 +981,38 @@ impl AuthNotePick {
             && review.byte_count() == self.byte_count
     }
 }
+// Bounded inert display ranges, also used for saved restricted copies
+// in feature-off builds. No transformation of the source body.
+fn bounded_inert_note_ranges(body: &str) -> Option<Vec<std::ops::Range<usize>>> {
+    if body.is_empty() || body.len() > rescue_core::memory_library::MAX_NOTE_BYTES {
+        return None;
+    }
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    let mut emitted = 0;
+    for (offset, ch) in body.char_indices() {
+        let cp = ch as u32;
+        let cost = if context_char_requires_escape(ch) {
+            if cp <= 0xffff {
+                12
+            } else if cp <= 0xfffff {
+                13
+            } else {
+                14
+            }
+        } else {
+            ch.len_utf8()
+        };
+        if offset + ch.len_utf8() - start > 600 || emitted + cost > 1200 {
+            ranges.push(start..offset);
+            start = offset;
+            emitted = 0;
+        }
+        emitted += cost;
+    }
+    ranges.push(start..body.len());
+    Some(ranges)
+}
 #[cfg(feature = "authenticated-git")]
 struct AuthNoteCoverage {
     ranges: Vec<std::ops::Range<usize>>,
@@ -966,33 +1023,7 @@ impl AuthNoteCoverage {
     // Cap both raw and escaped page lengths. Bounds are UTF-8 byte offsets
     // into the immutable source, not an alternate normalized document.
     fn new(body: &str) -> Option<Self> {
-        if body.is_empty() || body.len() > rescue_core::memory_library::MAX_NOTE_BYTES {
-            return None;
-        }
-        let mut ranges = Vec::new();
-        let mut start = 0;
-        let mut emitted = 0;
-        for (offset, ch) in body.char_indices() {
-            let cp = ch as u32;
-            let cost = if context_char_requires_escape(ch) {
-                if cp <= 0xffff {
-                    12
-                } else if cp <= 0xfffff {
-                    13
-                } else {
-                    14
-                }
-            } else {
-                ch.len_utf8()
-            };
-            if offset + ch.len_utf8() - start > 600 || emitted + cost > 1200 {
-                ranges.push(start..offset);
-                start = offset;
-                emitted = 0;
-            }
-            emitted += cost;
-        }
-        ranges.push(start..body.len());
+        let ranges = bounded_inert_note_ranges(body)?;
         let mut viewed = vec![false; ranges.len()];
         viewed[0] = true;
         Some(Self { ranges, viewed })
@@ -1022,6 +1053,11 @@ struct AuthNoteReview {
     review: rescue_core::git_authenticated_transport::AuthenticatedGitNoteReview,
     digest: String,
     coverage: AuthNoteCoverage,
+}
+#[cfg(feature = "authenticated-git")]
+struct AuthNoteKeep {
+    review: rescue_core::memory_library::AuthenticatedGitImportReview,
+    digest: String,
 }
 struct Controller {
     ui: Ui,
@@ -1059,6 +1095,10 @@ struct Controller {
     auth_note_pick: Option<AuthNotePick>,
     #[cfg(feature = "authenticated-git")]
     auth_note_review: Option<AuthNoteReview>,
+    #[cfg(feature = "authenticated-git")]
+    auth_note_keep: Option<AuthNoteKeep>,
+    #[cfg(feature = "authenticated-git")]
+    auth_kept_id: Option<u64>,
     association_readiness: AssociationReadiness,
     association_review: Option<LocalAssociationReview>,
     sync_plan: Option<LocalSyncPlan>,
@@ -1178,6 +1218,10 @@ impl Controller {
             auth_note_pick: None,
             #[cfg(feature = "authenticated-git")]
             auth_note_review: None,
+            #[cfg(feature = "authenticated-git")]
+            auth_note_keep: None,
+            #[cfg(feature = "authenticated-git")]
+            auth_kept_id: None,
             association_readiness: AssociationReadiness::Unknown,
             association_review: None,
             sync_plan: None,
@@ -1268,7 +1312,9 @@ impl Controller {
             | Screen::AuthRefsResult
             | Screen::AuthTreeResult
             | Screen::AuthNoteReview
-            | Screen::AuthNoteReviewed => Command::CancelAuthenticatedRefs,
+            | Screen::AuthNoteReviewed
+            | Screen::AuthNoteKeepReview
+            | Screen::AuthNoteKept => Command::CancelAuthenticatedRefs,
             Screen::ImportPath | Screen::VaultSourcePath => Command::Screen(Screen::Notes),
             Screen::VaultSourceWaiting | Screen::VaultSourceReview => Command::CancelVaultSource,
             Screen::RemoteRefs => {
@@ -1395,6 +1441,8 @@ impl Controller {
                 | Screen::AuthTreeResult
                 | Screen::AuthNoteReview
                 | Screen::AuthNoteReviewed
+                | Screen::AuthNoteKeepReview
+                | Screen::AuthNoteKept
         ) {
             self.auth_target = None;
             self.auth_branch = None;
@@ -1408,6 +1456,8 @@ impl Controller {
                 | Screen::AuthTreeResult
                 | Screen::AuthNoteReview
                 | Screen::AuthNoteReviewed
+                | Screen::AuthNoteKeepReview
+                | Screen::AuthNoteKept
         ) {
             self.auth_notice.clear();
             self.auth_page = 0;
@@ -1426,12 +1476,21 @@ impl Controller {
         {
             if !matches!(
                 screen,
-                Screen::AuthReview | Screen::AuthEntry | Screen::AuthNoteReview
+                Screen::AuthReview
+                    | Screen::AuthEntry
+                    | Screen::AuthNoteReview
+                    | Screen::AuthNoteKeepReview
             ) {
                 self.auth_note_pick = None;
             }
             if screen != Screen::AuthNoteReview {
                 self.auth_note_review = None;
+            }
+            if screen != Screen::AuthNoteKeepReview {
+                self.auth_note_keep = None;
+            }
+            if screen != Screen::AuthNoteKept {
+                self.auth_kept_id = None;
             }
         }
 
@@ -1808,6 +1867,8 @@ impl Controller {
                 | Screen::AuthTreeResult
                 | Screen::AuthNoteReview
                 | Screen::AuthNoteReviewed
+                | Screen::AuthNoteKeepReview
+                | Screen::AuthNoteKept
         ) {
             self.choose_screen(Screen::SyncReadiness);
             true
@@ -2523,14 +2584,24 @@ impl Controller {
                     .ok_or(rescue_core::RescueError::Invalid("note unavailable"))?
                     .id;
                 let lib = self.memory_library();
-                lib.get(id).map_err(|_| {
-                    rescue_core::RescueError::Invalid("source copy no longer available")
-                })?;
+                if lib
+                    .get(id)
+                    .map_err(|_| {
+                        rescue_core::RescueError::Invalid("source copy no longer available")
+                    })?
+                    .authenticated_git_source()
+                    .is_some()
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "restricted credentialed copy is read/remove only",
+                    ));
+                }
+
                 self.compare_candidates = lib
                     .list()
                     .map_err(|_| rescue_core::RescueError::Invalid("note library unavailable"))?
                     .into_iter()
-                    .filter(|n| n.id != id)
+                    .filter(|n| n.id != id && n.authenticated_git_source().is_none())
                     .collect();
                 self.compare_result = None;
                 self.screen = Screen::ComparePicker;
@@ -2581,6 +2652,15 @@ impl Controller {
             Command::OpenRelationships => {
                 if self.screen != Screen::Note {
                     return Err(rescue_core::RescueError::Invalid("open a note first"));
+                }
+                if self
+                    .selected_note
+                    .as_ref()
+                    .is_some_and(|n| n.authenticated_git_source().is_some())
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "restricted credentialed copy is read/remove only",
+                    ));
                 }
                 self.refresh_relationships()?;
                 self.relationship_page = 0;
@@ -2760,7 +2840,7 @@ impl Controller {
                 self.choose_screen(Screen::AuthReview);
             }
             #[cfg(feature = "authenticated-git")]
-            Command::ConfirmAuthenticatedNote => {
+            Command::ConfirmAuthenticatedNote | Command::PrepareAuthenticatedNoteKeep => {
                 if self.screen != Screen::AuthNoteReview {
                     return Err(rescue_core::RescueError::Invalid("note review closed"));
                 }
@@ -2785,6 +2865,30 @@ impl Controller {
                 }
                 let r = self.auth_note_review.take().unwrap();
                 let result = r.review.confirm(&r.digest);
+                if matches!(cmd, Command::PrepareAuthenticatedNoteKeep) {
+                    if let Ok(approved) = result {
+                        match self
+                            .memory_library()
+                            .prepare_authenticated_git_import(approved)
+                        {
+                            Ok(review)
+                                if self
+                                    .auth_note_pick
+                                    .as_ref()
+                                    .is_some_and(|pick| pick.matches_import(&review)) =>
+                            {
+                                let digest = review.digest().to_owned();
+                                self.auth_note_keep = Some(AuthNoteKeep { review, digest });
+                                self.choose_screen(Screen::AuthNoteKeepReview);
+                                return Ok(());
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.choose_screen(Screen::AuthNoteReviewed);
+                    self.auth_notice="Private-copy preparation failed; exact reviewed bytes discarded. Nothing saved.".into();
+                    return Ok(());
+                }
                 self.choose_screen(Screen::AuthNoteReviewed);
                 match result {
                     Ok(approved) => {
@@ -2796,6 +2900,76 @@ impl Controller {
                             "Exact note approval not confirmed; content discarded.".into();
                     }
                 }
+            }
+            #[cfg(feature = "authenticated-git")]
+            Command::ConfirmAuthenticatedNoteKeep => {
+                if self.screen != Screen::AuthNoteKeepReview {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "private-copy consent closed",
+                    ));
+                }
+                let r = self
+                    .auth_note_keep
+                    .take()
+                    .ok_or(rescue_core::RescueError::Invalid(
+                        "keep-copy review unavailable",
+                    ))?;
+                if self.auth_pending.is_some()
+                    || !self.auth_note_pick.as_ref().is_some_and(|pick| {
+                        pick.matches_target(self.auth_target.as_ref(), self.auth_branch.as_ref())
+                            && pick.matches_import(&r.review)
+                    })
+                    || r.digest != r.review.digest()
+                {
+                    self.choose_screen(Screen::SyncReadiness);
+                    return Err(rescue_core::RescueError::Invalid(
+                        "keep-copy scope changed; content discarded",
+                    ));
+                }
+                match self
+                    .memory_library()
+                    .import_approved_authenticated_git_note(r.review, &r.digest)
+                {
+                    Ok((id, created)) => {
+                        self.auth_kept_id = Some(id);
+                        self.choose_screen(Screen::AuthNoteKept);
+                        self.auth_notice = if created {
+                            format!("Restricted private copy #{id} saved on this device.")
+                        } else {
+                            format!(
+                                "Exact restricted private copy #{id} already exists. No duplicate created."
+                            )
+                        };
+                    }
+                    Err(_) => {
+                        self.choose_screen(Screen::AuthNoteReviewed);
+                        self.auth_notice="Private-copy save not confirmed; reviewed artifact discarded. No export, project association or transfer.".into();
+                    }
+                }
+            }
+            #[cfg(feature = "authenticated-git")]
+            Command::OpenKeptAuthenticatedNote => {
+                if self.screen != Screen::AuthNoteKept {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "private-copy result closed",
+                    ));
+                }
+                let id = self
+                    .auth_kept_id
+                    .ok_or(rescue_core::RescueError::Invalid("saved copy unavailable"))?;
+                let note = self.memory_library().get(id)?;
+                if note.authenticated_git_source().is_none() {
+                    self.choose_screen(Screen::SyncReadiness);
+                    return Err(rescue_core::RescueError::Invalid(
+                        "saved restricted source unavailable",
+                    ));
+                }
+                self.project_notes_filter = None;
+                self.notes_query.clear();
+                self.note_page = 0;
+                self.note_stack.clear();
+                self.selected_note = Some(note);
+                self.choose_screen(Screen::Note);
             }
             #[cfg(feature = "authenticated-git")]
             Command::AuthRefsPage(page) => {
@@ -4575,6 +4749,8 @@ impl Controller {
                         | Screen::AuthTreeResult
                         | Screen::AuthNoteReview
                         | Screen::AuthNoteReviewed
+                        | Screen::AuthNoteKeepReview
+                        | Screen::AuthNoteKept
                         | Screen::ReconcileLabel
                         | Screen::ReconcileSelect
                         | Screen::ReconcileResult
@@ -4849,6 +5025,8 @@ impl Controller {
             Screen::AuthTreeResult => "Credentialed Git tree result",
             Screen::AuthNoteReview => "Credentialed Git note review",
             Screen::AuthNoteReviewed => "Credentialed Git note reviewed",
+            Screen::AuthNoteKeepReview => "Confirm keep private Git note",
+            Screen::AuthNoteKept => "Credentialed Git note kept",
             Screen::Notes => "Imported notes",
             Screen::GitSnapshot => "Git conflict snapshot",
             Screen::RemoteRefs => "Public Git remote",
@@ -5068,7 +5246,9 @@ impl Controller {
             | Screen::AuthRefsResult
             | Screen::AuthTreeResult
             | Screen::AuthNoteReview
-            | Screen::AuthNoteReviewed => {
+            | Screen::AuthNoteReviewed
+            | Screen::AuthNoteKeepReview
+            | Screen::AuthNoteKept => {
                 if !cfg!(feature = "authenticated-git") {
                     p.text("Credentialed Git reads are not enabled in this build.");
                     p.button("Back to Sync readiness", Command::CancelAuthenticatedRefs);
@@ -5081,19 +5261,25 @@ impl Controller {
                     p.button("Review exact target", Command::ReviewAuthenticatedTarget);
                     p.button("Cancel", Command::CancelAuthenticatedRefs);
                 } else if let Some((owner, repo)) = &self.auth_target {
-                    p.heading(format!("{owner}/{repo}"));
-                    if let Some((branch, oid)) = &self.auth_branch {
-                        p.text(format!("Reviewed branch: {branch}"));
-                        p.secondary(format!("Reviewed commit: {oid}"));
-                    }
-                    #[cfg(feature = "authenticated-git")]
-                    if let Some(pick) = &self.auth_note_pick {
-                        p.text(format!(
-                            "Reviewed path: {:?}",
-                            safe_auth_ref_label(&pick.path)
+                    if self.screen != Screen::AuthNoteKeepReview {
+                        p.heading(format!(
+                            "{}/{}",
+                            safe_context_text(owner),
+                            safe_context_text(repo)
                         ));
-                        p.secondary(format!("Blob: {} · {} bytes", pick.blob, pick.byte_count));
-                        p.secondary(format!("Root tree: {}", pick.root_tree));
+                        if let Some((branch, oid)) = &self.auth_branch {
+                            p.text(format!("Reviewed branch: {}", safe_context_text(branch)));
+                            p.secondary(format!("Reviewed commit: {oid}"));
+                        }
+                        #[cfg(feature = "authenticated-git")]
+                        if let Some(pick) = &self.auth_note_pick {
+                            p.text(format!(
+                                "Reviewed path: {:?}",
+                                safe_auth_ref_label(&pick.path)
+                            ));
+                            p.secondary(format!("Blob: {} · {} bytes", pick.blob, pick.byte_count));
+                            p.secondary(format!("Root tree: {}", pick.root_tree));
+                        }
                     }
                     match self.screen {
                         Screen::AuthReview => {
@@ -5102,7 +5288,7 @@ impl Controller {
                             #[cfg(not(feature = "authenticated-git"))]
                             let note_read = false;
                             if note_read {
-                                p.text("Purpose: retrieve only this selected Markdown note from the reviewed depth-one branch tip. Fresh one-time read credentials required. The tip, tree and blob must match. Private content may be sensitive; exact review only, no persistence.");
+                                p.text("Purpose: retrieve only this selected Markdown note from the reviewed depth-one branch tip. Fresh one-time read credentials required. The tip, tree and blob must match. Private content may be sensitive. Exact review first; no copy saved unless you separately confirm keeping it.");
                             } else if self.auth_branch.is_some() {
                                 p.text("Purpose: fetch only the reviewed branch tip as a depth-one Git tree over HTTPS. Fresh credentials required. If the tip changed, stop; no automatic retry.");
                             } else {
@@ -5307,6 +5493,10 @@ impl Controller {
                                     && r.coverage.complete(r.review.body(), self.auth_page)
                                 {
                                     p.button(
+                                        "Continue to separate private-copy consent",
+                                        Command::PrepareAuthenticatedNoteKeep,
+                                    );
+                                    p.button(
                                         "Acknowledge exact review and discard",
                                         Command::ConfirmAuthenticatedNote,
                                     );
@@ -5316,6 +5506,61 @@ impl Controller {
                                 "Discard and return to Sync readiness",
                                 Command::CancelAuthenticatedRefs,
                             );
+                        }
+                        Screen::AuthNoteKeepReview => {
+                            p.heading("Keep this exact reviewed note?");
+                            #[cfg(feature = "authenticated-git")]
+                            if let Some(r) = &self.auth_note_keep
+                                && self.auth_note_pick.as_ref().is_some_and(|pick| {
+                                    pick.matches_target(
+                                        self.auth_target.as_ref(),
+                                        self.auth_branch.as_ref(),
+                                    ) && pick.matches_import(&r.review)
+                                })
+                                && r.digest == r.review.digest()
+                            {
+                                let source = r.review.source();
+                                p.heading("Exact historical source to keep");
+                                p.text(format!(
+                                    "Repository: {}/{}",
+                                    safe_auth_ref_label(source.owner()),
+                                    safe_auth_ref_label(source.repo())
+                                ));
+                                p.text(format!(
+                                    "Branch: {:?}",
+                                    safe_auth_ref_label(source.branch())
+                                ));
+                                p.text(format!("Path: {:?}", safe_auth_ref_label(source.path())));
+                                p.secondary(format!("Commit: {}", source.commit_id()));
+                                p.secondary(format!("Root tree: {}", source.root_tree_id()));
+                                p.secondary(format!("Blob: {}", source.blob_id()));
+                                p.text(format!(
+                                    "{} reviewed UTF-8 bytes • app-private library only",
+                                    r.review.byte_count()
+                                ));
+                                p.secondary("Historical credentialed retrieval, not a public/local Git origin, connected account, live vault or sync. Exact note and source metadata will persist locally until removed. Device storage is not a promise of encrypted private storage.");
+                                p.secondary("Restricted copy: no project association, export, agent sharing, remote write, or synchronization. Credentials are never retained with the note.");
+                                p.secondary(format!("Local keep-review digest: {}", r.digest));
+                                p.button(
+                                    "Confirm keep exact restricted private copy",
+                                    Command::ConfirmAuthenticatedNoteKeep,
+                                );
+                            } else {
+                                p.text("Keep-copy consent unavailable; nothing saved.");
+                            }
+                            p.button("Discard without saving", Command::CancelAuthenticatedRefs);
+                        }
+                        Screen::AuthNoteKept => {
+                            p.text(&self.auth_notice);
+                            p.secondary("Historical credentialed copy only. No project association, export, sharing or sync. No source changed.");
+                            #[cfg(feature = "authenticated-git")]
+                            if self.auth_kept_id.is_some() {
+                                p.button(
+                                    "Open saved restricted copy",
+                                    Command::OpenKeptAuthenticatedNote,
+                                );
+                            }
+                            p.button("Back to Sync readiness", Command::CancelAuthenticatedRefs);
                         }
                         Screen::AuthNoteReviewed => {
                             p.text(&self.auth_notice);
@@ -6155,19 +6400,34 @@ impl Controller {
                                 &source.commit_id()[..12]
                             )
                         });
+                        let auth_detail = n.authenticated_git_source().map_or(
+                            String::new(),
+                            |source| {
+                                format!(
+                                    " · Credentialed historical read · {}/{} · {:?} · commit {}",
+                                    safe_context_text(source.owner()),
+                                    safe_context_text(source.repo()),
+                                    safe_context_text(source.branch()),
+                                    &source.commit_id()[..12]
+                                )
+                            },
+                        );
                         p.row(
                             safe_context_text(&n.title),
                             format!(
-                                "Copy {} · {} bytes{}{}",
+                                "Copy {} · {} bytes{}{}{}",
                                 n.id,
                                 n.byte_count,
                                 n.source_path.as_ref().map_or(String::new(), |p| format!(
                                     " · {}",
                                     safe_context_text(p)
                                 )),
-                                git_detail
+                                git_detail,
+                                auth_detail
                             ),
-                            if n.git_source().is_some() {
+                            if n.authenticated_git_source().is_some() {
+                                "Restricted credentialed copy"
+                            } else if n.git_source().is_some() {
                                 "Git snapshot"
                             } else if n.provider_verified {
                                 "Provider-relative"
@@ -6349,18 +6609,39 @@ impl Controller {
                     {
                         p.text(notice);
                     }
-                    p.button(
-                        "Review exact private note export",
-                        Command::ReviewPrivateNoteExport,
-                    );
-                    if n.source_path.is_some()
+                    let restricted = n.authenticated_git_source().is_some();
+                    if !restricted {
+                        p.button(
+                            "Review exact private note export",
+                            Command::ReviewPrivateNoteExport,
+                        );
+                    }
+
+                    if !restricted
+                        && n.source_path.is_some()
                         && self.ui.project.as_ref().is_some_and(|project| {
                             n.project_ids.iter().any(|id| id == project.id())
                         })
                     {
                         p.button("Plan three-copy comparison", Command::OpenReconciliation);
                     }
-                    if let Some(source) = n.git_source() {
+                    if let Some(source) = n.authenticated_git_source() {
+                        p.heading("Restricted credentialed Git copy");
+                        p.text(format!(
+                            "Repository: {}/{}",
+                            safe_context_text(source.owner()),
+                            safe_context_text(source.repo())
+                        ));
+                        p.text(format!(
+                            "Branch: {:?} · Path: {:?}",
+                            safe_context_text(source.branch()),
+                            safe_context_text(source.path())
+                        ));
+                        p.secondary(format!("Commit: {}", source.commit_id()));
+                        p.secondary(format!("Root tree: {}", source.root_tree_id()));
+                        p.secondary(format!("Blob: {}", source.blob_id()));
+                        p.secondary("Historical credentialed shallow-read evidence. Read/remove only; no export, project association, agent sharing, compare, sync or source update. Not proof of current remote tip or account ownership.");
+                    } else if let Some(source) = n.git_source() {
                         p.heading("Reviewed Git snapshot source");
                         p.text(format!(
                             "Repository label: {}/{}",
@@ -6391,7 +6672,7 @@ impl Controller {
                             ));
                         }
                     }
-                    if let Some(project) = &self.ui.project {
+                    if !restricted && let Some(project) = &self.ui.project {
                         let linked = n.project_ids.iter().any(|id| id == project.id());
                         p.secondary(if linked {
                             "Associated with current project. Private on this device."
@@ -6407,21 +6688,27 @@ impl Controller {
                             Command::SetProjectLink(n.id, project.id().to_owned(), linked),
                         );
                     }
-                    p.row(
-                        "Compare private copies",
-                        "Choose another imported note",
-                        "Local",
-                        Command::OpenCompare,
-                    );
-                    p.row(
-                        "Note relationships",
-                        "Open recognized local wiki links and backlinks",
-                        "Local",
-                        Command::OpenRelationships,
-                    );
-                    let is_git = n.git_source().is_some();
+                    if !restricted {
+                        p.row(
+                            "Compare private copies",
+                            "Choose another imported note",
+                            "Local",
+                            Command::OpenCompare,
+                        );
+                        p.row(
+                            "Note relationships",
+                            "Open recognized local wiki links and backlinks",
+                            "Local",
+                            Command::OpenRelationships,
+                        );
+                    }
+                    let is_git = n.git_source().is_some() || restricted;
                     let (text, pages) = if is_git {
-                        let ranges = context_page_ranges(&n.body);
+                        let ranges = if restricted {
+                            bounded_inert_note_ranges(&n.body).unwrap_or_default()
+                        } else {
+                            context_page_ranges(&n.body)
+                        };
                         let count = ranges.len().max(1);
                         let text = ranges
                             .get(self.note_page.min(count - 1))
@@ -6459,7 +6746,7 @@ impl Controller {
             Screen::RemoveNote => {
                 if let Some(n) = &self.selected_note {
                     p.empty("Remove this private copy?");
-                    p.text(n.summary().title);
+                    p.text(safe_context_text(&n.summary().title));
                     p.secondary("Only this app's copy is removed. The original document and GitSync vault are not changed.");
                     p.button("Remove copy", Command::RemoveSelectedNote);
                 }
@@ -6525,8 +6812,8 @@ impl Controller {
                             "No workspace is currently open; project-linked count unavailable.",
                         );
                     }
-                    p.secondary(format!("{} manually imported · {} provider-relative · {} local Git snapshot · {} historical public GitHub snapshot",
-                        facts.manual_copies, facts.provider_relative, facts.local_git, facts.public_git));
+                    p.secondary(format!("{} manually imported · {} provider-relative · {} local Git snapshot · {} historical public GitHub snapshot · {} restricted credentialed Git copy",
+                        facts.manual_copies, facts.provider_relative, facts.local_git, facts.public_git, facts.authenticated_git));
                     p.secondary("Source evidence describes earlier copy retrieval, not a verified live vault, current branch, device GitSync state or remote authorization.");
                 } else {
                     p.error("Private library inventory unavailable. Counts cannot be verified; existing copies were not reset.");
@@ -10712,6 +10999,8 @@ mod tests {
         c.execute(Command::OpenAuthenticatedRefs, String::new());
         assert!(!c.error.is_empty());
         assert_eq!(c.screen, Screen::SyncReadiness);
+        c.execute(Command::Screen(Screen::AuthNoteKeepReview), String::new());
+        c.execute(Command::Screen(Screen::AuthNoteKept), String::new());
         c.execute(Command::Screen(Screen::AuthNoteReview), String::new());
         c.execute(Command::Screen(Screen::AuthNoteReviewed), String::new());
         c.execute(Command::Screen(Screen::AuthTreeResult), String::new());
@@ -10971,6 +11260,11 @@ mod tests {
         );
         c.execute(Command::ConfirmAuthenticatedNote, String::new());
         assert!(!c.error.is_empty());
+        c.execute(Command::PrepareAuthenticatedNoteKeep, String::new());
+        assert!(!c.error.is_empty());
+        c.execute(Command::ConfirmAuthenticatedNoteKeep, String::new());
+        assert!(!c.error.is_empty());
+        assert!(c.auth_note_keep.is_none() && c.auth_kept_id.is_none());
         assert!(c.discard_auth_state());
         assert!(
             c.auth_note_pick.is_none() && c.auth_note_review.is_none() && c.auth_target.is_none()
@@ -10978,6 +11272,51 @@ mod tests {
         c.finish_authenticated_refs(second, 1, None);
         assert_eq!(c.screen, Screen::SyncReadiness);
         assert!(c.memory_library().list().unwrap().is_empty());
+    }
+
+    #[cfg(feature = "authenticated-git")]
+    #[test]
+    fn credentialed_keep_consent_route_is_not_generic_and_cancel_invalidates_actions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::SyncReadiness), "");
+        c.execute(Command::Screen(Screen::AuthNoteKeepReview), String::new());
+        assert!(!c.error.is_empty());
+        assert_eq!(c.screen, Screen::SyncReadiness);
+        c.execute(Command::ConfirmAuthenticatedNoteKeep, String::new());
+        assert!(!c.error.is_empty());
+        // Exercise empty lifecycle state; successful sealed import/reopen is
+        // independently tested by rescue-core using the actual mock fetch.
+        c.auth_target = Some(("fixture".into(), "repo".into()));
+        c.auth_branch = Some(("main".into(), "a".repeat(40)));
+        c.choose_screen(Screen::AuthNoteKeepReview);
+        assert!(
+            !format!("{:?}", c.presentation().widgets)
+                .contains("Confirm keep exact restricted private copy")
+        );
+        c.execute(Command::ConfirmAuthenticatedNoteKeep, String::new());
+        assert!(!c.error.is_empty());
+        assert!(c.back());
+        assert_eq!(c.screen, Screen::SyncReadiness);
+        assert!(
+            c.auth_note_keep.is_none() && c.auth_note_pick.is_none() && c.auth_kept_id.is_none()
+        );
+        c.execute(Command::ConfirmAuthenticatedNoteKeep, String::new());
+        assert!(!c.error.is_empty());
+        let reopened = Controller::new(tmp.path(), true);
+        assert!(reopened.memory_library().list().unwrap().is_empty());
+        assert!(reopened.auth_note_keep.is_none() && reopened.auth_kept_id.is_none());
+        let body = format!("A{}Z", "\u{202e}".repeat(300));
+        let ranges = bounded_inert_note_ranges(&body).unwrap();
+        assert_eq!(
+            ranges.iter().map(|r| &body[r.clone()]).collect::<String>(),
+            body
+        );
+        assert!(
+            ranges
+                .iter()
+                .all(|r| safe_context_text(&body[r.clone()]).len() <= 1200)
+        );
     }
 
     #[cfg(feature = "authenticated-git")]
@@ -11071,7 +11410,8 @@ mod tests {
                 manual_copies: 1,
                 provider_relative: 1,
                 local_git: 1,
-                public_git: 0
+                public_git: 0,
+                authenticated_git: 0
             })
         );
         let widgets = format!("{:?}", c.presentation().widgets);
