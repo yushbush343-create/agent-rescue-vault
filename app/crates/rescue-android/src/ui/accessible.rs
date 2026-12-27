@@ -91,6 +91,10 @@ enum Screen {
     RelayScopeRehearsal,
     RelayConnectionReview,
     RelayPairingReview,
+    #[cfg(feature = "relay-pairing-client")]
+    RelayPairingObservation,
+    #[cfg(feature = "relay-pairing-client")]
+    RelayPairedCatalogReview,
     #[cfg(feature = "relay-catalog-client")]
     RelayCatalogObservation,
     ProviderRegistration,
@@ -250,6 +254,16 @@ enum Command {
     CloseRelayConnectionReview,
     OpenRelayPairingReview,
     CloseRelayPairingReview,
+    #[cfg(feature = "relay-pairing-client")]
+    ConfirmRelayPairing(String),
+    #[cfg(feature = "relay-pairing-client")]
+    RefreshRelayPairing,
+    #[cfg(feature = "relay-pairing-client")]
+    ReviewPairedCatalog,
+    #[cfg(feature = "relay-pairing-client")]
+    ConfirmPairedCatalog(String),
+    #[cfg(feature = "relay-pairing-client")]
+    DiscardPairingLease,
     #[cfg(feature = "relay-catalog-client")]
     ConfirmRelayCatalog(String),
     #[cfg(feature = "relay-catalog-client")]
@@ -1496,6 +1510,28 @@ struct RelayPairingReviewState {
     #[cfg(feature = "relay-pairing-client")]
     review: Option<rescue_core::relay_https_client::RelayPairingReview>,
 }
+#[cfg(feature = "relay-pairing-client")]
+struct RelayPairingObservationState {
+    cancellation: rescue_core::relay_https_client::RelayCatalogCancellation,
+    receiver: std::sync::mpsc::Receiver<
+        Result<
+            rescue_core::relay_https_client::PairedCatalogSession,
+            rescue_core::relay_https_client::RelayClientError,
+        >,
+    >,
+    deadline: std::time::Instant,
+    lease: Option<rescue_core::relay_https_client::PairedCatalogSession>,
+    failed: bool,
+}
+#[cfg(feature = "relay-pairing-client")]
+impl Drop for RelayPairingObservationState {
+    fn drop(&mut self) {
+        self.cancellation.cancel();
+        if let Some(lease) = self.lease.take() {
+            lease.disconnect();
+        }
+    }
+}
 #[cfg(feature = "relay-catalog-client")]
 struct ProvisionedRelayCatalog {
     review: rescue_core::relay_https_client::RelayCatalogReview,
@@ -1566,6 +1602,11 @@ struct Controller {
     relay_rehearsal: Option<RelayScopeRehearsal>,
     relay_connection_review: Option<RelayConnectionReviewState>,
     relay_pairing_review: Option<RelayPairingReviewState>,
+    #[cfg(feature = "relay-pairing-client")]
+    relay_pairing_observation: Option<RelayPairingObservationState>,
+    #[cfg(feature = "relay-pairing-client")]
+    paired_catalog_review: Option<rescue_core::relay_https_client::PairedCatalogReview>,
+
     #[cfg(feature = "relay-catalog-client")]
     relay_catalog_observation: Option<RelayCatalogObservationState>,
     profile_snapshot: Option<rescue_core::provider_catalog::ProviderProfileSnapshot>,
@@ -1712,6 +1753,11 @@ impl Controller {
             relay_rehearsal: None,
             relay_connection_review: None,
             relay_pairing_review: None,
+            #[cfg(feature = "relay-pairing-client")]
+            relay_pairing_observation: None,
+            #[cfg(feature = "relay-pairing-client")]
+            paired_catalog_review: None,
+
             #[cfg(feature = "relay-catalog-client")]
             relay_catalog_observation: None,
             profile_snapshot: None,
@@ -1939,6 +1985,10 @@ impl Controller {
             Screen::RelayScopeRehearsal => Command::CloseRelayScopeRehearsal,
             Screen::RelayConnectionReview => Command::CloseRelayConnectionReview,
             Screen::RelayPairingReview => Command::CloseRelayPairingReview,
+            #[cfg(feature = "relay-pairing-client")]
+            Screen::RelayPairingObservation | Screen::RelayPairedCatalogReview => {
+                Command::DiscardPairingLease
+            }
             #[cfg(feature = "relay-catalog-client")]
             Screen::RelayCatalogObservation => Command::CloseRelayCatalog,
             Screen::ProviderRegistration => Command::CancelProviderRegistration,
@@ -1993,7 +2043,24 @@ impl Controller {
         if !catalog_screen {
             self.relay_catalog_observation = None;
         }
+        #[cfg(feature = "relay-pairing-client")]
+        let pairing_screen = matches!(
+            screen,
+            Screen::RelayPairingObservation | Screen::RelayPairedCatalogReview
+        );
+        #[cfg(not(feature = "relay-pairing-client"))]
+        let pairing_screen = false;
+        #[cfg(feature = "relay-pairing-client")]
+        {
+            if screen != Screen::RelayPairingObservation {
+                self.relay_pairing_observation = None;
+            }
+            if screen != Screen::RelayPairedCatalogReview {
+                self.paired_catalog_review = None;
+            }
+        }
         if !catalog_screen
+            && !pairing_screen
             && !matches!(
                 screen,
                 Screen::BackendRelayReadiness
@@ -3360,6 +3427,61 @@ impl Controller {
             (Some(r), Some(p)) => r.id == p.id() && r.revision == p.revision(),
             _ => false,
         }
+    }
+    #[cfg(feature = "relay-catalog-client")]
+    fn start_catalog_worker(
+        &mut self,
+        grant: rescue_core::relay_https_client::AuthorizedRelayCatalog,
+        request_id: String,
+        request_digest: String,
+    ) -> rescue_core::Result<()> {
+        if RELAY_CATALOG_WORKER_BUSY
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            self.close_profile_edit();
+            return Err(rescue_core::RescueError::Invalid(
+                "previous catalog worker still finishing; reopen review",
+            ));
+        }
+        let reservation = RelayWorkerReservation;
+        let cancellation = grant.cancellation();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        // The callback is a private typed channel, never a Java-supplied result.
+        // A bounded worker owns the one-shot grant outside controller locks.
+        std::thread::Builder::new()
+            .name("relay-catalog-read".into())
+            .spawn(move || {
+                let result = grant.send();
+                drop(reservation);
+                let _ = sender.send(result);
+            })
+            .map_err(|_| {
+                rescue_core::RescueError::Invalid("catalog worker did not start; reopen review")
+            })?;
+        self.relay_catalog_observation = Some(RelayCatalogObservationState {
+            cancellation,
+            receiver,
+            result: None,
+            request_id,
+            request_digest,
+        });
+        self.choose_screen(Screen::RelayCatalogObservation);
+        Ok(())
+    }
+
+    #[cfg(feature = "relay-pairing-client")]
+    fn pairing_scope_current(&self) -> bool {
+        self.relay_preview
+            .as_ref()
+            .is_some_and(|r| self.relay_preview_current(r))
+            && self.build_relay_preview().is_ok()
+            && self.ui.project.is_some()
     }
     fn apply(&mut self, cmd: Command) -> rescue_core::Result<()> {
         match cmd {
@@ -5994,6 +6116,15 @@ impl Controller {
                 self.choose_screen(Screen::Main);
             }
             Command::Screen(screen) => {
+                #[cfg(feature = "relay-pairing-client")]
+                if matches!(
+                    screen,
+                    Screen::RelayPairingObservation | Screen::RelayPairedCatalogReview
+                ) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "pairing lease requires exact reviewed enrollment",
+                    ));
+                }
                 #[cfg(feature = "relay-catalog-client")]
                 if screen == Screen::RelayCatalogObservation {
                     return Err(rescue_core::RescueError::Invalid(
@@ -6273,6 +6404,177 @@ impl Controller {
                 });
                 self.choose_screen(Screen::RelayPairingReview);
             }
+            #[cfg(feature = "relay-pairing-client")]
+            Command::ConfirmRelayPairing(digest) => {
+                if self.screen != Screen::RelayPairingReview || !self.pairing_scope_current() {
+                    self.close_profile_edit();
+                    return Err(rescue_core::RescueError::Invalid(
+                        "pairing review scope changed",
+                    ));
+                }
+                let review = self
+                    .relay_pairing_review
+                    .take()
+                    .and_then(|r| r.review)
+                    .ok_or(rescue_core::RescueError::Invalid(
+                        "no trusted pairing provision",
+                    ))?;
+                if review.project_id() != self.project()?.id() {
+                    self.close_profile_edit();
+                    return Err(rescue_core::RescueError::Invalid(
+                        "pairing workspace changed",
+                    ));
+                }
+                let deadline = std::time::Instant::now() + review.remaining();
+                let grant = review.confirm(&digest).map_err(|_| {
+                    rescue_core::RescueError::Invalid("pairing review invalid or expired")
+                })?;
+                if RELAY_CATALOG_WORKER_BUSY
+                    .compare_exchange(
+                        false,
+                        true,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    self.close_profile_edit();
+                    return Err(rescue_core::RescueError::Invalid(
+                        "previous relay worker still finishing; begin fresh review",
+                    ));
+                }
+                let reservation = RelayWorkerReservation;
+                let cancellation = grant.cancellation();
+                let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+                std::thread::Builder::new()
+                    .name("relay-pairing-read".into())
+                    .spawn(move || {
+                        let result = grant.send();
+                        drop(reservation);
+                        let _ = sender.send(result);
+                    })
+                    .map_err(|_| {
+                        rescue_core::RescueError::Invalid("pairing worker did not start")
+                    })?;
+                self.relay_pairing_observation = Some(RelayPairingObservationState {
+                    cancellation,
+                    receiver,
+                    deadline,
+                    lease: None,
+                    failed: false,
+                });
+                self.choose_screen(Screen::RelayPairingObservation);
+            }
+            #[cfg(feature = "relay-pairing-client")]
+            Command::RefreshRelayPairing => {
+                if self.screen != Screen::RelayPairingObservation || !self.pairing_scope_current() {
+                    self.close_profile_edit();
+                    return Err(rescue_core::RescueError::Invalid(
+                        "pairing observation scope changed",
+                    ));
+                }
+                let project = self.project()?.id().to_owned();
+                let state = self
+                    .relay_pairing_observation
+                    .as_mut()
+                    .ok_or(rescue_core::RescueError::Invalid("no pairing observation"))?;
+                if state.lease.is_some() {
+                    if state
+                        .lease
+                        .as_ref()
+                        .is_some_and(|l| l.remaining().is_zero())
+                    {
+                        state.lease = None;
+                        state.failed = true;
+                    }
+                } else if !state.failed {
+                    use std::sync::mpsc::TryRecvError;
+                    if std::time::Instant::now() >= state.deadline {
+                        self.close_profile_edit();
+                        return Err(rescue_core::RescueError::Invalid(
+                            "pairing review expired; observation discarded",
+                        ));
+                    }
+                    match state.receiver.try_recv() {
+                        Ok(Ok(lease))
+                            if lease.project_id() == project && !lease.remaining().is_zero() =>
+                        {
+                            state.lease = Some(lease)
+                        }
+                        Ok(_) | Err(TryRecvError::Disconnected) => state.failed = true,
+                        Err(TryRecvError::Empty) => {}
+                    }
+                }
+            }
+            #[cfg(feature = "relay-pairing-client")]
+            Command::ReviewPairedCatalog => {
+                if self.screen != Screen::RelayPairingObservation || !self.pairing_scope_current() {
+                    self.close_profile_edit();
+                    return Err(rescue_core::RescueError::Invalid("pairing scope changed"));
+                }
+                let lease = self
+                    .relay_pairing_observation
+                    .as_mut()
+                    .and_then(|r| r.lease.take())
+                    .ok_or(rescue_core::RescueError::Invalid("no paired catalog lease"))?;
+                if lease.project_id() != self.project()?.id() || lease.remaining().is_zero() {
+                    self.close_profile_edit();
+                    return Err(rescue_core::RescueError::Invalid(
+                        "paired lease expired or out of scope",
+                    ));
+                }
+                self.paired_catalog_review = Some(
+                    lease
+                        .review_fresh_catalog(std::time::Duration::from_secs(60))
+                        .map_err(|_| {
+                            rescue_core::RescueError::Invalid("paired catalog review unavailable")
+                        })?,
+                );
+                self.choose_screen(Screen::RelayPairedCatalogReview);
+            }
+            #[cfg(feature = "relay-pairing-client")]
+            Command::ConfirmPairedCatalog(digest) => {
+                if self.screen != Screen::RelayPairedCatalogReview || !self.pairing_scope_current()
+                {
+                    self.close_profile_edit();
+                    return Err(rescue_core::RescueError::Invalid(
+                        "paired catalog review scope changed",
+                    ));
+                }
+                let review =
+                    self.paired_catalog_review
+                        .take()
+                        .ok_or(rescue_core::RescueError::Invalid(
+                            "no paired catalog review",
+                        ))?;
+                let project = self.project()?.id();
+                if review.project_id() != project {
+                    self.close_profile_edit();
+                    return Err(rescue_core::RescueError::Invalid(
+                        "paired catalog scope changed",
+                    ));
+                }
+                let request_id = review.request_id().to_owned();
+                let request_digest =
+                    rescue_core::relay_protocol::catalog_review_digest(project, &request_id)
+                        .map_err(|_| {
+                            rescue_core::RescueError::Invalid("catalog request binding invalid")
+                        })?;
+                let grant = review.confirm(&digest).map_err(|_| {
+                    rescue_core::RescueError::Invalid("paired catalog consent invalid or expired")
+                })?;
+                self.start_catalog_worker(grant, request_id, request_digest)?;
+            }
+            #[cfg(feature = "relay-pairing-client")]
+            Command::DiscardPairingLease => {
+                if !matches!(
+                    self.screen,
+                    Screen::RelayPairingObservation | Screen::RelayPairedCatalogReview
+                ) {
+                    return Err(rescue_core::RescueError::Invalid("pairing lease closed"));
+                }
+                self.close_profile_edit();
+            }
             Command::CloseRelayPairingReview => {
                 if self.screen != Screen::RelayPairingReview {
                     return Err(rescue_core::RescueError::Invalid("pairing review closed"));
@@ -6349,44 +6651,7 @@ impl Controller {
                     .map_err(|_| {
                         rescue_core::RescueError::Invalid("catalog approval invalid or expired")
                     })?;
-                if RELAY_CATALOG_WORKER_BUSY
-                    .compare_exchange(
-                        false,
-                        true,
-                        std::sync::atomic::Ordering::AcqRel,
-                        std::sync::atomic::Ordering::Acquire,
-                    )
-                    .is_err()
-                {
-                    self.close_profile_edit();
-                    return Err(rescue_core::RescueError::Invalid(
-                        "previous catalog worker still finishing; reopen review",
-                    ));
-                }
-                let reservation = RelayWorkerReservation;
-                let cancellation = grant.cancellation();
-                let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-                // The callback is a private typed channel, never a Java-supplied result.
-                // A bounded worker owns the one-shot grant outside controller locks.
-                std::thread::Builder::new()
-                    .name("relay-catalog-read".into())
-                    .spawn(move || {
-                        let _reservation = reservation;
-                        let _ = sender.send(grant.send());
-                    })
-                    .map_err(|_| {
-                        rescue_core::RescueError::Invalid(
-                            "catalog worker did not start; reopen review",
-                        )
-                    })?;
-                self.relay_catalog_observation = Some(RelayCatalogObservationState {
-                    cancellation,
-                    receiver,
-                    result: None,
-                    request_id,
-                    request_digest,
-                });
-                self.choose_screen(Screen::RelayCatalogObservation);
+                self.start_catalog_worker(grant, request_id, request_digest)?;
             }
             #[cfg(feature = "relay-catalog-client")]
             Command::RefreshRelayCatalog => {
@@ -6972,6 +7237,10 @@ impl Controller {
             Screen::RelayScopeRehearsal => "Local relay scope rehearsal",
             Screen::RelayConnectionReview => "Review backend connection",
             Screen::RelayPairingReview => "Review backend pairing",
+            #[cfg(feature = "relay-pairing-client")]
+            Screen::RelayPairingObservation => "Backend pairing observation",
+            #[cfg(feature = "relay-pairing-client")]
+            Screen::RelayPairedCatalogReview => "Review paired catalog read",
             #[cfg(feature = "relay-catalog-client")]
             Screen::RelayCatalogObservation => "Backend catalog observation",
             Screen::ProviderRegistration => "Register disconnected provider agent",
@@ -9862,8 +10131,10 @@ impl Controller {
                             "Review expires in at most {} seconds.",
                             r.remaining().as_secs().saturating_add(1)
                         ));
-                        p.secondary(
-                            "Typed review only. No enrollment request is sent in this build.",
+                        p.secondary("One pairing request sends the opaque code and exact reviewed identifiers to this TLS endpoint. No automatic catalog read, paid request, or retry.");
+                        p.button(
+                            "Authorize one pairing request",
+                            Command::ConfirmRelayPairing(r.digest().to_owned()),
                         );
                     } else {
                         p.info("Trusted operator enrollment", "No trusted enrollment metadata is available or current. A numeric socket, verified TLS SAN, exact CA fingerprint and project must be provisioned independently.", "Unavailable");
@@ -9880,6 +10151,71 @@ impl Controller {
                     p.error("Pairing review changed or unavailable; reopen readiness.");
                 }
                 p.button("Discard pairing review", Command::CloseRelayPairingReview);
+            }
+            #[cfg(feature = "relay-pairing-client")]
+            Screen::RelayPairingObservation => {
+                p.heading("Pairing observation · catalog only");
+                p.secondary("No provider account, model availability, paid execution or usage is verified. Discarding removes local authority; it does not revoke a server session.");
+                if self.pairing_scope_current()
+                    && let Some(state) = &self.relay_pairing_observation
+                {
+                    if let Some(lease) = &state.lease {
+                        if !lease.remaining().is_zero() {
+                            p.info("Short-lived paired catalog lease", format!("Local one-use lease expires in at most {} seconds. No catalog request has been sent.", lease.remaining().as_secs().saturating_add(1)), "Catalog only");
+                            p.button("Review one catalog read", Command::ReviewPairedCatalog);
+                        } else {
+                            p.error("Paired lease expired; discard and begin fresh pairing.");
+                        }
+                    } else if state.failed || std::time::Instant::now() >= state.deadline {
+                        p.error("Pairing unavailable, expired or outcome unknown. No retry.");
+                    } else {
+                        p.text(
+                            "Pairing worker pending; may be in flight. No session observed yet.",
+                        );
+                        p.button("Check pairing result", Command::RefreshRelayPairing);
+                    }
+                } else {
+                    p.error("Pairing scope changed; discard observation.");
+                }
+                p.button("Discard local lease", Command::DiscardPairingLease);
+            }
+            #[cfg(feature = "relay-pairing-client")]
+            Screen::RelayPairedCatalogReview => {
+                p.heading("Exact paired catalog read · review only");
+                if self.pairing_scope_current()
+                    && let Some(review) = &self.paired_catalog_review
+                    && !review.remaining().is_zero()
+                    && self
+                        .ui
+                        .project
+                        .as_ref()
+                        .is_some_and(|p| p.id() == review.project_id())
+                {
+                    let endpoint = review.endpoint();
+                    p.text(format!("Socket address: {}", endpoint.address()));
+                    p.text(format!(
+                        "Expected TLS server name: {}",
+                        safe_context_text(endpoint.server_name())
+                    ));
+                    p.text(format!(
+                        "CA fingerprint (BLAKE3 DER): {}",
+                        endpoint.ca_digest()
+                    ));
+                    p.text(format!(
+                        "Project ID: {}",
+                        safe_context_text(review.project_id())
+                    ));
+                    p.text(format!("Request ID: {}", review.request_id()));
+                    p.text(format!("Catalog review digest: {}", review.digest()));
+                    p.secondary(format!("One read only; expires in at most {} seconds. The local lease is consumed. No task/notes, provider credentials, paid execution or retry.", review.remaining().as_secs().saturating_add(1)));
+                    p.button(
+                        "Authorize one catalog read",
+                        Command::ConfirmPairedCatalog(review.digest().to_owned()),
+                    );
+                } else {
+                    p.error("Catalog review expired or scope changed; discard.");
+                }
+                p.button("Discard local lease", Command::DiscardPairingLease);
             }
             Screen::RelayConnectionReview => {
                 p.heading("Connection review · Not connected");
@@ -11758,6 +12094,13 @@ mod jni_bridge {
                     let mut current = slot.borrow_mut();
                     if let Some(s) = current.as_mut().filter(|s| s.id == session) {
                         s.controller.system_dark = dark;
+                        #[cfg(feature = "relay-pairing-client")]
+                        if matches!(
+                            s.controller.screen,
+                            Screen::RelayPairingObservation | Screen::RelayPairedCatalogReview
+                        ) {
+                            s.controller.close_profile_edit();
+                        }
                         #[cfg(feature = "relay-catalog-client")]
                         if s.controller.screen == Screen::RelayCatalogObservation {
                             s.controller.close_profile_edit();
@@ -11947,6 +12290,13 @@ mod jni_bridge {
                                     session,
                                     request: id,
                                 });
+                            }
+                            #[cfg(feature = "relay-pairing-client")]
+                            if matches!(
+                                s.controller.screen,
+                                Screen::RelayPairingObservation | Screen::RelayPairedCatalogReview
+                            ) {
+                                s.controller.close_profile_edit();
                             }
                             #[cfg(feature = "relay-catalog-client")]
                             if s.controller.screen == Screen::RelayCatalogObservation {
@@ -13439,8 +13789,11 @@ mod tests {
     }
 
     #[cfg(all(feature = "relay-catalog-client", not(target_os = "android")))]
+    static RELAY_FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    #[cfg(all(feature = "relay-catalog-client", not(target_os = "android")))]
     #[test]
     fn typed_catalog_consent_dispatches_one_tls_fixture_and_discards_on_lifecycle() {
+        let _fixture_lock = RELAY_FIXTURE_LOCK.lock().unwrap();
         use rescue_core::{
             relay_https_client::{RelayCatalogReview, RelayClientBearer, RelayEndpointReview},
             relay_protocol::{RelayRequest, RelayResponse},
@@ -13729,9 +14082,329 @@ mod tests {
 
     #[cfg(all(feature = "relay-pairing-client", not(target_os = "android")))]
     #[test]
+    fn actual_tls_pairing_requires_separate_catalog_consent_and_discards_local_lease() {
+        let _fixture_lock = RELAY_FIXTURE_LOCK.lock().unwrap();
+        use rescue_core::{
+            relay_https_client::{RelayEndpointReview, RelayEnrollmentConfig},
+            relay_pairing_protocol::{PairingCode, PairingRequest, PairingResponse},
+            relay_protocol::{RelayRequest, RelayResponse},
+        };
+        use rustls::{
+            ServerConfig, ServerConnection, StreamOwned,
+            pki_types::{CertificateDer, PrivatePkcs8KeyDer},
+        };
+        use std::{
+            io::{Read, Write},
+            net::{TcpListener, TcpStream},
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+        const CA: &[u8] = include_bytes!("../../../rescue-relay/tests/fixtures/tls/fixture-ca.der");
+        const CERT: &[u8] =
+            include_bytes!("../../../rescue-relay/tests/fixtures/tls/fixture-server.der");
+        const KEY: &[u8] =
+            include_bytes!("../../../rescue-relay/tests/fixtures/tls/fixture-server-key.der");
+        fn accept(listener: &TcpListener) -> TcpStream {
+            let end = Instant::now() + Duration::from_secs(5);
+            loop {
+                match listener.accept() {
+                    Ok((socket, _)) => {
+                        socket.set_nonblocking(false).unwrap();
+                        socket
+                            .set_read_timeout(Some(Duration::from_secs(3)))
+                            .unwrap();
+                        socket
+                            .set_write_timeout(Some(Duration::from_secs(3)))
+                            .unwrap();
+                        return socket;
+                    }
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < end =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(_) => panic!("fixture did not receive reviewed request"),
+                }
+            }
+        }
+        fn read_request(tls: &mut StreamOwned<ServerConnection, TcpStream>) -> (String, Vec<u8>) {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") && head.len() < 8192 {
+                let mut byte = [0];
+                tls.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8(head).unwrap();
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(len <= rescue_core::relay_protocol::MAX_RELAY_WIRE_BYTES);
+            let mut body = vec![0; len];
+            tls.read_exact(&mut body).unwrap();
+            (head, body)
+        }
+        fn reply(tls: &mut StreamOwned<ServerConnection, TcpStream>, body: &[u8]) {
+            write!(tls, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n", body.len()).unwrap();
+            tls.write_all(body).unwrap();
+            tls.conn.send_close_notify();
+            tls.flush().unwrap();
+        }
+        for mode in [0, 1, 2, 3, 4, 5] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut c = Controller::new(tmp.path(), true);
+            command(&mut c, Command::Screen(Screen::NewProject), "");
+            command(&mut c, Command::CreateProject, "Pairing transport fixture");
+            let project = c.project().unwrap().id().to_owned();
+            let baseline = c.store().unwrap().load(&project).unwrap();
+            command(&mut c, Command::Screen(Screen::Settings), "");
+            command(&mut c, Command::OpenProviderReadiness, "");
+            command(&mut c, Command::OpenBackendRelayReadiness, "");
+            command(&mut c, Command::OpenRelayPairingReview, "");
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            // Test-only independent trusted expected digest and workspace.
+            let digest = RelayEndpointReview::prepare(addr, "127.0.0.1", CA)
+                .unwrap()
+                .digest()
+                .to_owned();
+            assert!(
+                RelayEnrollmentConfig::prepare(addr, "127.0.0.1", CA, &project)
+                    .unwrap()
+                    .review("wrong", &project)
+                    .is_err()
+            );
+            let trusted = RelayEnrollmentConfig::prepare(addr, "127.0.0.1", CA, &project)
+                .unwrap()
+                .review(&digest, &project)
+                .unwrap();
+            let code = "f".repeat(32);
+            let request = "1234567890abcdef1234567890abcdef";
+            let review = trusted
+                .prepare_pairing(
+                    request,
+                    PairingCode::from_transfer(code.clone()).unwrap(),
+                    Duration::from_secs(30),
+                )
+                .unwrap();
+            let approval = review.digest().to_owned();
+            c.relay_pairing_review.as_mut().unwrap().review = Some(review);
+            let rendered = format!("{:?}", c.presentation().widgets);
+            assert!(
+                rendered.contains("Authorize one pairing request") && !rendered.contains(&code)
+            );
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            let probe = listener.try_clone().unwrap();
+            let expected_project = project.clone();
+            let expected_code = code.clone();
+            let bearer = format!("Bearer {}", "a".repeat(64));
+            let expected_bearer = bearer.clone();
+            let (received, received_rx) = std::sync::mpsc::sync_channel(1);
+            let (send_pair, send_pair_rx) = std::sync::mpsc::sync_channel(1);
+            let (catalog, catalog_rx) = std::sync::mpsc::sync_channel(1);
+            let server = std::thread::spawn(move || {
+                let cfg = Arc::new(
+                    ServerConfig::builder_with_provider(Arc::new(
+                        rustls::crypto::aws_lc_rs::default_provider(),
+                    ))
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_single_cert(
+                        vec![CertificateDer::from(CERT.to_vec())],
+                        PrivatePkcs8KeyDer::from(KEY.to_vec()).into(),
+                    )
+                    .unwrap(),
+                );
+                {
+                    let mut tls = StreamOwned::new(
+                        ServerConnection::new(cfg.clone()).unwrap(),
+                        accept(&listener),
+                    );
+                    let (head, body) = read_request(&mut tls);
+                    assert!(head.starts_with("POST /v1/pair ") && !head.contains("Authorization:"));
+                    let pair = PairingRequest::parse(&body).unwrap();
+                    assert_eq!(pair.project_id(), expected_project);
+                    assert_eq!(pair.request_id(), request);
+                    assert_eq!(pair.backend_digest(), digest);
+                    let response = PairingResponse::new(
+                        pair.project_id(),
+                        pair.request_id(),
+                        pair.backend_digest(),
+                        expected_bearer.clone(),
+                        if mode == 5 { 1 } else { 60 },
+                    )
+                    .unwrap();
+                    assert!(pair.into_code().into_transfer().as_str() == expected_code);
+                    received.send(()).unwrap();
+                    send_pair_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                    reply(&mut tls, &response.encode().unwrap());
+                }
+                if catalog_rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+                    let mut tls =
+                        StreamOwned::new(ServerConnection::new(cfg).unwrap(), accept(&listener));
+                    let (head, body) = read_request(&mut tls);
+                    assert!(head.starts_with("POST /v1/relay ") && head.contains(&expected_bearer));
+                    let RelayRequest::Catalog(catalog) = RelayRequest::parse(&body).unwrap() else {
+                        panic!("wrong fixture scope")
+                    };
+                    assert_eq!(catalog.project_id(), expected_project);
+                    assert_ne!(catalog.request_id(), request);
+                    reply(
+                        &mut tls,
+                        &RelayResponse::mock_catalog(&catalog).encode().unwrap(),
+                    );
+                }
+            });
+            command(&mut c, Command::ConfirmRelayPairing(approval.clone()), "");
+            received_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(c.screen, Screen::RelayPairingObservation);
+            if mode == 1 {
+                assert!(c.back());
+            }
+            if mode == 2 {
+                c.close_profile_edit();
+            }
+            if mode == 3 {
+                c.store()
+                    .unwrap()
+                    .save(&baseline, Some(baseline.revision()))
+                    .unwrap();
+                c.execute(Command::RefreshRelayPairing, String::new());
+                assert!(!c.error.is_empty());
+            }
+            send_pair.send(()).unwrap();
+            if mode == 0 || mode >= 4 {
+                for _ in 0..100 {
+                    command(&mut c, Command::RefreshRelayPairing, "");
+                    if c.relay_pairing_observation
+                        .as_ref()
+                        .unwrap()
+                        .lease
+                        .is_some()
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let rendered = format!("{:?}", c.presentation().widgets);
+                assert!(
+                    rendered.contains("Short-lived paired catalog lease")
+                        && rendered.contains("No catalog request has been sent")
+                        && !rendered.contains(&code)
+                        && !rendered.contains(&bearer)
+                        && !rendered.contains(&"a".repeat(64))
+                );
+                assert_eq!(
+                    probe.accept().unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+                if mode >= 4 {
+                    if mode == 5 {
+                        std::thread::sleep(Duration::from_millis(1050));
+                        command(&mut c, Command::RefreshRelayPairing, "");
+                        assert!(
+                            c.relay_pairing_observation
+                                .as_ref()
+                                .unwrap()
+                                .lease
+                                .is_none()
+                        );
+                        c.execute(Command::ReviewPairedCatalog, String::new());
+                        assert!(!c.error.is_empty());
+                    }
+                    assert!(c.back());
+                    catalog.send(false).unwrap();
+                    server.join().unwrap();
+                    assert!(
+                        c.relay_pairing_observation.is_none() && c.paired_catalog_review.is_none()
+                    );
+                    assert_eq!(
+                        probe.accept().unwrap_err().kind(),
+                        std::io::ErrorKind::WouldBlock
+                    );
+                    assert_eq!(c.store().unwrap().load(&project).unwrap(), baseline);
+                    continue;
+                }
+                command(&mut c, Command::ReviewPairedCatalog, "");
+                let catalog_approval = c
+                    .paired_catalog_review
+                    .as_ref()
+                    .unwrap()
+                    .digest()
+                    .to_owned();
+                assert_eq!(
+                    probe.accept().unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+                assert!(
+                    format!("{:?}", c.presentation().widgets)
+                        .contains("Authorize one catalog read")
+                );
+                for _ in 0..100 {
+                    if !RELAY_CATALOG_WORKER_BUSY.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                command(&mut c, Command::ConfirmPairedCatalog(catalog_approval), "");
+                catalog.send(true).unwrap();
+                server.join().unwrap();
+                for _ in 0..100 {
+                    command(&mut c, Command::RefreshRelayCatalog, "");
+                    if c.relay_catalog_observation
+                        .as_ref()
+                        .unwrap()
+                        .result
+                        .is_some()
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert_eq!(
+                    c.relay_catalog_observation.as_ref().unwrap().result,
+                    Some(true)
+                );
+                assert!(c.paired_catalog_review.is_none() && c.relay_pairing_observation.is_none());
+                assert!(c.back());
+            } else {
+                catalog.send(false).unwrap();
+                server.join().unwrap();
+                assert_eq!(c.screen, Screen::ProviderReadiness);
+                assert!(c.relay_pairing_observation.is_none() && c.paired_catalog_review.is_none());
+                assert!(
+                    !format!("{:?}", c.presentation().widgets)
+                        .contains("Short-lived paired catalog lease")
+                );
+            }
+            for _ in 0..100 {
+                if !RELAY_CATALOG_WORKER_BUSY.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!RELAY_CATALOG_WORKER_BUSY.load(std::sync::atomic::Ordering::Acquire));
+            if mode != 3 {
+                assert_eq!(c.store().unwrap().load(&project).unwrap(), baseline);
+            }
+            c.close_profile_edit();
+            c.execute(Command::RefreshRelayPairing, String::new());
+            assert!(!c.error.is_empty());
+        }
+    }
+
+    #[cfg(all(feature = "relay-pairing-client", not(target_os = "android")))]
+    #[test]
     fn typed_pairing_review_displays_only_exact_endpoint_metadata_and_drops_expired_scope() {
         use rescue_core::{
-            relay_https_client::{RelayEndpointReview, RelayPairingReview},
+            relay_https_client::{RelayEndpointReview, RelayEnrollmentConfig},
             relay_pairing_protocol::PairingCode,
         };
         use std::time::Duration;
@@ -13753,9 +14426,16 @@ mod tests {
                 include_bytes!("../../../rescue-relay/tests/fixtures/tls/fixture-ca.der"),
             )
             .unwrap();
-            RelayPairingReview::prepare(
-                endpoint,
+            RelayEnrollmentConfig::prepare(
+                endpoint.address(),
+                endpoint.server_name(),
+                include_bytes!("../../../rescue-relay/tests/fixtures/tls/fixture-ca.der"),
                 scope,
+            )
+            .unwrap()
+            .review(endpoint.digest(), scope)
+            .unwrap()
+            .prepare_pairing(
                 "1234567890abcdef1234567890abcdef",
                 PairingCode::from_transfer(code_value.clone()).unwrap(),
                 ttl,
@@ -13774,7 +14454,7 @@ mod tests {
                 && rendered.contains(&digest)
                 && rendered.contains(&project)
                 && rendered.contains("Review expires")
-                && rendered.contains("No enrollment request is sent")
+                && rendered.contains("Authorize one pairing request")
         );
         assert!(
             !rendered.contains(&code_value) && !rendered.contains("No trusted enrollment metadata")
@@ -13783,7 +14463,10 @@ mod tests {
             w,
             Widget::Text(..)
                 | Widget::InfoRow(..)
-                | Widget::Button(_, Command::CloseRelayPairingReview)
+                | Widget::Button(
+                    _,
+                    Command::CloseRelayPairingReview | Command::ConfirmRelayPairing(_)
+                )
         )));
         c.relay_pairing_review.as_mut().unwrap().review =
             Some(make_review("different-workspace", Duration::from_secs(30)));
