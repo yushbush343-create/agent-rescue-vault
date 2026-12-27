@@ -1,9 +1,9 @@
 //! Explicit operator-exported nonsecret enrollment metadata only. No pairing
 //! code, bearer, private key, endpoint fingerprint, or authority in the file.
-use crate::OperatorRunReview;
+use crate::{ApprovedPrivateDeployment, OperatorRunReview};
 use rescue_core::{
     relay_enrollment_journal::RelayEnrollmentJournal,
-    relay_https_client::MAX_ENROLLMENT_METADATA_BYTES,
+    relay_https_client::{MAX_ENROLLMENT_METADATA_BYTES, RelayEnrollmentMetadata},
 };
 use std::{
     fmt, fs,
@@ -119,6 +119,49 @@ impl<'a> ApprovedOperatorProvisioning<'a> {
         private_root: &Path,
         path: &Path,
     ) -> Result<ReviewedInvitationDestination<'a>> {
+        let OperatorProvisioningReview { reviewed, bytes } = self.0;
+        Ok(ReviewedInvitationDestination {
+            destination: OwnedInvitationDestination::review(bytes, private_root, path)?,
+            _reviewed: reviewed,
+        })
+    }
+
+    /// Immediate exact selection and no-clobber export. Use a destination
+    /// review when UI separates file selection and execution.
+    pub fn write_new_file(self, private_root: &Path, path: &Path) -> Result<()> {
+        self.review_file_destination(private_root, path)?.write()
+    }
+}
+
+/// One selected destination; no bytes written until consuming write.
+/// The owner may inspect the selected path, but cannot alter the plan.
+pub struct ReviewedInvitationDestination<'a> {
+    destination: OwnedInvitationDestination,
+    _reviewed: &'a OperatorRunReview,
+}
+impl ReviewedInvitationDestination<'_> {
+    pub fn path(&self) -> &Path {
+        &self.destination.path
+    }
+    pub fn write(self) -> Result<()> {
+        self.destination.write()
+    }
+}
+
+/// Shared owned byte plan: no live relay or pairing capability required.
+/// Only reviewed client-schema bytes are admitted at either call site.
+struct OwnedInvitationDestination {
+    bytes: Vec<u8>,
+    private_root: PathBuf,
+    path: PathBuf,
+    root: fs::Metadata,
+    directory: fs::File,
+}
+impl OwnedInvitationDestination {
+    fn review(bytes: Vec<u8>, private_root: &Path, path: &Path) -> Result<Self> {
+        if bytes.is_empty() || bytes.len() > MAX_ENROLLMENT_METADATA_BYTES {
+            return Err(ProvisioningExportError::InvalidMetadata);
+        }
         if !private_root.is_absolute()
             || !path.is_absolute()
             || path.parent() != Some(private_root)
@@ -151,8 +194,8 @@ impl<'a> ApprovedOperatorProvisioning<'a> {
             return Err(ProvisioningExportError::UnsafeDestination);
         }
         check_root(private_root, &root)?;
-        Ok(ReviewedInvitationDestination {
-            approved: self,
+        Ok(Self {
+            bytes,
             private_root: private_root.to_owned(),
             path: path.to_owned(),
             root,
@@ -160,32 +203,12 @@ impl<'a> ApprovedOperatorProvisioning<'a> {
         })
     }
 
-    /// Immediate exact selection and no-clobber export. Use a destination
-    /// review when UI separates file selection and execution.
-    pub fn write_new_file(self, private_root: &Path, path: &Path) -> Result<()> {
-        self.review_file_destination(private_root, path)?.write()
-    }
-}
-
-/// One selected destination; no bytes written until consuming write.
-/// The owner may inspect the selected path, but cannot alter the plan.
-pub struct ReviewedInvitationDestination<'a> {
-    approved: ApprovedOperatorProvisioning<'a>,
-    private_root: PathBuf,
-    path: PathBuf,
-    root: fs::Metadata,
-    directory: fs::File,
-}
-impl ReviewedInvitationDestination<'_> {
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
     /// Build and sync 0600 data privately, persist without overwriting,
     /// and sync the retained directory. Same-owner concurrent ancestry
     /// replacement outside the trusted-root boundary remains unsupported.
-    pub fn write(self) -> Result<()> {
+    fn write(self) -> Result<()> {
         let Self {
-            approved,
+            bytes,
             private_root,
             path,
             root,
@@ -219,7 +242,7 @@ impl ReviewedInvitationDestination<'_> {
         {
             return Err(ProvisioningExportError::UnsafeDestination);
         }
-        temp.write_all(&approved.0.bytes)
+        temp.write_all(&bytes)
             .map_err(|_| ProvisioningExportError::ExportFailed)?;
         temp.as_file()
             .sync_all()
@@ -243,7 +266,7 @@ impl ReviewedInvitationDestination<'_> {
             || current.uid() != root.uid()
             || current.mode() & 0o7777 != 0o600
             || current.nlink() != 1
-            || current.len() != approved.0.bytes.len() as u64
+            || current.len() != bytes.len() as u64
             || check_root(private_root, &root).is_err()
         {
             return Err(ProvisioningExportError::CreatedDurabilityUnknown);
@@ -253,6 +276,27 @@ impl ReviewedInvitationDestination<'_> {
             .map_err(|_| ProvisioningExportError::CreatedDurabilityUnknown)?;
         Ok(())
     }
+}
+
+/// Consume exact independent private deployment approval and export only
+/// the client enrollment schema. No private key, peer, leaf certificate,
+/// operator scope digest, listener, or enrollment state is accessed/written.
+pub fn write_private_invitation(
+    approved: ApprovedPrivateDeployment,
+    private_root: &Path,
+    path: &Path,
+) -> Result<()> {
+    let plan = approved.plan();
+    let address = plan.network().local();
+    let bytes = RelayEnrollmentMetadata::new(
+        address.into(),
+        &address.ip().to_string(),
+        plan.ca_der(),
+        plan.project_id(),
+    )
+    .and_then(|metadata| metadata.encode())
+    .map_err(|_| ProvisioningExportError::InvalidMetadata)?;
+    OwnedInvitationDestination::review(bytes, private_root, path)?.write()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -492,6 +536,100 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn offline_private_invitation_exports_only_exact_client_metadata_no_clobber() {
+        use crate::{PrivateDeploymentPlan, PrivateRelayNetwork};
+        use rescue_core::relay_https_client::RelayEnrollmentMetadata;
+        const CA: &[u8] = include_bytes!("../tests/fixtures/private-deployment/ca.der");
+        const LEAF: &[u8] = include_bytes!("../tests/fixtures/private-deployment/leaf.der");
+        let network = PrivateRelayNetwork::review(
+            "192.168.77.10:44321".parse().unwrap(),
+            "192.168.77.11".parse().unwrap(),
+        )
+        .unwrap();
+        let plan = || {
+            PrivateDeploymentPlan::prepare(
+                network,
+                "fixture-project",
+                OperatorRunLimits::new(10, 2).unwrap(),
+                CA,
+                LEAF,
+            )
+            .unwrap()
+        };
+        let approve = || {
+            let p = plan();
+            let digest = p.digest().to_owned();
+            p.confirm(&digest).unwrap()
+        };
+        let reviewed = plan();
+        let expected = RelayEnrollmentMetadata::new(
+            network.local().into(),
+            "192.168.77.10",
+            CA,
+            "fixture-project",
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        let r = root();
+        let path = r.path().join("private-invitation.json");
+        write_private_invitation(approve(), r.path(), &path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), expected);
+        assert_eq!(fs::symlink_metadata(&path).unwrap().mode() & 0o7777, 0o600);
+        let parsed: serde_json::Value = serde_json::from_slice(&expected).unwrap();
+        let keys = parsed
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            keys,
+            [
+                "address",
+                "ca_der_hex",
+                "project_id",
+                "server_name",
+                "version"
+            ]
+        );
+        let raw = std::str::from_utf8(&expected).unwrap();
+        assert!(!raw.contains("192.168.77.11"));
+        assert!(!raw.contains(reviewed.digest()));
+        assert!(!raw.contains(reviewed.endpoint_digest()));
+        assert!(
+            RelayEnrollmentMetadata::parse(&expected)
+                .unwrap()
+                .into_config()
+                .unwrap()
+                .review(reviewed.endpoint_digest(), reviewed.project_id())
+                .is_ok()
+        );
+        assert!(write_private_invitation(approve(), r.path(), &path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), expected);
+        let link = r.path().join("link.json");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(write_private_invitation(approve(), r.path(), &link).is_err());
+        let other = root();
+        assert!(
+            write_private_invitation(approve(), r.path(), &other.path().join("outside.json"))
+                .is_err()
+        );
+        fs::set_permissions(other.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            write_private_invitation(approve(), other.path(), &other.path().join("unsafe.json"))
+                .is_err()
+        );
+        assert!(
+            RelayEnrollmentJournal::open(r.path())
+                .unwrap()
+                .list()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn exact_review_private_no_clobber_and_separate_trust() {
         let r = root();

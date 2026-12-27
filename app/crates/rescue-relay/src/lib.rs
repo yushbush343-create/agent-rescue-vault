@@ -83,6 +83,7 @@ mod operator_provisioning;
 pub use operator_provisioning::{
     ApprovedOperatorProvisioning, OperatorProvisioningReview, OperatorProvisioningSummary,
     ProvisioningExportError, ReviewedInvitationDestination, exercise_operator_provisioning_fixture,
+    write_private_invitation,
 };
 
 #[cfg(all(
