@@ -2,7 +2,7 @@
 use rescue_core::relay_https_client::RelayEndpointReview;
 #[test]
 fn exact_endpoint_review_required() {
-    let ca = include_bytes!("fixtures/relay_tls/fixture-ca.der");
+    let ca = include_bytes!("../../rescue-relay/tests/fixtures/tls/fixture-ca.der");
     let reviewed =
         RelayEndpointReview::prepare("127.0.0.1:12345".parse().unwrap(), "127.0.0.1", ca).unwrap();
     assert!(reviewed.confirm("wrong").is_err());
@@ -12,7 +12,7 @@ fn exact_endpoint_review_required() {
 }
 
 use rescue_core::{
-    relay_https_client::RelayClientBearer,
+    relay_https_client::{RelayCatalogReview, RelayClientBearer},
     relay_protocol::{RelayCatalogRequest, RelayRequest, RelayResponse},
 };
 use rustls::{
@@ -27,9 +27,9 @@ use std::{
     time::Duration,
 };
 
-const CA: &[u8] = include_bytes!("fixtures/relay_tls/fixture-ca.der");
-const CERT: &[u8] = include_bytes!("fixtures/relay_tls/fixture-server.der");
-const KEY: &[u8] = include_bytes!("fixtures/relay_tls/fixture-server-key.der");
+const CA: &[u8] = include_bytes!("../../rescue-relay/tests/fixtures/tls/fixture-ca.der");
+const CERT: &[u8] = include_bytes!("../../rescue-relay/tests/fixtures/tls/fixture-server.der");
+const KEY: &[u8] = include_bytes!("../../rescue-relay/tests/fixtures/tls/fixture-server-key.der");
 const ID: &str = "11111111111111111111111111111111";
 
 fn exchange(name: &str, ca: &[u8], valid: bool) {
@@ -89,13 +89,20 @@ fn exchange(name: &str, ca: &[u8], valid: bool) {
         stream.conn.send_close_notify();
         stream.flush().unwrap();
     });
-    let review = RelayEndpointReview::prepare(address, name, ca).unwrap();
+    let review = RelayCatalogReview::prepare(
+        RelayEndpointReview::prepare(address, name, ca).unwrap(),
+        "fixture",
+        ID,
+        Duration::from_secs(30),
+    )
+    .unwrap();
     let digest = review.digest().to_owned();
-    let grant = review.confirm(&digest).unwrap();
     let bearer = RelayClientBearer::new(format!("Bearer {}", "1".repeat(64))).unwrap();
-    let request = RelayRequest::Catalog(RelayCatalogRequest::new("fixture", ID).unwrap());
-    let response = grant.send(bearer, &request);
+    let grant = review.confirm(&digest, bearer).unwrap();
+    let cancellation = grant.cancellation();
+    let response = grant.send();
     assert_eq!(response.is_ok(), valid);
+    assert!(!cancellation.cancel());
     worker.join().unwrap();
 }
 #[test]
@@ -104,7 +111,68 @@ fn verified_tls_fixture_and_wrong_san() {
     exchange("localhost", CA, false);
     exchange(
         "127.0.0.1",
-        include_bytes!("fixtures/relay_tls/fixture-wrong-ca.der"),
+        include_bytes!("../../rescue-relay/tests/fixtures/tls/fixture-unrelated-ca.der"),
         false,
+    );
+}
+
+#[test]
+fn catalog_review_expiry_cancel_and_echo_deny_before_connect() {
+    use rescue_core::relay_https_client::RelayClientError;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let prepare = |project: &str, ttl: Duration| {
+        RelayCatalogReview::prepare(
+            RelayEndpointReview::prepare(address, "127.0.0.1", CA).unwrap(),
+            project,
+            ID,
+            ttl,
+        )
+        .unwrap()
+    };
+    let bearer = || RelayClientBearer::new(format!("Bearer {}", "1".repeat(64))).unwrap();
+    let review = prepare("fixture", Duration::from_secs(30));
+    let old = review.digest().to_owned();
+    drop(review);
+    let review = prepare("fixture", Duration::from_secs(30));
+    assert_ne!(review.digest(), old);
+    assert!(matches!(
+        review.confirm(&old, bearer()),
+        Err(RelayClientError::ReviewMismatch)
+    ));
+    let review = prepare("fixture", Duration::from_secs(30));
+    let digest = review.digest().to_owned();
+    let grant = review.confirm(&digest, bearer()).unwrap();
+    assert!(grant.cancellation().cancel());
+    assert!(matches!(grant.send(), Err(RelayClientError::Cancelled)));
+    let review = prepare("fixture", Duration::from_millis(1));
+    let digest = review.digest().to_owned();
+    thread::sleep(Duration::from_millis(10));
+    assert!(matches!(
+        review.confirm(&digest, bearer()),
+        Err(RelayClientError::Expired)
+    ));
+    let review = prepare("fixture", Duration::from_millis(100));
+    let digest = review.digest().to_owned();
+    let grant = review.confirm(&digest, bearer()).unwrap();
+    thread::sleep(Duration::from_millis(150));
+    assert!(matches!(grant.send(), Err(RelayClientError::Expired)));
+    let endpoint = RelayEndpointReview::prepare(address, "127.0.0.1", CA).unwrap();
+    let digest = endpoint.digest().to_owned();
+    let request = RelayRequest::Catalog(RelayCatalogRequest::new(&"1".repeat(64), ID).unwrap());
+    assert!(matches!(
+        endpoint.confirm(&digest).unwrap().send(bearer(), &request),
+        Err(RelayClientError::CredentialEcho)
+    ));
+    let review = prepare(&"1".repeat(64), Duration::from_secs(30));
+    let digest = review.digest().to_owned();
+    assert!(matches!(
+        review.confirm(&digest, bearer()),
+        Err(RelayClientError::CredentialEcho)
+    ));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
     );
 }

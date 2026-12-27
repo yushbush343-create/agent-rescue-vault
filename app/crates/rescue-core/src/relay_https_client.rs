@@ -1,7 +1,9 @@
 //! Explicit one-shot TLS relay client. No provider credentials, DNS discovery,
 //! plaintext fallback, proxy, redirects or automatic retries. The reviewed CA
 //! is the only trust anchor; normal rustls SAN and certificate validation apply.
-use crate::relay_protocol::{MAX_RELAY_WIRE_BYTES, RelayRequest, RelayResponse};
+use crate::relay_protocol::{
+    MAX_RELAY_WIRE_BYTES, RelayCatalogRequest, RelayRequest, RelayResponse,
+};
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore, StreamOwned,
     pki_types::{CertificateDer, ServerName},
@@ -9,7 +11,10 @@ use rustls::{
 use std::{
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
     time::{Duration, Instant},
 };
 use thiserror::Error;
@@ -27,6 +32,14 @@ pub enum RelayClientError {
     ReviewMismatch,
     #[error("invalid scoped relay bearer")]
     InvalidBearer,
+    #[error("relay request or endpoint contains the scoped credential")]
+    CredentialEcho,
+    #[error("relay catalog review expired")]
+    Expired,
+    #[error("relay catalog dispatch cancelled")]
+    Cancelled,
+    #[error("relay catalog review unavailable")]
+    ReviewUnavailable,
     #[error("credentialed relay logging is not disabled")]
     LoggingUnsafe,
     #[error("relay HTTPS transport unavailable; outcome unknown, no retry")]
@@ -135,6 +148,144 @@ impl RelayEndpointReview {
 }
 pub struct ApprovedRelayEndpoint(RelayEndpointReview);
 
+const MAX_CATALOG_REVIEW_TTL: Duration = Duration::from_secs(120);
+const PENDING: u8 = 0;
+const CANCELLED: u8 = 1;
+const DISPATCHED: u8 = 2;
+
+/// Honest cancellation boundary: true only when cancellation won before the
+/// consuming dispatch. Once dispatch wins, it may be in flight.
+#[derive(Clone)]
+pub struct RelayCatalogCancellation(Arc<AtomicU8>);
+impl RelayCatalogCancellation {
+    pub fn cancel(&self) -> bool {
+        self.0
+            .compare_exchange(PENDING, CANCELLED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
+/// Ephemeral catalog-only review. Random nonce prevents an earlier review
+/// digest from authorizing a newly prepared identical request.
+pub struct RelayCatalogReview {
+    endpoint: RelayEndpointReview,
+    request: RelayCatalogRequest,
+    expires: Instant,
+    digest: String,
+}
+impl RelayCatalogReview {
+    pub fn prepare(
+        endpoint: RelayEndpointReview,
+        project_id: &str,
+        request_id: &str,
+        ttl: Duration,
+    ) -> Result<Self, RelayClientError> {
+        if ttl.is_zero() || ttl > MAX_CATALOG_REVIEW_TTL {
+            return Err(RelayClientError::Expired);
+        }
+        let expires = Instant::now()
+            .checked_add(ttl)
+            .ok_or(RelayClientError::Expired)?;
+        let request = RelayCatalogRequest::new(project_id, request_id)
+            .map_err(|_| RelayClientError::ReviewUnavailable)?;
+        let mut nonce = [0; 32];
+        getrandom::fill(&mut nonce).map_err(|_| RelayClientError::ReviewUnavailable)?;
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"agent-rescue/relay-catalog-consent/v1\0");
+        hash.update(endpoint.digest().as_bytes());
+        hash.update(request.digest().as_bytes());
+        hash.update(&nonce);
+        hash.update(&ttl.as_nanos().to_le_bytes());
+        Ok(Self {
+            endpoint,
+            request,
+            expires,
+            digest: hash.finalize().to_hex().to_string(),
+        })
+    }
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+    pub fn project_id(&self) -> &str {
+        self.request.project_id()
+    }
+    pub fn request_id(&self) -> &str {
+        self.request.request_id()
+    }
+    pub fn endpoint(&self) -> &RelayEndpointReview {
+        &self.endpoint
+    }
+    pub fn confirm(
+        self,
+        approved_digest: &str,
+        bearer: RelayClientBearer,
+    ) -> Result<AuthorizedRelayCatalog, RelayClientError> {
+        if self.digest != approved_digest {
+            return Err(RelayClientError::ReviewMismatch);
+        }
+        if Instant::now() >= self.expires {
+            return Err(RelayClientError::Expired);
+        }
+        let request = RelayRequest::Catalog(self.request);
+        let body = Zeroizing::new(request.encode().map_err(|_| RelayClientError::Response)?);
+        reject_echo(&self.endpoint, &bearer, &body)?;
+        Ok(AuthorizedRelayCatalog {
+            endpoint: ApprovedRelayEndpoint(self.endpoint),
+            request,
+            bearer,
+            expires: self.expires,
+            cancellation: RelayCatalogCancellation(Arc::new(AtomicU8::new(PENDING))),
+        })
+    }
+}
+
+/// Exact one-shot catalog dispatch; no text/generation or automatic retry.
+pub struct AuthorizedRelayCatalog {
+    endpoint: ApprovedRelayEndpoint,
+    request: RelayRequest,
+    bearer: RelayClientBearer,
+    expires: Instant,
+    cancellation: RelayCatalogCancellation,
+}
+impl AuthorizedRelayCatalog {
+    pub fn cancellation(&self) -> RelayCatalogCancellation {
+        self.cancellation.clone()
+    }
+    pub fn send(self) -> Result<RelayResponse, RelayClientError> {
+        if Instant::now() >= self.expires {
+            self.cancellation.cancel();
+            return Err(RelayClientError::Expired);
+        }
+        self.cancellation
+            .0
+            .compare_exchange(PENDING, DISPATCHED, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| RelayClientError::Cancelled)?;
+        self.endpoint
+            .send_until(self.bearer, &self.request, Some(self.expires))
+    }
+}
+
+fn reject_echo(
+    endpoint: &RelayEndpointReview,
+    bearer: &RelayClientBearer,
+    body: &[u8],
+) -> Result<(), RelayClientError> {
+    let token = bearer
+        .0
+        .strip_prefix("Bearer ")
+        .ok_or(RelayClientError::InvalidBearer)?
+        .as_bytes();
+    let contains = |value: &[u8]| {
+        value
+            .windows(token.len())
+            .any(|window| window.eq_ignore_ascii_case(token))
+    };
+    if contains(body) || contains(endpoint.server_name.as_bytes()) {
+        return Err(RelayClientError::CredentialEcho);
+    }
+    Ok(())
+}
+
 struct DeadlineSocket {
     socket: TcpStream,
     deadline: Instant,
@@ -217,13 +368,27 @@ impl ApprovedRelayEndpoint {
         bearer: RelayClientBearer,
         request: &RelayRequest,
     ) -> Result<RelayResponse, RelayClientError> {
+        self.send_until(bearer, request, None)
+    }
+    fn send_until(
+        self,
+        bearer: RelayClientBearer,
+        request: &RelayRequest,
+        expires: Option<Instant>,
+    ) -> Result<RelayResponse, RelayClientError> {
         if log::STATIC_MAX_LEVEL != log::LevelFilter::Off {
             return Err(RelayClientError::LoggingUnsafe);
         }
         let body = Zeroizing::new(request.encode().map_err(|_| RelayClientError::Response)?);
         let endpoint = self.0;
-        let deadline = Instant::now() + TIMEOUT;
-        let socket = TcpStream::connect_timeout(&endpoint.address, TIMEOUT).map_err(transport)?;
+        reject_echo(&endpoint, &bearer, &body)?;
+        let now = Instant::now();
+        let deadline = expires.map_or(now + TIMEOUT, |expiry| expiry.min(now + TIMEOUT));
+        let remaining = deadline
+            .checked_duration_since(now)
+            .filter(|d| !d.is_zero())
+            .ok_or(RelayClientError::Expired)?;
+        let socket = TcpStream::connect_timeout(&endpoint.address, remaining).map_err(transport)?;
         let mut socket = DeadlineSocket { socket, deadline };
         let mut tls = ClientConnection::new(endpoint.config, endpoint.name)
             .map_err(|_| RelayClientError::Transport)?;
@@ -231,6 +396,9 @@ impl ApprovedRelayEndpoint {
         // TLS chain and SAN verification.
         while tls.is_handshaking() {
             tls.complete_io(&mut socket).map_err(transport)?;
+        }
+        if expires.is_some_and(|expiry| Instant::now() >= expiry) {
+            return Err(RelayClientError::Expired);
         }
         let mut stream = StreamOwned::new(tls, socket);
         let head = format!(
