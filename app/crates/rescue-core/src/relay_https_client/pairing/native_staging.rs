@@ -147,6 +147,90 @@ mod tests {
         (metadata, fingerprint)
     }
     #[test]
+    fn actual_encoded_certificate_hex_code_echo_denied_at_even_and_odd_offsets() {
+        let (metadata, fingerprint) = fixture("project");
+        let encoded = CA
+            .iter()
+            .take(18)
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        for offset in [0, 1] {
+            let stage = NativePairingStaging::review(
+                &metadata,
+                &fingerprint,
+                "project",
+                Duration::from_secs(30),
+            )
+            .unwrap();
+            let token = stage.digest().to_owned();
+            let code = encoded.as_bytes()[offset..offset + 32].to_vec();
+            assert!(matches!(
+                stage.prepare_code(&token, "project", code),
+                Err(RelayClientError::CredentialEcho)
+            ));
+        }
+    }
+
+    #[test]
+    fn malformed_untrusted_metadata_never_echoes_credentials_in_errors() {
+        let (metadata, fp) = fixture("project");
+        let secret = "sk-synthetic-fixture-only";
+        let base = std::str::from_utf8(&metadata).unwrap();
+        let unknown = base.replacen("{", &format!("{{\"authorization\":\"{secret}\","), 1);
+        let duplicate = base.replacen("{", "{\"version\":1,", 1);
+        let escaped = base.replace("\"project\"", "\"pro\\u006aect\"");
+        let mut invalid_utf8 = metadata.clone();
+        invalid_utf8.push(0xff);
+        for raw in [
+            unknown.into_bytes(),
+            duplicate.into_bytes(),
+            escaped.into_bytes(),
+            invalid_utf8,
+        ] {
+            let result =
+                NativePairingStaging::review(&raw, &fp, "project", Duration::from_secs(30));
+            let error = match result {
+                Err(error) => error,
+                Ok(_) => panic!("malformed enrollment accepted"),
+            };
+            assert!(!error.to_string().contains(secret));
+        }
+    }
+
+    #[test]
+    fn loopback_observes_no_connections_before_explicit_send() {
+        use std::{io::ErrorKind, net::TcpListener};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let metadata = RelayEnrollmentMetadata::new(address, "localhost", CA, "project")
+            .unwrap()
+            .encode()
+            .unwrap();
+        let fp = RelayEndpointReview::prepare(address, "localhost", CA)
+            .unwrap()
+            .digest()
+            .to_owned();
+        let no_connection =
+            || assert!(matches!(listener.accept(),Err(e) if e.kind()==ErrorKind::WouldBlock));
+        let stage =
+            NativePairingStaging::review(&metadata, &fp, "project", Duration::from_secs(30))
+                .unwrap();
+        no_connection();
+        let token = stage.digest().to_owned();
+        let review = stage
+            .prepare_code(&token, "project", vec![b'a'; 32])
+            .unwrap();
+        no_connection();
+        let approved = review.digest().to_owned();
+        let authorized = review.confirm(&approved).unwrap();
+        no_connection();
+        assert!(authorized.cancellation().cancel());
+        drop(authorized);
+        no_connection();
+    }
+
+    #[test]
     fn strict_independent_stage_and_fresh_request_id_without_network() {
         let (metadata, fingerprint) = fixture("project");
         let make = || {

@@ -43,7 +43,7 @@ impl RelayEnrollmentMetadata {
         })
     }
     pub fn encode(&self) -> Result<Vec<u8>, RelayClientError> {
-        let mut hex = String::with_capacity(self.ca.len() * 2);
+        let mut hex = Zeroizing::new(String::with_capacity(self.ca.len() * 2));
         for byte in self.ca.iter() {
             write!(&mut hex, "{byte:02x}").map_err(|_| RelayClientError::InvalidEndpoint)?;
         }
@@ -86,7 +86,7 @@ impl RelayEnrollmentMetadata {
             b'a'..=b'f' => Some(v - b'a' + 10),
             _ => None,
         };
-        let mut ca = Vec::with_capacity(hex.len() / 2);
+        let mut ca = Zeroizing::new(Vec::with_capacity(hex.len() / 2));
         for pair in hex.as_chunks::<2>().0 {
             let hi = nibble(pair[0]).ok_or(RelayClientError::InvalidEndpoint)?;
             let lo = nibble(pair[1]).ok_or(RelayClientError::InvalidEndpoint)?;
@@ -111,6 +111,24 @@ impl RelayEnrollmentMetadata {
             .ca
             .windows(raw.len())
             .any(|window| window.eq_ignore_ascii_case(raw))
+        {
+            return Err(RelayClientError::CredentialEcho);
+        }
+        // The public wire field is lowercase hexadecimal. A pairing code
+        // may be echoed in that representation even if the decoded DER
+        // contains binary bytes, not ASCII. Match every nibble alignment,
+        // without allocating the hex string or a second secret buffer.
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let encoded_len = self.ca.len() * 2;
+        if encoded_len >= raw.len()
+            && (0..=encoded_len - raw.len()).any(|start| {
+                raw.iter().enumerate().all(|(offset, expected)| {
+                    let index = start + offset;
+                    let b = self.ca[index / 2];
+                    let nibble = if index % 2 == 0 { b >> 4 } else { b & 0xf };
+                    HEX[nibble as usize] == *expected
+                })
+            })
         {
             return Err(RelayClientError::CredentialEcho);
         }
