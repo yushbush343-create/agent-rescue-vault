@@ -300,3 +300,109 @@ fn concurrent_same_destination_is_atomic_noclobber_and_parent_alias_is_refused()
     );
     assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
 }
+
+#[test]
+fn readback_binds_reviewed_plan_manifest_bytes_and_exact_observed_private_subset() {
+    let root = tempdir().unwrap();
+    let parent = private_parent(root.path());
+    let (repo, snap) = fixture(root.path());
+    let selections = [
+        selected(&snap, "Docs/Note.md"),
+        selected(&snap, "Docs/Umñ.md"),
+    ];
+    let make = || {
+        prepare_private_checkout(&snap, snap.source().commit_id(), "checked", &selections).unwrap()
+    };
+    let plan = make();
+    let digest = plan.digest().to_owned();
+    assert!(plan.verify_published(&parent, &digest).is_err()); // no directory
+    plan.confirm(&digest).unwrap().materialize(&parent).unwrap();
+    let expected = make();
+    let output = parent.join("checked");
+    let manifest = output.join(".agent-rescue-checkout.json");
+    let manifest_before = fs::read(&manifest).unwrap();
+    let index_before = fs::read(repo.join(".git/index")).unwrap();
+    let report = expected.verify_published(&parent, &digest).unwrap();
+    assert_eq!(report.verified_notes(), 2);
+    assert_eq!(
+        report.verified_bytes(),
+        b"exact nested note\r\n".len() + "UTF-8 private note\n".len()
+    );
+    assert_eq!(report.verified_directories(), 2);
+    assert_eq!(fs::read(&manifest).unwrap(), manifest_before);
+    assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index_before);
+    assert!(expected.verify_published(&parent, &"0".repeat(64)).is_err());
+
+    let mut reformatted = manifest_before.clone();
+    reformatted.push(b'\n');
+    fs::write(&manifest, &reformatted).unwrap();
+    assert!(expected.verify_published(&parent, &digest).is_err()); // exact manifest bytes
+    assert_eq!(fs::read(&manifest).unwrap(), reformatted);
+    fs::write(&manifest, &manifest_before).unwrap();
+    let note = output.join("Docs/Note.md");
+    fs::write(&note, b"edited nested note\r\n").unwrap();
+    assert!(expected.verify_published(&parent, &digest).is_err());
+    assert_eq!(fs::read(&note).unwrap(), b"edited nested note\r\n");
+    fs::write(&note, b"exact nested note\r\n").unwrap();
+    fs::write(output.join("Docs/New.md"), b"unreviewed note").unwrap();
+    assert!(expected.verify_published(&parent, &digest).is_err());
+    assert_eq!(
+        fs::read(output.join("Docs/New.md")).unwrap(),
+        b"unreviewed note"
+    );
+    fs::remove_file(output.join("Docs/New.md")).unwrap();
+    fs::create_dir(output.join("unexpected-dir")).unwrap();
+    assert!(expected.verify_published(&parent, &digest).is_err());
+    fs::remove_dir(output.join("unexpected-dir")).unwrap();
+    fs::remove_file(&note).unwrap();
+    assert!(expected.verify_published(&parent, &digest).is_err());
+    assert!(!note.exists());
+}
+
+#[test]
+fn readback_rejects_aliases_nonregular_and_hardlinked_files_without_following() {
+    let root = tempdir().unwrap();
+    let parent = private_parent(root.path());
+    let (_, snap) = fixture(root.path());
+    let selections = [selected(&snap, "Docs/Note.md")];
+    let make = || {
+        prepare_private_checkout(&snap, snap.source().commit_id(), "checked", &selections).unwrap()
+    };
+    let plan = make();
+    let digest = plan.digest().to_owned();
+    plan.confirm(&digest).unwrap().materialize(&parent).unwrap();
+    let expected = make();
+    let output = parent.join("checked");
+    let note = output.join("Docs/Note.md");
+    let alias = root.path().join("parent-alias");
+    std::os::unix::fs::symlink(&parent, &alias).unwrap();
+    assert!(expected.verify_published(&alias, &digest).is_err());
+    let outside = root.path().join("outside");
+    fs::write(&outside, b"exact nested note\r\n").unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::remove_file(&note).unwrap();
+    std::os::unix::fs::symlink(&outside, &note).unwrap();
+    assert!(expected.verify_published(&parent, &digest).is_err());
+    fs::remove_file(&note).unwrap();
+    fs::hard_link(&outside, &note).unwrap();
+    assert!(expected.verify_published(&parent, &digest).is_err());
+    fs::remove_file(&note).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&note)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(expected.verify_published(&parent, &digest).is_err());
+    assert_eq!(fs::read(&outside).unwrap(), b"exact nested note\r\n");
+    fs::remove_file(&note).unwrap();
+    fs::write(&note, b"exact nested note\r\n").unwrap();
+    fs::set_permissions(&note, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(expected.verify_published(&parent, &digest).is_err()); // private mode changed
+    fs::set_permissions(&note, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(expected.verify_published(&parent, &digest).is_ok());
+    fs::rename(output.join("Docs"), output.join("Moved")).unwrap();
+    std::os::unix::fs::symlink(output.join("Moved"), output.join("Docs")).unwrap();
+    assert!(expected.verify_published(&parent, &digest).is_err());
+}

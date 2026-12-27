@@ -83,6 +83,26 @@ pub struct PrivateCheckoutPlan {
 /// A consumed review, still not permission to choose an arbitrary parent
 /// directory. The platform must separately authorize the app-private root.
 pub struct ApprovedPrivateCheckout(PrivateCheckoutPlan);
+/// Count-only success observation of the complete selected subset. No
+/// private paths, body bytes or stored manifest content are exposed.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CheckoutReadback {
+    verified_notes: usize,
+    verified_bytes: usize,
+    verified_directories: usize,
+}
+impl CheckoutReadback {
+    pub fn verified_notes(&self) -> usize {
+        self.verified_notes
+    }
+    pub fn verified_bytes(&self) -> usize {
+        self.verified_bytes
+    }
+    /// Includes the published subset root and each selected nested directory.
+    pub fn verified_directories(&self) -> usize {
+        self.verified_directories
+    }
+}
 pub struct MaterializedPrivateCheckout {
     manifest: CheckoutManifest,
     durability_confirmed: bool,
@@ -196,6 +216,31 @@ impl PrivateCheckoutPlan {
     pub fn digest(&self) -> &str {
         &self.digest
     }
+    /// Compare a published subset against the retained reviewed plan without
+    /// creating a lock, writing, following aliases, or reading unplanned files.
+    /// Success is a point-in-time observation, not a durable receipt or proof
+    /// of who wrote the directory. Concurrent changes may invalidate it.
+    pub fn verify_published(
+        &self,
+        private_parent: &Path,
+        reviewed_digest: &str,
+    ) -> io::Result<CheckoutReadback> {
+        if self.digest != reviewed_digest {
+            return Err(invalid("private checkout review digest mismatch"));
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            materialize::verify(self, private_parent)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = private_parent;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "private checkout readback unsupported",
+            ))
+        }
+    }
     /// Explicit consuming review check. A digest identifies exact planned
     /// bytes and metadata, not user assent or destination permission itself.
     pub fn confirm(self, reviewed_digest: &str) -> io::Result<ApprovedPrivateCheckout> {
@@ -231,7 +276,7 @@ mod materialize {
         collections::BTreeSet,
         ffi::CString,
         fs::{self, File, Metadata, OpenOptions},
-        io::Write,
+        io::{Read, Write},
         os::{
             fd::{AsRawFd, FromRawFd},
             unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -328,6 +373,260 @@ mod materialize {
         file.write_all(bytes)?;
         file.sync_all()?;
         Ok(())
+    }
+
+    /// Bounded in-memory trie of the exact expected file/directory namespace.
+    /// Manifest bytes are reconstructed from the retained plan, never parsed
+    /// out of the disk copy or treated as independent authority.
+    #[derive(Default)]
+    struct ExpectedDirectory<'a> {
+        children: std::collections::BTreeMap<&'a str, ExpectedEntry<'a>>,
+    }
+    enum ExpectedEntry<'a> {
+        Directory(ExpectedDirectory<'a>),
+        File(&'a [u8]),
+    }
+    impl<'a> ExpectedDirectory<'a> {
+        fn insert(&mut self, path: &'a str, bytes: &'a [u8]) -> io::Result<()> {
+            if let Some((head, tail)) = path.split_once('/') {
+                match self
+                    .children
+                    .entry(head)
+                    .or_insert_with(|| ExpectedEntry::Directory(ExpectedDirectory::default()))
+                {
+                    ExpectedEntry::Directory(dir) => dir.insert(tail, bytes),
+                    ExpectedEntry::File(_) => Err(invalid("invalid expected checkout namespace")),
+                }
+            } else if self
+                .children
+                .insert(path, ExpectedEntry::File(bytes))
+                .is_some()
+            {
+                Err(invalid("duplicate expected checkout entry"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn metadata_stable(a: &Metadata, b: &Metadata) -> bool {
+        same(a, b)
+            && a.len() == b.len()
+            && a.mode() == b.mode()
+            && a.nlink() == b.nlink()
+            && a.uid() == b.uid()
+            && a.mtime() == b.mtime()
+            && a.mtime_nsec() == b.mtime_nsec()
+            && a.ctime() == b.ctime()
+            && a.ctime_nsec() == b.ctime_nsec()
+    }
+
+    /// Own a DIR stream and close its duplicated descriptor on every path.
+    struct DirStream(*mut libc::DIR);
+    impl Drop for DirStream {
+        fn drop(&mut self) {
+            unsafe { libc::closedir(self.0) };
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe fn errno_pointer() -> *mut libc::c_int {
+        unsafe { libc::__errno_location() }
+    }
+    #[cfg(target_os = "android")]
+    unsafe fn errno_pointer() -> *mut libc::c_int {
+        unsafe { libc::__errno() }
+    }
+
+    /// Use a new directory stream rooted at the same descriptor, not a path
+    /// traversal through /proc or the caller's potentially changed path.
+    /// Only planned names are retained, and enumeration stops at the first
+    /// unexpected entry. A null read with errno is not treated as EOF.
+    fn verify_names(dir: &File, expected: &ExpectedDirectory<'_>) -> io::Result<()> {
+        let dot = c".";
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                dot.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let raw = unsafe { libc::fdopendir(fd) };
+        if raw.is_null() {
+            let err = io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(err);
+        }
+        let stream = DirStream(raw);
+        let mut seen = BTreeSet::new();
+        loop {
+            let errno = unsafe { errno_pointer() };
+            unsafe { *errno = 0 };
+            let entry = unsafe { libc::readdir(stream.0) };
+            if entry.is_null() {
+                if unsafe { *errno } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                break;
+            }
+            let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }
+                .to_str()
+                .map_err(|_| invalid("unexpected checkout entry"))?;
+            if matches!(name, "." | "..") {
+                continue;
+            }
+            let Some((known, _)) = expected.children.get_key_value(name) else {
+                return Err(invalid("unexpected checkout entry"));
+            };
+            if !seen.insert(*known) {
+                return Err(invalid("duplicate checkout entry during readback"));
+            }
+        }
+        if seen.len() != expected.children.len() {
+            return Err(invalid("missing checkout entry"));
+        }
+        Ok(())
+    }
+
+    fn open_private_read_file(dir: &File, name: &str) -> io::Result<File> {
+        let name = component(name)?;
+        // Preflight a non-following stat to avoid opening known devices or
+        // FIFOs; O_NONBLOCK prevents a raced FIFO from blocking open.
+        let mut raw = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                raw.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let selected = unsafe { raw.assume_init() };
+        if selected.st_mode & libc::S_IFMT != libc::S_IFREG || selected.st_nlink != 1 {
+            return Err(invalid("unsupported checkout file type"));
+        }
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        let meta = file.metadata()?;
+        #[allow(clippy::unnecessary_cast)]
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.mode() & 0o177 != 0
+            || meta.uid() != unsafe { libc::geteuid() }
+            || selected.st_dev as u64 != meta.dev()
+            || selected.st_ino as u64 != meta.ino()
+        {
+            return Err(invalid("unsafe or changed checkout file"));
+        }
+        Ok(file)
+    }
+
+    fn verify_file(dir: &File, name: &str, expected: &[u8]) -> io::Result<Metadata> {
+        let file = open_private_read_file(dir, name)?;
+        let before = file.metadata()?;
+        if before.len() != expected.len() as u64 {
+            return Err(invalid("checkout file differs from reviewed bytes"));
+        }
+        let mut bytes = Vec::new();
+        (&file)
+            .take(expected.len() as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        let after = file.metadata()?;
+        if bytes != expected
+            || !metadata_stable(&before, &after)
+            || !metadata_stable(&after, &open_private_read_file(dir, name)?.metadata()?)
+        {
+            return Err(invalid("checkout file differs or changed during readback"));
+        }
+        Ok(after)
+    }
+
+    fn verify_directory(
+        dir: &File,
+        expected: &ExpectedDirectory<'_>,
+    ) -> io::Result<(usize, Metadata)> {
+        let before = dir.metadata()?;
+        verify_names(dir, expected)?;
+        let mut directories = 1;
+        let mut observations = Vec::with_capacity(expected.children.len());
+        for (&name, child) in &expected.children {
+            match child {
+                ExpectedEntry::Directory(sub) => {
+                    let (count, meta) = verify_directory(&open_dir(dir, name)?, sub)?;
+                    directories += count;
+                    observations.push((name, true, meta));
+                }
+                ExpectedEntry::File(bytes) => {
+                    observations.push((name, false, verify_file(dir, name, bytes)?));
+                }
+            }
+        }
+        // Reopen every child and check metadata after sibling observation.
+        // This catches ordinary replacement races but cannot make independent
+        // filesystem reads a permanent or atomic snapshot.
+        verify_names(dir, expected)?;
+        for (name, is_dir, old) in observations {
+            let current = if is_dir {
+                open_dir(dir, name)?
+            } else {
+                open_private_read_file(dir, name)?
+            };
+            if !metadata_stable(&old, &current.metadata()?) {
+                return Err(invalid("checkout entry changed during readback"));
+            }
+        }
+        let after = dir.metadata()?;
+        if !metadata_stable(&before, &after) {
+            return Err(invalid("checkout directory changed during readback"));
+        }
+        Ok((directories, after))
+    }
+
+    pub(super) fn verify(
+        plan: &PrivateCheckoutPlan,
+        parent_path: &Path,
+    ) -> io::Result<CheckoutReadback> {
+        let manifest = manifest_bytes(&plan.manifest)?;
+        let mut expected = ExpectedDirectory::default();
+        expected.insert(MANIFEST_NAME, &manifest)?;
+        for (entry, bytes) in plan.manifest.entries.iter().zip(&plan.bodies) {
+            expected.insert(entry.path(), bytes)?;
+        }
+        let (canonical, parent) = open_parent(parent_path)?;
+        let root = open_dir(&parent, plan.manifest.destination_id())?;
+        let (verified_directories, observed) = verify_directory(&root, &expected)?;
+        if !same(&parent.metadata()?, &fs::symlink_metadata(&canonical)?)
+            || !same(
+                &parent.metadata()?,
+                &open_parent(parent_path)?.1.metadata()?,
+            )
+            || !metadata_stable(
+                &observed,
+                &open_dir(&parent, plan.manifest.destination_id())?.metadata()?,
+            )
+        {
+            return Err(invalid("checkout identity changed during readback"));
+        }
+        Ok(CheckoutReadback {
+            verified_notes: plan.manifest.entries.len(),
+            verified_bytes: plan.bodies.iter().map(Vec::len).sum(),
+            verified_directories,
+        })
     }
 
     /// All writes happen under a freshly created, exclusively owned staging

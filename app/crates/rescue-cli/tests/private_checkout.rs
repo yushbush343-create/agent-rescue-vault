@@ -294,3 +294,62 @@ fn concurrent_same_destination_only_one_publish_and_no_overwrite_or_stage_leftov
     assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
     assert!(!store.exists());
 }
+
+#[test]
+fn published_subset_readback_is_count_only_and_detects_tampering_without_repairs() {
+    let root = tempdir().unwrap();
+    let store = root.path().join("absent-store");
+    let parent = private_parent(root.path(), "isolated");
+    let f = fixture(root.path());
+    let text = success(preview(
+        &store,
+        &f,
+        "checked",
+        &["Docs/Note.md", &f.note, "Docs/Second.md", &f.second],
+    ));
+    let reviewed = digest(&text);
+    success(
+        materialize(&store, &f, "checked", &parent, reviewed)
+            .output()
+            .unwrap(),
+    );
+    let verify = |given: &str| {
+        start(&store, &f, "verify-pack-private-checkout", "checked")
+            .arg(&parent)
+            .arg(given)
+            .args(["Docs/Note.md", &f.note, "Docs/Second.md", &f.second])
+            .output()
+            .unwrap()
+    };
+    let subset = parent.join("checked");
+    let manifest = subset.join(".agent-rescue-checkout.json");
+    let manifest_before = fs::read(&manifest).unwrap();
+    let note = subset.join("Docs/Note.md");
+    let note_before = fs::read(&note).unwrap();
+    let result = success(verify(reviewed));
+    assert!(result.contains("Verified selected notes: 2"));
+    assert!(result.contains("Verified note bytes: 39"));
+    assert!(result.contains("Verified directories: 2"));
+    assert!(result.contains("Manifest: exact match"));
+    assert!(result.contains("not full Git checkout"));
+    assert!(!result.contains("Docs/Note.md"));
+    assert!(!result.contains("private selected body"));
+    assert!(!result.contains("fixture-owner"));
+    assert_eq!(fs::read(&manifest).unwrap(), manifest_before);
+    assert_eq!(fs::read(&note).unwrap(), note_before);
+    assert!(!store.exists());
+    assert!(!verify(&"0".repeat(64)).status.success());
+    fs::write(&note, b"tampered").unwrap();
+    let failed = verify(reviewed);
+    assert!(!failed.status.success());
+    assert!(failed.stdout.is_empty());
+    assert_eq!(fs::read(&note).unwrap(), b"tampered");
+    fs::write(&note, &note_before).unwrap();
+    fs::write(subset.join("Extra.md"), b"unsolicited").unwrap();
+    let failed = verify(reviewed);
+    assert!(!failed.status.success());
+    assert!(failed.stdout.is_empty());
+    assert_eq!(fs::read(subset.join("Extra.md")).unwrap(), b"unsolicited");
+    assert_eq!(fs::read(&manifest).unwrap(), manifest_before);
+    assert!(!store.exists());
+}
