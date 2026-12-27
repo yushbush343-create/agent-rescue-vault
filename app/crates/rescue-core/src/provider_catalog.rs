@@ -121,7 +121,8 @@ struct Envelope {
     checksum: String,
 }
 
-fn credential_shaped(value: &str) -> bool {
+// Preserve the original shape restriction while reading historical records.
+fn legacy_credential_shaped(value: &str) -> bool {
     // This is a conservative input filter, NOT a secret detector. The user
     // must use non-secret descriptive labels; arbitrary secret strings cannot
     // reliably be recognized by syntax alone.
@@ -148,6 +149,50 @@ fn credential_shaped(value: &str) -> bool {
             || word.split(['-', '_']).any(|segment| segment.len() > 24)
     })
 }
+// Registration-only tightening; existing W1 records are not silently
+// changed or erased. This is a shape filter, not a universal secret detector.
+fn credential_shaped(value: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "sk-",
+        "sk_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "xapp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+        "aiza",
+        "eyj",
+        "bearer",
+        "api_key",
+        "apikey",
+        "api key",
+        "token_",
+        "token-",
+        "secret_",
+        "secret-",
+        "password_",
+    ];
+    let lower = value.to_ascii_lowercase();
+    legacy_credential_shaped(value)
+        || value.contains('@')
+        || value.contains("://")
+        || PREFIXES.iter().any(|prefix| {
+            lower.match_indices(prefix).any(|(offset, _)| {
+                offset == 0 || !lower.as_bytes()[offset - 1].is_ascii_alphanumeric()
+            })
+        })
+        || value
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|s| s.len() > 24)
+}
 fn validate_id(id: &str) -> Result<()> {
     if id.is_empty()
         || id.len() > 32
@@ -155,7 +200,7 @@ fn validate_id(id: &str) -> Result<()> {
         || !id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        || credential_shaped(id)
+        || legacy_credential_shaped(id)
     {
         return Err(invalid());
     }
@@ -170,7 +215,7 @@ fn validate_label(label: &str) -> Result<()> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'_'))
         || !label.bytes().any(|b| b.is_ascii_alphabetic())
-        || credential_shaped(label)
+        || legacy_credential_shaped(label)
     {
         return Err(invalid());
     }
@@ -211,6 +256,13 @@ impl Registry {
     }
 }
 
+// Same verified Android-only filesDir exception as checkout_private_root.
+// The platform supplies a trusted app root; mode alone is not authority.
+#[cfg(unix)]
+fn root_permissions_ok(mode: u32, uid: u32, gid: u32, euid: u32, egid: u32, android: bool) -> bool {
+    uid == euid
+        && (mode & 0o022 == 0 || (android && mode & 0o7777 == 0o771 && uid == gid && gid == egid))
+}
 #[derive(PartialEq, Eq)]
 struct RootIdentity {
     path: PathBuf,
@@ -235,9 +287,14 @@ impl RootIdentity {
         {
             use std::os::unix::fs::MetadataExt;
             let resolved = fs::symlink_metadata(&canonical)?;
-            if meta.uid() != unsafe { libc::geteuid() }
-                || meta.mode() & 0o022 != 0
-                || meta.dev() != resolved.dev()
+            if !root_permissions_ok(
+                meta.mode(),
+                meta.uid(),
+                meta.gid(),
+                unsafe { libc::geteuid() },
+                unsafe { libc::getegid() },
+                cfg!(target_os = "android"),
+            ) || meta.dev() != resolved.dev()
                 || meta.ino() != resolved.ino()
             {
                 return Err(invalid());
@@ -397,6 +454,9 @@ impl ProviderProfileStore {
     ) -> Result<ProviderProfileSnapshot> {
         validate_id(id)?;
         validate_label(label)?;
+        if credential_shaped(id) || credential_shaped(label) {
+            return Err(invalid());
+        }
         self.change(expected_revision, |r| {
             if r.profiles.len() >= MAX_PROVIDER_PROFILES {
                 return Err(invalid());
@@ -630,6 +690,87 @@ mod tests {
         assert!(store.remove(1, "main").is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn android_files_dir_permission_exception_is_exact_and_host_unchanged() {
+        assert!(root_permissions_ok(0o700, 100, 100, 100, 100, false));
+        assert!(root_permissions_ok(0o755, 100, 200, 100, 300, false));
+        assert!(!root_permissions_ok(0o771, 100, 100, 100, 100, false));
+        assert!(root_permissions_ok(0o771, 100, 100, 100, 100, true));
+        assert!(!root_permissions_ok(0o771, 100, 200, 100, 200, true));
+        assert!(!root_permissions_ok(0o771, 100, 100, 100, 200, true));
+        assert!(!root_permissions_ok(0o771, 100, 100, 200, 100, true));
+        assert!(!root_permissions_ok(0o1771, 100, 100, 100, 100, true));
+        assert!(!root_permissions_ok(0o775, 100, 100, 100, 100, true));
+    }
+    #[test]
+    fn embedded_token_shapes_rejected_and_descriptive_ascii_accepted() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ProviderProfileStore::new(root.path());
+        for (id, label) in [
+            ("agent-sk-fixture", "Description"),
+            ("main", "Label ghU_fixture"),
+            ("main", "Label ghs_fixture"),
+            ("main", "label-xapp-fixture"),
+            ("main", "prefix_xoxs-fixture"),
+            ("main", "label api key fixture"),
+            ("main", "token_fixture"),
+            ("main", "password_fixture"),
+            ("main", "Label-JWT-eyJfixture"),
+            ("main", "Review \u{202e} unsafe"),
+        ] {
+            assert!(
+                store.register(0, id, ProviderKind::Custom, label).is_err(),
+                "{label}"
+            );
+        }
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+        let result = store
+            .register(0, "review-team", ProviderKind::OpenAi, "Review Team 2")
+            .unwrap();
+        assert_eq!(result.profiles()[0].label(), "Review Team 2");
+        assert_eq!(store.load().unwrap(), result);
+    }
+    #[test]
+    fn newly_flagged_legacy_record_preserved_until_explicit_removal() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ProviderProfileStore::new(root.path());
+        // W1 allowed embedded prefixes. Construct a historical record using
+        // the unchanged envelope; do not create it through the stricter API.
+        let registry = Registry {
+            revision: 1,
+            profiles: vec![ProfileData {
+                id: "old-ghu_fixture".into(),
+                provider: ProviderKind::Local,
+                label: "Old label".into(),
+            }],
+        };
+        let envelope = Envelope {
+            version: 1,
+            checksum: registry.checksum().unwrap(),
+            registry,
+        };
+        let lock = write_lock(root.path()).unwrap();
+        let mut temp = tempfile::NamedTempFile::new_in(root.path()).unwrap();
+        serde_json::to_writer(&mut temp, &envelope).unwrap();
+        temp.persist(root.path().join(FILE_NAME)).unwrap();
+        drop(lock);
+        let original = fs::read(root.path().join(FILE_NAME)).unwrap();
+        assert_eq!(store.load().unwrap().profiles()[0].id(), "old-ghu_fixture");
+        assert!(
+            store
+                .register(1, "new-ghu_fixture", ProviderKind::Local, "New label")
+                .is_err()
+        );
+        assert_eq!(fs::read(root.path().join(FILE_NAME)).unwrap(), original);
+        assert!(
+            store
+                .remove(1, "old-ghu_fixture")
+                .unwrap()
+                .profiles()
+                .is_empty()
+        );
+    }
     #[test]
     fn malformed_or_credential_shaped_labels_are_refused() {
         let root = tempfile::tempdir().unwrap();

@@ -173,7 +173,7 @@ impl RootIdentity {
             let meta = fs::symlink_metadata(&normalized)?;
             if !meta.is_dir()
                 || meta.uid() != unsafe { libc::geteuid() }
-                || meta.mode() & 0o022 != 0
+                || meta.mode() & 0o7777 != 0o700
             {
                 return Err(invalid());
             }
@@ -347,6 +347,30 @@ fn new_key(root: &Path) -> Result<[u8; 32]> {
 pub struct ProviderUsageReceiptStore {
     root: PathBuf,
 }
+/// Advisory capacity/integrity preflight bound to one exact existing private
+/// root. It reserves no slot, grants no network authority and cannot ensure
+/// future save success. Consuming it rechecks the root and current store.
+pub struct ProviderUsageRecordPermit {
+    root: PathBuf,
+    identity: RootIdentity,
+}
+impl ProviderUsageRecordPermit {
+    pub fn record(self, outcome: OpenAiTextOutcome) -> Result<ProviderUsageReceipt> {
+        ProviderUsageReceiptStore::new(self.root).append(outcome_data(outcome), self.identity)
+    }
+}
+fn outcome_data(outcome: OpenAiTextOutcome) -> ReceiptData {
+    ReceiptData {
+        sequence: 1,
+        review_digest: outcome.review_digest().to_owned(),
+        status: outcome.status().into(),
+        usage: outcome.usage().map(|u| RawUsage {
+            input: u.input_tokens(),
+            output: u.output_tokens(),
+            total: u.total_tokens(),
+        }),
+    }
+}
 impl ProviderUsageReceiptStore {
     pub fn new(root: impl AsRef<Path>) -> Self {
         Self {
@@ -355,15 +379,18 @@ impl ProviderUsageReceiptStore {
     }
     pub fn list(&self) -> Result<Vec<ProviderUsageReceipt>> {
         let identity = RootIdentity::capture(&self.root)?;
+        self.read_records(&identity)
+    }
+    fn read_records(&self, identity: &RootIdentity) -> Result<Vec<ProviderUsageReceipt>> {
         let Some(lock) = lock(&identity.path, false)? else {
-            if RootIdentity::capture(&self.root)? != identity {
+            if RootIdentity::capture(&self.root)? != *identity {
                 return Err(invalid());
             }
             return Ok(vec![]);
         };
-        let (_, records) = load(&identity)?;
+        let (_, records) = load(identity)?;
         check_lock(&identity.path, &lock)?;
-        if RootIdentity::capture(&self.root)? != identity {
+        if RootIdentity::capture(&self.root)? != *identity {
             return Err(invalid());
         }
         Ok(records
@@ -371,25 +398,35 @@ impl ProviderUsageReceiptStore {
             .map(|data| ProviderUsageReceipt { data })
             .collect())
     }
+    /// Read-only root/cap/integrity check for a requested receipt before a
+    /// potentially paid dispatch. No parent, key, lock or file is created.
+    /// This does not authorize dispatch or guarantee capacity at record time.
+    pub fn preflight_record(&self) -> Result<ProviderUsageRecordPermit> {
+        let identity = RootIdentity::capture(&self.root)?;
+        if self.read_records(&identity)?.len() >= MAX_PROVIDER_USAGE_RECEIPTS {
+            return Err(invalid());
+        }
+        Ok(ProviderUsageRecordPermit {
+            root: self.root.clone(),
+            identity,
+        })
+    }
     /// Explicitly consume one sealed provider response. The caller can
     /// inspect inert output before this call, but no output is retained.
     /// A cap or save failure does not imply permission to repeat the request.
     pub fn record(&self, outcome: OpenAiTextOutcome) -> Result<ProviderUsageReceipt> {
-        let data = ReceiptData {
-            sequence: 1,
-            review_digest: outcome.review_digest().to_owned(),
-            status: outcome.status().into(),
-            usage: outcome.usage().map(|u| RawUsage {
-                input: u.input_tokens(),
-                output: u.output_tokens(),
-                total: u.total_tokens(),
-            }),
-        };
-        self.append(data)
-    }
-    fn append(&self, mut data: ReceiptData) -> Result<ProviderUsageReceipt> {
-        data.validate()?;
         let identity = RootIdentity::capture(&self.root)?;
+        self.append(outcome_data(outcome), identity)
+    }
+    fn append(
+        &self,
+        mut data: ReceiptData,
+        identity: RootIdentity,
+    ) -> Result<ProviderUsageReceipt> {
+        data.validate()?;
+        if RootIdentity::capture(&self.root)? != identity {
+            return Err(invalid());
+        }
         let lock = lock(&identity.path, true)?.ok_or_else(invalid)?;
         if RootIdentity::capture(&self.root)? != identity {
             return Err(invalid());
@@ -426,13 +463,20 @@ impl ProviderUsageReceiptStore {
         Ok(ProviderUsageReceipt { data })
     }
 }
+#[cfg(all(test, unix))]
+fn private_test_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
 #[cfg(test)]
 mod tests {
     use super::*;
     #[cfg(unix)]
     #[test]
     fn no_history_does_not_initialize_storage() {
-        let root = tempfile::tempdir().unwrap();
+        let root = private_test_dir();
         let store = ProviderUsageReceiptStore::new(root.path());
         assert!(store.list().unwrap().is_empty());
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
@@ -453,13 +497,36 @@ mod durable_tests {
     use super::*;
     use crate::provider_openai_host::fixture_text_outcome;
     #[test]
+    fn preflight_never_initializes_and_permit_cannot_follow_root_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+        let outer = tempfile::tempdir().unwrap();
+        let path = outer.path().join("receipts");
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let store = ProviderUsageReceiptStore::new(&path);
+        let permit = store.preflight_record().unwrap();
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+        fs::rename(&path, outer.path().join("old")).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            permit
+                .record(fixture_text_outcome(OpenAiTextStatus::Completed, true))
+                .is_err()
+        );
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(outer.path().join("old")).unwrap().count(), 0);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(store.preflight_record().is_err());
+    }
+    #[test]
     fn independently_consumed_same_digest_gets_separate_historical_receipts() {
-        let root = tempfile::tempdir().unwrap();
+        let root = private_test_dir();
         let store = ProviderUsageReceiptStore::new(root.path());
         let first = fixture_text_outcome(OpenAiTextStatus::Completed, true);
         let digest = first.review_digest().to_owned();
         let text = first.text().unwrap().to_owned();
-        let r = store.record(first).unwrap();
+        let r = store.preflight_record().unwrap().record(first).unwrap();
         assert_eq!(r.sequence(), 1);
         assert_eq!(r.review_digest(), digest);
         assert_eq!(r.status(), ReportedTextStatus::Completed);
@@ -497,8 +564,9 @@ mod durable_tests {
 
     #[test]
     fn bound_and_tamper_never_overwrite_or_evict_old_metadata() {
-        let root = tempfile::tempdir().unwrap();
+        let root = private_test_dir();
         let store = ProviderUsageReceiptStore::new(root.path());
+        let permit = store.preflight_record().unwrap();
         for _ in 0..MAX_PROVIDER_USAGE_RECEIPTS {
             store
                 .record(fixture_text_outcome(OpenAiTextStatus::Completed, true))
@@ -506,6 +574,12 @@ mod durable_tests {
         }
         let path = root.path().join(FILE_NAME);
         let original = fs::read(&path).unwrap();
+        assert!(store.preflight_record().is_err());
+        assert!(
+            permit
+                .record(fixture_text_outcome(OpenAiTextStatus::Completed, true))
+                .is_err()
+        );
         assert!(
             store
                 .record(fixture_text_outcome(OpenAiTextStatus::Completed, true))
@@ -517,6 +591,7 @@ mod durable_tests {
         let tampered = serde_json::to_vec(&data).unwrap();
         fs::write(&path, &tampered).unwrap();
         assert!(store.list().is_err());
+        assert!(store.preflight_record().is_err());
         assert!(
             store
                 .record(fixture_text_outcome(OpenAiTextStatus::Completed, true))
@@ -536,7 +611,7 @@ mod durable_tests {
 
     #[test]
     fn concurrent_consumption_sequence_and_copied_metadata_root_bound() {
-        let root = tempfile::tempdir().unwrap();
+        let root = private_test_dir();
         let store = ProviderUsageReceiptStore::new(root.path());
         let mut seq = std::thread::scope(|s| {
             let jobs = (0..8)
@@ -555,7 +630,7 @@ mod durable_tests {
         });
         seq.sort_unstable();
         assert_eq!(seq, (1..=8).collect::<Vec<_>>());
-        let other = tempfile::tempdir().unwrap();
+        let other = private_test_dir();
         for f in [KEY, FILE_NAME, LOCK] {
             fs::copy(root.path().join(f), other.path().join(f)).unwrap();
         }
