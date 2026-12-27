@@ -623,8 +623,9 @@ impl RelayAttemptJournal {
         &self,
         auth: RelayDispatchAuthorization,
         grant: AuthorizedOpenAiText,
+        deadline: std::time::Instant,
     ) -> Result<ProviderDispatchObservation> {
-        self.execute_provider_with(auth, grant, execute_openai_text)
+        self.execute_provider_with(auth, grant, deadline, execute_openai_text)
     }
 
     #[cfg(test)]
@@ -633,8 +634,9 @@ impl RelayAttemptJournal {
         auth: RelayDispatchAuthorization,
         grant: AuthorizedOpenAiText,
         status: OpenAiTextStatus,
+        deadline: std::time::Instant,
     ) -> Result<ProviderDispatchObservation> {
-        self.execute_provider_with(auth, grant, |grant| {
+        self.execute_provider_with(auth, grant, deadline, |grant| {
             crate::provider_openai_host::execute_openai_text_fixture(grant, status)
         })
     }
@@ -645,6 +647,7 @@ impl RelayAttemptJournal {
         &self,
         auth: RelayDispatchAuthorization,
         grant: AuthorizedOpenAiText,
+        deadline: std::time::Instant,
         invoke: impl FnOnce(
             AuthorizedOpenAiText,
         ) -> std::result::Result<OpenAiTextOutcome, OpenAiResponseError>,
@@ -655,6 +658,12 @@ impl RelayAttemptJournal {
             return Err(invalid());
         }
         self.check_reserved(&auth)?;
+        // The reservation check may wait on another process's lock. The
+        // retained operator deadline must still be valid immediately before
+        // the irreversible adapter invocation.
+        if std::time::Instant::now() >= deadline {
+            return Err(invalid());
+        }
         let outcome = invoke(grant);
         let status = match outcome {
             Ok(outcome) if auth.provider_digest.as_deref() == Some(outcome.review_digest()) => {
@@ -1361,6 +1370,9 @@ mod provider_tests {
             .consume_text(&bearer, "private-project-label", id, &digest)
             .unwrap()
     }
+    fn fresh_deadline() -> std::time::Instant {
+        std::time::Instant::now() + Duration::from_secs(60)
+    }
     fn authorized(prompt: &str) -> AuthorizedOpenAiText {
         use crate::provider_openai_host::{OpenAiHostCredential, OpenAiTextReview};
         let review = OpenAiTextReview::prepare("fixture-model", prompt, 32).unwrap();
@@ -1403,7 +1415,7 @@ mod provider_tests {
             let digest = grant_auth.review_digest().to_owned();
             let auth = journal.reserve_provider(grant(&id), &digest).unwrap();
             let result = journal
-                .execute_provider_fixture(auth, grant_auth, status)
+                .execute_provider_fixture(auth, grant_auth, status, fresh_deadline())
                 .unwrap();
             assert_eq!(result.state(), state);
             assert_eq!(result.attempt().state(), state);
@@ -1439,9 +1451,12 @@ mod provider_tests {
             .unwrap();
         assert!(
             journal
-                .execute_provider_with(a, authorized("changed fixture"), |_| panic!(
-                    "wrong digest dispatched"
-                ))
+                .execute_provider_with(
+                    a,
+                    authorized("changed fixture"),
+                    fresh_deadline(),
+                    |_| panic!("wrong digest dispatched")
+                )
                 .is_err()
         );
         let b = journal
@@ -1449,9 +1464,12 @@ mod provider_tests {
             .unwrap();
         assert!(
             RelayAttemptJournal::new(other.path())
-                .execute_provider_with(b, authorized("exact fixture"), |_| panic!(
-                    "wrong root dispatched"
-                ))
+                .execute_provider_with(
+                    b,
+                    authorized("exact fixture"),
+                    fresh_deadline(),
+                    |_| panic!("wrong root dispatched")
+                )
                 .is_err()
         );
         assert_eq!(journal.summary().unwrap().provider_uncertain_count(), 2);
@@ -1461,13 +1479,35 @@ mod provider_tests {
         fs::write(dir.path().join(FILE_NAME), b"tampered").unwrap();
         assert!(
             journal
-                .execute_provider_with(c, authorized("exact fixture"), |_| panic!(
-                    "corrupt journal dispatched"
-                ))
+                .execute_provider_with(
+                    c,
+                    authorized("exact fixture"),
+                    fresh_deadline(),
+                    |_| panic!("corrupt journal dispatched")
+                )
                 .is_err()
         );
         assert!(journal.summary().is_err());
     }
+    #[test]
+    fn expired_retained_deadline_after_journal_gate_never_dispatches() {
+        let dir = private_temp();
+        let journal = RelayAttemptJournal::new(dir.path());
+        let g = authorized("exact fixture");
+        let digest = g.review_digest().to_owned();
+        let id = "1".repeat(32);
+        let a = journal.reserve_provider(grant(&id), &digest).unwrap();
+        assert!(
+            journal
+                .execute_provider_with(a, g, std::time::Instant::now(), |_| panic!(
+                    "expired grant dispatched"
+                ))
+                .is_err()
+        );
+        assert_eq!(journal.summary().unwrap().provider_uncertain_count(), 1);
+        assert!(journal.reserve_provider(grant(&id), &digest).is_err());
+    }
+
     #[test]
     fn corruption_during_dispatch_refuses_observation_and_replay() {
         let dir = private_temp();
@@ -1477,7 +1517,7 @@ mod provider_tests {
         let digest = g.review_digest().to_owned();
         let a = journal.reserve_provider(grant(&id), &digest).unwrap();
         let mut calls = 0;
-        let result = journal.execute_provider_with(a, g, |g| {
+        let result = journal.execute_provider_with(a, g, fresh_deadline(), |g| {
             calls += 1;
             let outcome = crate::provider_openai_host::execute_openai_text_fixture(
                 g,
@@ -1504,7 +1544,7 @@ mod provider_tests {
         let digest = g.review_digest().to_owned();
         let a = journal.reserve_provider(grant(&id), &digest).unwrap();
         let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = journal.execute_provider_with(a, g, |g| {
+            let _ = journal.execute_provider_with(a, g, fresh_deadline(), |g| {
                 let result = crate::provider_openai_host::execute_openai_text_fixture(
                     g,
                     OpenAiTextStatus::Completed,
@@ -1539,6 +1579,7 @@ mod provider_tests {
                                 auth,
                                 authorized("same fixture"),
                                 OpenAiTextStatus::Completed,
+                                fresh_deadline(),
                             )
                             .unwrap()
                             .state()
