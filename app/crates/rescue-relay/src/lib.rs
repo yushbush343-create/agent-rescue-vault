@@ -22,3 +22,14 @@ mod tls;
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 pub use tls::*;
+
+#[cfg(all(
+    feature = "provider-openai-host",
+    any(target_os = "linux", target_os = "macos")
+))]
+mod tls_demo;
+#[cfg(all(
+    feature = "provider-openai-host",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub use tls_demo::{TlsMockSummary, exercise_tls_mock_fixture};
