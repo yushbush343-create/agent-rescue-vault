@@ -88,6 +88,9 @@ enum Screen {
     NewAgent,
     ProviderReadiness,
     ProviderRegistration,
+    ProviderProfileKind,
+    ProviderProfileRegistration,
+    ProviderProfileRemoval,
     RenameTask,
     Progress,
 }
@@ -236,6 +239,14 @@ enum Command {
     SaveProviderAgent,
     CancelProviderRegistration,
     LeaveProviderReadiness,
+    RefreshProviderProfiles,
+    OpenProviderProfileKind,
+    ChooseProfileProvider(rescue_core::provider_catalog::ProviderKind),
+    SaveProviderProfile,
+    ReviewProviderProfileRemoval(String),
+    ConfirmProviderProfileRemoval,
+    CancelProviderProfileDraft,
+    ProviderProfilePage(usize),
     RenameTask,
     SaveProgress,
     Screen(Screen),
@@ -1332,6 +1343,54 @@ fn valid_provider_display_name(value: &str) -> bool {
         .iter()
         .any(|prefix| lower.contains(prefix))
 }
+struct ProfileRegistrationDraft {
+    provider: rescue_core::provider_catalog::ProviderKind,
+    revision: u64,
+    root: CheckoutRootStamp,
+}
+struct ProfileRemovalDraft {
+    profile: rescue_core::provider_catalog::ProviderProfile,
+    revision: u64,
+    root: CheckoutRootStamp,
+}
+fn valid_profile_label(label: &str) -> bool {
+    if label.is_empty()
+        || label.len() > rescue_core::provider_catalog::MAX_PROVIDER_LABEL_BYTES
+        || label.trim() != label
+        || label.contains("  ")
+        || !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'_'))
+        || !label.bytes().any(|b| b.is_ascii_alphabetic())
+    {
+        return false;
+    }
+    // Keep known token-like input out of the generic draft. Core remains
+    // authoritative; syntax cannot positively prove a label is non-secret.
+    let lower = label.to_ascii_lowercase();
+    !lower.split(' ').any(|word| {
+        [
+            "sk-",
+            "sk_",
+            "ghp_",
+            "gho_",
+            "github_pat_",
+            "glpat-",
+            "xoxb-",
+            "xoxp-",
+            "aiza",
+            "eyj",
+            "bearer",
+            "api_key",
+            "apikey",
+            "token-",
+            "secret-",
+        ]
+        .iter()
+        .any(|prefix| word.starts_with(prefix))
+            || word.split(['-', '_']).any(|segment| segment.len() > 24)
+    })
+}
 struct Controller {
     ui: Ui,
     screen: Screen,
@@ -1345,6 +1404,11 @@ struct Controller {
     provider_registration: Option<ProviderRegistrationDraft>,
     provider_return: Screen,
     provider_notice: String,
+    profile_snapshot: Option<rescue_core::provider_catalog::ProviderProfileSnapshot>,
+    profile_snapshot_root: Option<CheckoutRootStamp>,
+    profile_page: usize,
+    profile_registration: Option<ProfileRegistrationDraft>,
+    profile_removal: Option<ProfileRemovalDraft>,
     catalog: Option<rescue_core::database::ProjectCatalog>,
     catalog_error: Option<String>,
     catalog_page: usize,
@@ -1480,6 +1544,11 @@ impl Controller {
             provider_registration: None,
             provider_return: Screen::Main,
             provider_notice: String::new(),
+            profile_snapshot: None,
+            profile_snapshot_root: None,
+            profile_page: 0,
+            profile_registration: None,
+            profile_removal: None,
             catalog: None,
             catalog_error: None,
             catalog_page: 0,
@@ -1697,6 +1766,9 @@ impl Controller {
             Screen::Settings => Command::Screen(self.settings_return),
             Screen::ProviderReadiness => Command::LeaveProviderReadiness,
             Screen::ProviderRegistration => Command::CancelProviderRegistration,
+            Screen::ProviderProfileKind
+            | Screen::ProviderProfileRegistration
+            | Screen::ProviderProfileRemoval => Command::CancelProviderProfileDraft,
             Screen::NewTask | Screen::NewAgent | Screen::RenameTask | Screen::Progress => {
                 Command::Screen(Screen::Main)
             }
@@ -1737,12 +1809,34 @@ impl Controller {
             .ok_or(rescue_core::RescueError::Invalid("no open project"))
     }
     fn choose_screen(&mut self, screen: Screen) {
+        if screen != Screen::ProviderProfileRegistration {
+            self.profile_registration = None;
+        }
+        if screen != Screen::ProviderProfileRemoval {
+            self.profile_removal = None;
+        }
+        if !matches!(
+            screen,
+            Screen::ProviderReadiness
+                | Screen::ProviderRegistration
+                | Screen::ProviderProfileKind
+                | Screen::ProviderProfileRegistration
+                | Screen::ProviderProfileRemoval
+        ) {
+            self.profile_snapshot = None;
+            self.profile_snapshot_root = None;
+            self.profile_page = 0;
+        }
         if screen != Screen::ProviderRegistration {
             self.provider_registration = None;
         }
         if !matches!(
             screen,
-            Screen::ProviderReadiness | Screen::ProviderRegistration
+            Screen::ProviderReadiness
+                | Screen::ProviderRegistration
+                | Screen::ProviderProfileKind
+                | Screen::ProviderProfileRegistration
+                | Screen::ProviderProfileRemoval
         ) {
             self.provider_notice.clear();
         }
@@ -2139,6 +2233,14 @@ impl Controller {
                 return;
             }
             self.notes_query = input.trim().to_owned();
+        }
+        if matches!(cmd, Command::SaveProviderProfile) {
+            self.draft.clear();
+            if self.screen != Screen::ProviderProfileRegistration || !valid_profile_label(&input) {
+                self.error="Use a non-secret ASCII profile label (1–64 bytes), never credentials, URLs or tokens.".into();
+                return;
+            }
+            self.draft = input.clone();
         }
         if matches!(cmd, Command::SaveProviderAgent) {
             self.draft.clear();
@@ -2944,6 +3046,40 @@ impl Controller {
             }
         };
     }
+    fn profiles(&self) -> rescue_core::provider_catalog::ProviderProfileStore {
+        rescue_core::provider_catalog::ProviderProfileStore::new(&self.root)
+    }
+    fn refresh_provider_profiles(&mut self) {
+        let stamp = CheckoutRootStamp::capture(&self.root);
+        self.profile_snapshot = self
+            .profiles()
+            .load()
+            .ok()
+            .filter(|_| stamp.is_some() && CheckoutRootStamp::capture(&self.root) == stamp);
+        self.profile_snapshot_root = if self.profile_snapshot.is_some() {
+            stamp
+        } else {
+            None
+        };
+        self.profile_page = self.profile_page.min(
+            self.profile_snapshot
+                .as_ref()
+                .map_or(0, |s| s.profiles().len().div_ceil(4).saturating_sub(1)),
+        );
+    }
+    fn profile_edit_current(&self, revision: u64, stamp: &CheckoutRootStamp) -> bool {
+        self.profile_snapshot_root.as_ref() == Some(stamp)
+            && CheckoutRootStamp::capture(&self.root).as_ref() == Some(stamp)
+            && self.profiles().load().is_ok_and(|s| {
+                s.revision() == revision && self.profile_snapshot.as_ref() == Some(&s)
+            })
+            && CheckoutRootStamp::capture(&self.root).as_ref() == Some(stamp)
+    }
+    fn close_profile_edit(&mut self) {
+        self.choose_screen(Screen::ProviderReadiness);
+        self.refresh_provider_profiles();
+    }
+
     fn apply(&mut self, cmd: Command) -> rescue_core::Result<()> {
         match cmd {
             Command::OpenContext => {
@@ -5564,6 +5700,9 @@ impl Controller {
                     Screen::PrivateNoteExport
                         | Screen::ProviderReadiness
                         | Screen::ProviderRegistration
+                        | Screen::ProviderProfileKind
+                        | Screen::ProviderProfileRegistration
+                        | Screen::ProviderProfileRemoval
                         | Screen::AuthTarget
                         | Screen::AuthReview
                         | Screen::AuthEntry
@@ -5702,7 +5841,210 @@ impl Controller {
                 self.provider_return = self.screen;
                 self.provider_notice.clear();
                 self.ui.refresh();
+                self.profile_page = 0;
+                self.refresh_provider_profiles();
                 self.choose_screen(Screen::ProviderReadiness);
+            }
+            Command::RefreshProviderProfiles => {
+                if self.screen != Screen::ProviderReadiness {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "provider readiness closed",
+                    ));
+                }
+                self.refresh_provider_profiles();
+            }
+            Command::ProviderProfilePage(page) => {
+                if self.screen != Screen::ProviderReadiness {
+                    return Err(rescue_core::RescueError::Invalid("profile list closed"));
+                }
+                self.profile_page = page.min(
+                    self.profile_snapshot
+                        .as_ref()
+                        .map_or(0, |s| s.profiles().len().div_ceil(4).saturating_sub(1)),
+                );
+            }
+            Command::OpenProviderProfileKind => {
+                if self.screen != Screen::ProviderReadiness {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "provider readiness closed",
+                    ));
+                }
+                self.refresh_provider_profiles();
+                if self.profile_snapshot.as_ref().is_none_or(|s| {
+                    s.profiles().len() >= rescue_core::provider_catalog::MAX_PROVIDER_PROFILES
+                }) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "profile store unavailable or full",
+                    ));
+                }
+                self.choose_screen(Screen::ProviderProfileKind);
+            }
+            Command::ChooseProfileProvider(provider) => {
+                if self.screen != Screen::ProviderProfileKind {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "profile provider selection closed",
+                    ));
+                }
+                let snapshot =
+                    self.profile_snapshot
+                        .as_ref()
+                        .ok_or(rescue_core::RescueError::Invalid(
+                            "profile store unavailable",
+                        ))?;
+                let stamp = CheckoutRootStamp::capture(&self.root).ok_or(
+                    rescue_core::RescueError::Invalid("private storage unavailable"),
+                )?;
+                if !self.profile_edit_current(snapshot.revision(), &stamp) {
+                    self.close_profile_edit();
+                    return Err(rescue_core::RescueError::Invalid(
+                        "profiles changed; review again",
+                    ));
+                }
+                self.profile_registration = Some(ProfileRegistrationDraft {
+                    provider,
+                    revision: snapshot.revision(),
+                    root: stamp,
+                });
+                self.choose_screen(Screen::ProviderProfileRegistration);
+            }
+            Command::SaveProviderProfile => {
+                let label = std::mem::take(&mut self.draft);
+                if self.screen != Screen::ProviderProfileRegistration
+                    || !valid_profile_label(&label)
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "profile registration closed or invalid label",
+                    ));
+                }
+                let draft =
+                    self.profile_registration
+                        .take()
+                        .ok_or(rescue_core::RescueError::Invalid(
+                            "profile selection unavailable",
+                        ))?;
+                if !self.profile_edit_current(draft.revision, &draft.root) {
+                    self.close_profile_edit();
+                    return Err(rescue_core::RescueError::Invalid(
+                        "profiles changed; no metadata saved",
+                    ));
+                }
+                let current =
+                    self.profile_snapshot
+                        .as_ref()
+                        .ok_or(rescue_core::RescueError::Invalid(
+                            "profile store unavailable",
+                        ))?;
+                let id = (1..=256)
+                    .map(|n| format!("profile-{n}"))
+                    .find(|id| !current.profiles().iter().any(|p| p.id() == id))
+                    .ok_or(rescue_core::RescueError::Invalid("profile ID limit"))?;
+                let outcome = self
+                    .profiles()
+                    .register(draft.revision, &id, draft.provider, &label);
+                self.close_profile_edit();
+                match outcome {
+                    Ok(snapshot) => {
+                        if self.profile_snapshot_root.as_ref() != Some(&draft.root)
+                            || self.profile_snapshot.as_ref() != Some(&snapshot)
+                        {
+                            return Err(rescue_core::RescueError::Invalid(
+                                "profile save reported; current list changed or unavailable",
+                            ));
+                        }
+                        self.provider_notice="Disconnected provider profile saved locally. No agent or connection created.".into();
+                    }
+                    Err(_) => {
+                        return Err(rescue_core::RescueError::Invalid(
+                            "profile save not confirmed; review current list",
+                        ));
+                    }
+                }
+            }
+            Command::ReviewProviderProfileRemoval(id) => {
+                if self.screen != Screen::ProviderReadiness {
+                    return Err(rescue_core::RescueError::Invalid("profile list closed"));
+                }
+                let snapshot =
+                    self.profile_snapshot
+                        .as_ref()
+                        .ok_or(rescue_core::RescueError::Invalid(
+                            "profile store unavailable",
+                        ))?;
+                let profile = snapshot
+                    .profiles()
+                    .iter()
+                    .skip(self.profile_page * 4)
+                    .take(4)
+                    .find(|p| p.id() == id)
+                    .cloned()
+                    .ok_or(rescue_core::RescueError::Invalid(
+                        "select a profile on current page",
+                    ))?;
+                let stamp = CheckoutRootStamp::capture(&self.root).ok_or(
+                    rescue_core::RescueError::Invalid("private storage unavailable"),
+                )?;
+                if !self.profile_edit_current(snapshot.revision(), &stamp) {
+                    self.close_profile_edit();
+                    return Err(rescue_core::RescueError::Invalid(
+                        "profiles changed; review again",
+                    ));
+                }
+                self.profile_removal = Some(ProfileRemovalDraft {
+                    profile,
+                    revision: snapshot.revision(),
+                    root: stamp,
+                });
+                self.choose_screen(Screen::ProviderProfileRemoval);
+            }
+            Command::ConfirmProviderProfileRemoval => {
+                if self.screen != Screen::ProviderProfileRemoval {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "separate removal review required",
+                    ));
+                }
+                let draft =
+                    self.profile_removal
+                        .take()
+                        .ok_or(rescue_core::RescueError::Invalid(
+                            "removal review unavailable",
+                        ))?;
+                if !self.profile_edit_current(draft.revision, &draft.root) {
+                    self.close_profile_edit();
+                    return Err(rescue_core::RescueError::Invalid(
+                        "profiles changed; removal not confirmed",
+                    ));
+                }
+                let outcome = self.profiles().remove(draft.revision, draft.profile.id());
+                self.close_profile_edit();
+                match outcome {
+                    Ok(snapshot) => {
+                        if self.profile_snapshot_root.as_ref() != Some(&draft.root)
+                            || self.profile_snapshot.as_ref() != Some(&snapshot)
+                        {
+                            return Err(rescue_core::RescueError::Invalid(
+                                "profile removal reported; current list changed or unavailable",
+                            ));
+                        }
+                        self.provider_notice =
+                            "Local profile metadata removed. Project agents unchanged.".into();
+                    }
+                    Err(_) => {
+                        return Err(rescue_core::RescueError::Invalid(
+                            "profile removal not confirmed; review current list",
+                        ));
+                    }
+                }
+            }
+            Command::CancelProviderProfileDraft => {
+                if !matches!(
+                    self.screen,
+                    Screen::ProviderProfileKind
+                        | Screen::ProviderProfileRegistration
+                        | Screen::ProviderProfileRemoval
+                ) {
+                    return Err(rescue_core::RescueError::Invalid("profile draft closed"));
+                }
+                self.close_profile_edit();
             }
             Command::ChooseProvider(provider) => {
                 if self.screen != Screen::ProviderReadiness {
@@ -5905,6 +6247,7 @@ impl Controller {
             Screen::ReplacementReview => self.replacement.as_ref().map_or(0, |r| r.page),
             Screen::AttemptJournal => self.attempt_page,
             Screen::CheckoutHistory => self.checkout_history_page,
+            Screen::ProviderReadiness => self.profile_page,
             Screen::AssociationAnchor => self
                 .association_review
                 .as_ref()
@@ -6016,6 +6359,9 @@ impl Controller {
             Screen::NewAgent => "Register agent",
             Screen::ProviderReadiness => "Provider readiness",
             Screen::ProviderRegistration => "Register disconnected provider agent",
+            Screen::ProviderProfileKind => "Choose provider profile kind",
+            Screen::ProviderProfileRegistration => "Register disconnected provider profile",
+            Screen::ProviderProfileRemoval => "Review provider profile removal",
             Screen::RenameTask => "Rename task",
             Screen::Progress => "Report progress",
             Screen::Main => match self.ui.route {
@@ -8670,10 +9016,30 @@ impl Controller {
             }
             Screen::ProviderReadiness => {
                 p.heading("Provider connections · Not connected");
-                p.secondary("Only offline agent registration is supported here. A separately authorized server relay and verified execution capability are required before any provider agent can run. No API request, account connection, model selection, usage tracking, account switching or limit bypass.");
+                p.secondary("Only offline metadata profiles and separate project agent records are supported here. A separately authorized server relay and verified execution capability are required before any provider agent can run. No API request, account connection, model selection, usage tracking, account switching or limit bypass.");
                 if !self.provider_notice.is_empty() {
                     p.text(&self.provider_notice);
                 }
+                p.heading("Device provider profiles · metadata only");
+                p.secondary("Profiles are separate from workspace agent records. No profile is linked to an agent or authorized to connect.");
+                match &self.profile_snapshot{
+                    Some(snapshot)=>{
+                        p.heading(format!("{} of {} disconnected profiles",snapshot.profiles().len(),rescue_core::provider_catalog::MAX_PROVIDER_PROFILES));
+                        let pages=snapshot.profiles().len().div_ceil(4).max(1);
+                        p.heading(format!("Profiles page {} of {pages}",self.profile_page+1));
+                        if snapshot.profiles().is_empty(){p.text("No local provider profiles registered.");}
+                        for profile in snapshot.profiles().iter().skip(self.profile_page*4).take(4){
+                            p.info(safe_context_text(profile.label()),profile.provider().display_name(),"Disconnected");
+                            p.button(format!("Review removal of {}",safe_context_text(profile.label())),Command::ReviewProviderProfileRemoval(profile.id().to_owned()));
+                        }
+                        if self.profile_page>0{p.button("Previous profiles",Command::ProviderProfilePage(self.profile_page-1));}
+                        if self.profile_page+1<pages{p.button("Next profiles",Command::ProviderProfilePage(self.profile_page+1));}
+                        if snapshot.profiles().len()<rescue_core::provider_catalog::MAX_PROVIDER_PROFILES{p.button("Add disconnected provider profile",Command::OpenProviderProfileKind);}
+                    }
+                    None=>p.error("Local profile metadata unavailable or invalid. Counts cannot be verified; nothing was reset."),
+                }
+                p.button("Refresh local profiles", Command::RefreshProviderProfiles);
+                p.heading("Workspace provider agents · separate records");
                 if let Some(project) = &self.ui.project {
                     p.text(format!(
                         "Current workspace: {}",
@@ -8702,6 +9068,53 @@ impl Controller {
                     }
                 }
                 p.button("Back", Command::LeaveProviderReadiness);
+            }
+            Screen::ProviderProfileKind => {
+                p.heading("Choose a descriptive provider kind");
+                p.secondary(
+                    "This does not create a provider connection, endpoint, account or agent.",
+                );
+                for provider in rescue_core::provider_catalog::SUPPORTED_PROVIDERS {
+                    p.row(
+                        provider.display_name(),
+                        "Create local metadata only",
+                        "Disconnected",
+                        Command::ChooseProfileProvider(provider),
+                    );
+                }
+                p.button("Cancel", Command::CancelProviderProfileDraft);
+            }
+            Screen::ProviderProfileRegistration => {
+                if let Some(draft) = &self.profile_registration {
+                    p.heading(format!(
+                        "{} · Disconnected profile",
+                        draft.provider.display_name()
+                    ));
+                    p.secondary("A profile is only a descriptive record on this device; unrelated to workspace agents. No API key, endpoint, account, model, usage or network access.");
+                    p.input("Profile label", String::new(), false);
+                    p.secondary("Human-readable ASCII label, 1–64 bytes. Never enter secrets, tokens or passwords.");
+                    p.button(
+                        "Save local disconnected profile",
+                        Command::SaveProviderProfile,
+                    );
+                }
+                p.button("Cancel", Command::CancelProviderProfileDraft);
+            }
+            Screen::ProviderProfileRemoval => {
+                if let Some(draft) = &self.profile_removal {
+                    p.heading("Remove this local profile metadata?");
+                    p.text(format!(
+                        "{} · {}",
+                        safe_context_text(draft.profile.label()),
+                        draft.profile.provider().display_name()
+                    ));
+                    p.secondary("This only removes a disconnected descriptive record from this device. No account, credential, workspace agent, provider connection or remote data will be changed.");
+                    p.button(
+                        "Confirm remove local profile",
+                        Command::ConfirmProviderProfileRemoval,
+                    );
+                }
+                p.button("Cancel", Command::CancelProviderProfileDraft);
             }
             Screen::ProviderRegistration => {
                 if let Some(r) = &self.provider_registration {
@@ -9057,6 +9470,8 @@ fn primary_action(cmd: &Command) -> bool {
             | Command::CreateTask
             | Command::CreateAgent
             | Command::SaveProviderAgent
+            | Command::SaveProviderProfile
+            | Command::ConfirmProviderProfileRemoval
             | Command::RenameTask
             | Command::SaveProgress
             | Command::Screen(
@@ -10334,8 +10749,14 @@ mod jni_bridge {
                     let mut current = slot.borrow_mut();
                     if let Some(s) = current.as_mut().filter(|s| s.id == session) {
                         s.controller.system_dark = dark;
-                        if s.controller.screen == Screen::ProviderRegistration {
-                            s.controller.choose_screen(Screen::ProviderReadiness);
+                        if matches!(
+                            s.controller.screen,
+                            Screen::ProviderRegistration
+                                | Screen::ProviderProfileKind
+                                | Screen::ProviderProfileRegistration
+                                | Screen::ProviderProfileRemoval
+                        ) {
+                            s.controller.close_profile_edit();
                         }
                         if let Some(id) = s.controller.checkout_pending
                             && let Ok(mut registry) = CHECKOUT_WORKER.lock()
@@ -10510,8 +10931,14 @@ mod jni_bridge {
                                     request: id,
                                 });
                             }
-                            if s.controller.screen == Screen::ProviderRegistration {
-                                s.controller.choose_screen(Screen::ProviderReadiness);
+                            if matches!(
+                                s.controller.screen,
+                                Screen::ProviderRegistration
+                                    | Screen::ProviderProfileKind
+                                    | Screen::ProviderProfileRegistration
+                                    | Screen::ProviderProfileRemoval
+                            ) {
+                                s.controller.close_profile_edit();
                                 true
                             } else {
                                 s.controller.discard_checkout_review()
@@ -10531,6 +10958,8 @@ mod jni_bridge {
                     {
                         if s.controller.screen == Screen::Projects {
                             s.controller.refresh_catalog();
+                        } else if s.controller.screen == Screen::ProviderReadiness {
+                            s.controller.refresh_provider_profiles();
                         } else if s.controller.screen == Screen::Notes {
                             s.controller.refresh_notes();
                         } else if s.controller.screen == Screen::SyncReadiness {
@@ -11982,6 +12411,142 @@ mod tests {
             .unwrap();
         c.finish_typed_remote_tree(id, &json, Some(snapshot), 1);
         assert!(c.tree_snapshot.is_some());
+    }
+
+    #[test]
+    fn provider_profiles_are_workspace_independent_revision_safe_and_never_initialize_on_read() {
+        use rescue_core::provider_catalog::{ProviderKind, ProviderProfileStatus};
+        let tmp = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::Settings), "");
+        command(&mut c, Command::OpenProviderReadiness, "");
+        assert!(c.ui.project.is_none());
+        assert!(c.profile_snapshot.as_ref().unwrap().profiles().is_empty());
+        for name in [".provider-profiles.json", ".provider-profiles.lock"] {
+            assert!(!tmp.path().join(name).exists());
+        }
+        c.execute(
+            Command::Screen(Screen::ProviderProfileRegistration),
+            String::new(),
+        );
+        assert!(!c.error.is_empty());
+        command(&mut c, Command::OpenProviderProfileKind, "");
+        command(
+            &mut c,
+            Command::ChooseProfileProvider(ProviderKind::OpenAi),
+            "",
+        );
+        c.execute(Command::SaveProviderProfile, "sk-fixture".into());
+        assert!(!c.error.is_empty() && c.draft.is_empty());
+        assert!(c.back());
+        for name in [".provider-profiles.json", ".provider-profiles.lock"] {
+            assert!(!tmp.path().join(name).exists());
+        }
+        command(&mut c, Command::OpenProviderProfileKind, "");
+        command(
+            &mut c,
+            Command::ChooseProfileProvider(ProviderKind::Anthropic),
+            "",
+        );
+        c.profiles()
+            .register(0, "external", ProviderKind::Gemini, "Other writer")
+            .unwrap();
+        c.execute(Command::SaveProviderProfile, "Stale local profile".into());
+        assert!(!c.error.is_empty());
+        assert_eq!(c.screen, Screen::ProviderReadiness);
+        assert_eq!(c.profiles().load().unwrap().profiles().len(), 1);
+        command(&mut c, Command::OpenProviderProfileKind, "");
+        command(
+            &mut c,
+            Command::ChooseProfileProvider(ProviderKind::Anthropic),
+            "",
+        );
+        command(&mut c, Command::SaveProviderProfile, "Review profile");
+        let snapshot = c.profiles().load().unwrap();
+        assert_eq!(snapshot.profiles().len(), 2);
+        let profile = snapshot
+            .profiles()
+            .iter()
+            .find(|p| p.label() == "Review profile")
+            .unwrap();
+        assert_eq!(profile.status(), ProviderProfileStatus::Disconnected);
+        assert_eq!(profile.provider(), ProviderKind::Anthropic);
+        let id = profile.id().to_owned();
+        let mut reopened = Controller::new(tmp.path(), true);
+        command(&mut reopened, Command::Screen(Screen::Settings), "");
+        command(&mut reopened, Command::OpenProviderReadiness, "");
+        let rendered = format!("{:?}", reopened.presentation().widgets);
+        assert!(
+            rendered.contains("2 of 32 disconnected profiles")
+                && rendered.contains("Review profile")
+        );
+        assert!(reopened.ui.project.is_none());
+        reopened.execute(Command::ConfirmProviderProfileRemoval, String::new());
+        assert!(!reopened.error.is_empty());
+        command(
+            &mut reopened,
+            Command::ReviewProviderProfileRemoval(id.clone()),
+            "",
+        );
+        assert!(reopened.back());
+        assert_eq!(reopened.profiles().load().unwrap().profiles().len(), 2);
+        command(
+            &mut reopened,
+            Command::ReviewProviderProfileRemoval(id.clone()),
+            "",
+        );
+        reopened
+            .profiles()
+            .register(
+                snapshot.revision(),
+                "external2",
+                ProviderKind::Local,
+                "Another writer",
+            )
+            .unwrap();
+        reopened.execute(Command::ConfirmProviderProfileRemoval, String::new());
+        assert!(!reopened.error.is_empty());
+        assert_eq!(reopened.profiles().load().unwrap().profiles().len(), 3);
+        command(&mut reopened, Command::ReviewProviderProfileRemoval(id), "");
+        command(&mut reopened, Command::ConfirmProviderProfileRemoval, "");
+        assert_eq!(reopened.profiles().load().unwrap().profiles().len(), 2);
+        assert!(reopened.ui.project.is_none());
+        command(&mut reopened, Command::OpenProviderProfileKind, "");
+        command(
+            &mut reopened,
+            Command::ChooseProfileProvider(ProviderKind::Custom),
+            "",
+        );
+        let other = tempfile::tempdir().unwrap();
+        reopened.root = other.path().to_owned();
+        reopened.execute(Command::SaveProviderProfile, "Wrong root profile".into());
+        assert!(!reopened.error.is_empty());
+        assert!(!other.path().join(".provider-profiles.json").exists());
+        reopened.root = tmp.path().to_owned();
+        command(&mut reopened, Command::RefreshProviderProfiles, "");
+        std::fs::write(
+            tmp.path().join(".provider-profiles.json"),
+            b"corrupt fixture",
+        )
+        .unwrap();
+        command(&mut reopened, Command::RefreshProviderProfiles, "");
+        assert!(reopened.profile_snapshot.is_none());
+        assert!(
+            format!("{:?}", reopened.presentation().widgets).contains("unavailable or invalid")
+        );
+        reopened.execute(Command::OpenProviderProfileKind, String::new());
+        assert!(!reopened.error.is_empty());
+        assert_eq!(
+            std::fs::read(tmp.path().join(".provider-profiles.json")).unwrap(),
+            b"corrupt fixture"
+        );
+        assert!(reopened.back());
+        assert!(reopened.profile_snapshot.is_none());
     }
 
     #[test]
