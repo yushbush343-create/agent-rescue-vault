@@ -86,6 +86,8 @@ enum Screen {
     NewProject,
     NewTask,
     NewAgent,
+    ProviderReadiness,
+    ProviderRegistration,
     RenameTask,
     Progress,
 }
@@ -229,6 +231,11 @@ enum Command {
     CreateProject,
     CreateTask,
     CreateAgent,
+    OpenProviderReadiness,
+    ChooseProvider(ProviderChoice),
+    SaveProviderAgent,
+    CancelProviderRegistration,
+    LeaveProviderReadiness,
     RenameTask,
     SaveProgress,
     Screen(Screen),
@@ -1263,6 +1270,68 @@ struct AuthNoteKeep {
     review: rescue_core::memory_library::AuthenticatedGitImportReview,
     digest: String,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProviderChoice {
+    OpenAi,
+    Anthropic,
+    Gemini,
+    OpenRouter,
+    Local,
+    Custom,
+}
+impl ProviderChoice {
+    const ALL: [Self; 6] = [
+        Self::OpenAi,
+        Self::Anthropic,
+        Self::Gemini,
+        Self::OpenRouter,
+        Self::Local,
+        Self::Custom,
+    ];
+    fn label(self) -> &'static str {
+        match self {
+            Self::OpenAi => "OpenAI",
+            Self::Anthropic => "Anthropic",
+            Self::Gemini => "Gemini",
+            Self::OpenRouter => "OpenRouter",
+            Self::Local => "Local",
+            Self::Custom => "Custom",
+        }
+    }
+}
+struct ProviderRegistrationDraft {
+    provider: ProviderChoice,
+    project_id: String,
+    revision: u64,
+}
+fn valid_provider_display_name(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    !value.is_empty()
+        && value.len() <= 128
+        && value.trim() == value
+        && safe_context_text(value) == value
+        && value
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+        && value.chars().any(char::is_alphabetic)
+        && ![
+            "ghp_",
+            "gho_",
+            "ghu_",
+            "ghs_",
+            "ghr_",
+            "github_pat_",
+            "sk-",
+            "xoxb-",
+            "xoxp-",
+            "aiza",
+            "bearer ",
+            "api key",
+            "token ",
+        ]
+        .iter()
+        .any(|prefix| lower.contains(prefix))
+}
 struct Controller {
     ui: Ui,
     screen: Screen,
@@ -1273,6 +1342,9 @@ struct Controller {
     error: String,
     draft: String,
     edit_revision: Option<u64>,
+    provider_registration: Option<ProviderRegistrationDraft>,
+    provider_return: Screen,
+    provider_notice: String,
     catalog: Option<rescue_core::database::ProjectCatalog>,
     catalog_error: Option<String>,
     catalog_page: usize,
@@ -1405,6 +1477,9 @@ impl Controller {
             error,
             draft: String::new(),
             edit_revision: None,
+            provider_registration: None,
+            provider_return: Screen::Main,
+            provider_notice: String::new(),
             catalog: None,
             catalog_error: None,
             catalog_page: 0,
@@ -1620,6 +1695,8 @@ impl Controller {
                 Command::Screen(Screen::Main)
             }
             Screen::Settings => Command::Screen(self.settings_return),
+            Screen::ProviderReadiness => Command::LeaveProviderReadiness,
+            Screen::ProviderRegistration => Command::CancelProviderRegistration,
             Screen::NewTask | Screen::NewAgent | Screen::RenameTask | Screen::Progress => {
                 Command::Screen(Screen::Main)
             }
@@ -1660,6 +1737,15 @@ impl Controller {
             .ok_or(rescue_core::RescueError::Invalid("no open project"))
     }
     fn choose_screen(&mut self, screen: Screen) {
+        if screen != Screen::ProviderRegistration {
+            self.provider_registration = None;
+        }
+        if !matches!(
+            screen,
+            Screen::ProviderReadiness | Screen::ProviderRegistration
+        ) {
+            self.provider_notice.clear();
+        }
         if !matches!(
             screen,
             Screen::AuthReview
@@ -2053,6 +2139,14 @@ impl Controller {
                 return;
             }
             self.notes_query = input.trim().to_owned();
+        }
+        if matches!(cmd, Command::SaveProviderAgent) {
+            self.draft.clear();
+            if self.screen != Screen::ProviderRegistration || !valid_provider_display_name(&input) {
+                self.error="Enter a short human-readable agent display name, never a token, password, email or URL.".into();
+                return;
+            }
+            self.draft = input.clone();
         }
         if matches!(cmd, Command::SearchHistory) {
             if input.len() > 256 || input.chars().any(char::is_control) {
@@ -5468,6 +5562,8 @@ impl Controller {
                 if matches!(
                     screen,
                     Screen::PrivateNoteExport
+                        | Screen::ProviderReadiness
+                        | Screen::ProviderRegistration
                         | Screen::AuthTarget
                         | Screen::AuthReview
                         | Screen::AuthEntry
@@ -5593,6 +5689,106 @@ impl Controller {
                 self.ui.project = Some(saved);
                 self.ui.navigate(Route::Dashboard);
                 self.screen = Screen::Main;
+            }
+            Command::OpenProviderReadiness => {
+                if !matches!(self.screen, Screen::Main | Screen::Settings) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "open provider readiness from Agents or Settings",
+                    ));
+                }
+                if self.screen == Screen::Main && self.ui.route != Route::Agents {
+                    return Err(rescue_core::RescueError::Invalid("open Agents first"));
+                }
+                self.provider_return = self.screen;
+                self.provider_notice.clear();
+                self.ui.refresh();
+                self.choose_screen(Screen::ProviderReadiness);
+            }
+            Command::ChooseProvider(provider) => {
+                if self.screen != Screen::ProviderReadiness {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "provider readiness closed",
+                    ));
+                }
+                let project = self.project()?;
+                let fresh = self.store()?.load(project.id())?;
+                if fresh.revision() != project.revision() {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "project changed; reopen provider readiness",
+                    ));
+                }
+                self.provider_registration = Some(ProviderRegistrationDraft {
+                    provider,
+                    project_id: project.id().into(),
+                    revision: project.revision(),
+                });
+                self.provider_notice.clear();
+                self.choose_screen(Screen::ProviderRegistration);
+            }
+            Command::SaveProviderAgent => {
+                let name = std::mem::take(&mut self.draft);
+                if self.screen != Screen::ProviderRegistration
+                    || !valid_provider_display_name(&name)
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "provider registration closed or invalid display name",
+                    ));
+                }
+                let r = self.provider_registration.as_ref().ok_or(
+                    rescue_core::RescueError::Invalid("provider selection unavailable"),
+                )?;
+                let project = self.project()?;
+                if project.id() != r.project_id
+                    || project.revision() != r.revision
+                    || self.store()?.load(project.id())?.revision() != r.revision
+                {
+                    self.ui.refresh();
+                    self.choose_screen(Screen::ProviderReadiness);
+                    return Err(rescue_core::RescueError::Invalid(
+                        "project changed; registration not saved",
+                    ));
+                }
+                let mut candidate = project.clone();
+                let revision = project.revision();
+                let provider = r.provider.label();
+                let id = (1..=256)
+                    .map(|n| format!("provider-{n}"))
+                    .find(|id| candidate.agents().agent(id).is_none())
+                    .ok_or(rescue_core::RescueError::Invalid("agent limit"))?;
+                candidate.register_agent(
+                    &id,
+                    &name,
+                    AgentRole::Developer,
+                    AgentKind::Provider {
+                        name: provider.into(),
+                    },
+                )?;
+                self.ui.project = Some(self.store()?.save(&candidate, Some(revision))?);
+                self.choose_screen(Screen::ProviderReadiness);
+                self.provider_notice = format!(
+                    "Registered {provider} agent metadata locally. Disconnected; cannot run or receive assignments."
+                );
+            }
+            Command::CancelProviderRegistration => {
+                if self.screen != Screen::ProviderRegistration {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "provider registration closed",
+                    ));
+                }
+                self.choose_screen(Screen::ProviderReadiness);
+            }
+            Command::LeaveProviderReadiness => {
+                if self.screen != Screen::ProviderReadiness {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "provider readiness closed",
+                    ));
+                }
+                let settings_return = self.settings_return;
+                let destination = self.provider_return;
+                self.choose_screen(destination);
+                if destination == Screen::Settings {
+                    self.settings_return = settings_return;
+                }
             }
             Command::CreateTask
             | Command::CreateAgent
@@ -5818,6 +6014,8 @@ impl Controller {
             Screen::NewProject => "New project",
             Screen::NewTask => "New task",
             Screen::NewAgent => "Register agent",
+            Screen::ProviderReadiness => "Provider readiness",
+            Screen::ProviderRegistration => "Register disconnected provider agent",
             Screen::RenameTask => "Rename task",
             Screen::Progress => "Report progress",
             Screen::Main => match self.ui.route {
@@ -8470,6 +8668,51 @@ impl Controller {
                 }
                 p.button("Cancel", Command::Screen(Screen::Main));
             }
+            Screen::ProviderReadiness => {
+                p.heading("Provider connections · Not connected");
+                p.secondary("Only offline agent registration is supported here. A separately authorized server relay and verified execution capability are required before any provider agent can run. No API request, account connection, model selection, usage tracking, account switching or limit bypass.");
+                if !self.provider_notice.is_empty() {
+                    p.text(&self.provider_notice);
+                }
+                if let Some(project) = &self.ui.project {
+                    p.text(format!(
+                        "Current workspace: {}",
+                        safe_context_text(project.title())
+                    ));
+                    let count = project
+                        .agents()
+                        .agents()
+                        .iter()
+                        .filter(|a| matches!(a.kind(), AgentKind::Provider { .. }))
+                        .count();
+                    p.heading(format!("{count} provider agent records"));
+                    for provider in ProviderChoice::ALL {
+                        let count=project.agents().agents().iter().filter(|a|matches!(a.kind(),AgentKind::Provider{name} if name==provider.label())).count();
+                        p.row(
+                            provider.label(),
+                            format!("{count} locally registered · no verified execution authority"),
+                            "Disconnected",
+                            Command::ChooseProvider(provider),
+                        );
+                    }
+                } else {
+                    p.text("Open a workspace to register a disconnected provider agent.");
+                    for provider in ProviderChoice::ALL {
+                        p.info(provider.label(), "No verified connection", "Unavailable");
+                    }
+                }
+                p.button("Back", Command::LeaveProviderReadiness);
+            }
+            Screen::ProviderRegistration => {
+                if let Some(r) = &self.provider_registration {
+                    p.heading(format!("{} · Disconnected", r.provider.label()));
+                    p.secondary("Register only a named local project record with Developer role. It cannot run, receive tasks, connect to an account or send data. Real execution requires a separately authorized server relay.");
+                    p.input("Agent display name", String::new(), false);
+                    p.secondary("Use a short human-readable label. Never enter credentials, tokens, email addresses or URLs.");
+                    p.button("Save disconnected agent record", Command::SaveProviderAgent);
+                }
+                p.button("Cancel", Command::CancelProviderRegistration);
+            }
             Screen::Settings => {
                 p.secondary("App preferences");
                 p.heading("Appearance");
@@ -8484,6 +8727,13 @@ impl Controller {
                         self.theme == theme,
                     ));
                 }
+                p.heading("Provider readiness");
+                p.row(
+                    "Provider readiness",
+                    "Offline registration and connection requirements",
+                    "Disconnected",
+                    Command::OpenProviderReadiness,
+                );
                 p.heading("Data & privacy");
                 p.text("Projects are stored privately on this device. No provider or background execution is connected.");
                 p.nav("Projects", Command::Screen(Screen::Projects), false);
@@ -8631,6 +8881,7 @@ impl Controller {
                     }
                     Route::Agents=>{
                         p.button("Register simulated agent",Command::Screen(Screen::NewAgent));
+                        p.row("Provider readiness","Register disconnected provider agents; no live execution","Offline",Command::OpenProviderReadiness);
                         let layout=Layout::for_view(360,640);
                         let page=self.ui.page.min(self.ui.pages(layout)-1);
                         if project.agents().agents().is_empty(){p.empty("No agents registered");p.text("Register a simulated agent to test assignment and recovery offline.");}
@@ -8641,7 +8892,9 @@ impl Controller {
                                 rescue_core::agents::EvidenceSource::Unverified => "Unverified provider record",
                                 rescue_core::agents::EvidenceSource::ProviderObservation => "Historical provider observation",
                             };
-                            p.info(agent.name(),format!("{kind} · {:?}\n{owner}",agent.role()),format!("{:?}",agent.status()));
+                            let provider=match agent.kind(){AgentKind::Provider{name}=>format!(" · {}",safe_context_text(name)),AgentKind::Simulated=>String::new()};
+                            let status=if matches!(agent.kind(),AgentKind::Provider{..}){"Disconnected · no execution authority".into()}else{format!("{:?}",agent.status())};
+                            p.info(safe_context_text(agent.name()),format!("{kind}{provider} · {:?}\n{owner}",agent.role()),status);
                         }
                         if page>0 {p.action("Previous page",Action::PreviousPage);}
                         if page+1<self.ui.pages(layout){p.action("Next page",Action::NextPage);}
@@ -8803,6 +9056,7 @@ fn primary_action(cmd: &Command) -> bool {
         Command::CreateProject
             | Command::CreateTask
             | Command::CreateAgent
+            | Command::SaveProviderAgent
             | Command::RenameTask
             | Command::SaveProgress
             | Command::Screen(
@@ -10080,6 +10334,9 @@ mod jni_bridge {
                     let mut current = slot.borrow_mut();
                     if let Some(s) = current.as_mut().filter(|s| s.id == session) {
                         s.controller.system_dark = dark;
+                        if s.controller.screen == Screen::ProviderRegistration {
+                            s.controller.choose_screen(Screen::ProviderReadiness);
+                        }
                         if let Some(id) = s.controller.checkout_pending
                             && let Ok(mut registry) = CHECKOUT_WORKER.lock()
                         {
@@ -10253,7 +10510,12 @@ mod jni_bridge {
                                     request: id,
                                 });
                             }
-                            s.controller.discard_checkout_review()
+                            if s.controller.screen == Screen::ProviderRegistration {
+                                s.controller.choose_screen(Screen::ProviderReadiness);
+                                true
+                            } else {
+                                s.controller.discard_checkout_review()
+                            }
                         } || matches!(
                             s.controller.screen,
                             Screen::Main
@@ -10262,6 +10524,7 @@ mod jni_bridge {
                                 | Screen::Memory
                                 | Screen::SyncReadiness
                                 | Screen::RemoteTreeResult
+                                | Screen::ProviderReadiness
                                 | Screen::Notes
                         ))
                         && !s.controller.import_pending
@@ -11719,6 +11982,91 @@ mod tests {
             .unwrap();
         c.finish_typed_remote_tree(id, &json, Some(snapshot), 1);
         assert!(c.tree_snapshot.is_some());
+    }
+
+    #[test]
+    fn provider_readiness_registers_disconnected_metadata_only_and_rejects_stale_project() {
+        use rescue_core::agents::EvidenceSource;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Provider fixture");
+        let project_id = c.project().unwrap().id().to_owned();
+        command(&mut c, Command::Action(Action::Navigate(Route::Agents)), "");
+        c.execute(Command::Screen(Screen::ProviderRegistration), String::new());
+        assert!(!c.error.is_empty());
+        command(&mut c, Command::OpenProviderReadiness, "");
+        let widgets = format!("{:?}", c.presentation().widgets);
+        for provider in ProviderChoice::ALL {
+            assert!(widgets.contains(provider.label()));
+        }
+        assert!(widgets.contains("server relay") && widgets.contains("Not connected"));
+        let before = c.project().unwrap().revision();
+        command(&mut c, Command::ChooseProvider(ProviderChoice::OpenAi), "");
+        assert_eq!(c.project().unwrap().revision(), before);
+        c.execute(Command::SaveProviderAgent, "sk-fixture".into());
+        assert!(!c.error.is_empty() && c.draft.is_empty());
+        assert!(!format!("{:?}", c.presentation().widgets).contains("sk-fixture"));
+        assert!(c.back());
+        assert!(c.provider_registration.is_none());
+        assert!(
+            c.store()
+                .unwrap()
+                .load(&project_id)
+                .unwrap()
+                .agents()
+                .agents()
+                .is_empty()
+        );
+        command(&mut c, Command::ChooseProvider(ProviderChoice::Gemini), "");
+        let old = c.store().unwrap().load(&project_id).unwrap();
+        c.store().unwrap().save(&old, Some(old.revision())).unwrap();
+        c.execute(Command::SaveProviderAgent, "Stale record".into());
+        assert!(!c.error.is_empty());
+        assert!(
+            c.store()
+                .unwrap()
+                .load(&project_id)
+                .unwrap()
+                .agents()
+                .agents()
+                .is_empty()
+        );
+        assert_eq!(c.screen, Screen::ProviderReadiness);
+        command(
+            &mut c,
+            Command::ChooseProvider(ProviderChoice::Anthropic),
+            "",
+        );
+        command(&mut c, Command::SaveProviderAgent, "Review José");
+        assert_eq!(c.screen, Screen::ProviderReadiness);
+        assert!(c.provider_registration.is_none() && c.draft.is_empty());
+        let stored = c.store().unwrap().load(&project_id).unwrap();
+        let agent = &stored.agents().agents()[0];
+        assert_eq!(agent.name(), "Review José");
+        assert_eq!(
+            agent.kind(),
+            &AgentKind::Provider {
+                name: "Anthropic".into()
+            }
+        );
+        assert_eq!(agent.status(), AgentStatus::Disconnected);
+        assert_eq!(agent.evidence(), EvidenceSource::Unverified);
+        assert_eq!(available_agents(&stored).count(), 0);
+        let mut candidate = stored.clone();
+        candidate.add_task("fixture-task", "Fixture task").unwrap();
+        assert!(candidate.assign("fixture-task", agent.id()).is_err());
+        let reopened = Controller::new(tmp.path(), true);
+        let persisted = reopened.store().unwrap().load(&project_id).unwrap();
+        assert_eq!(
+            persisted.agents().agents()[0].status(),
+            AgentStatus::Disconnected
+        );
+        assert_eq!(persisted.agents().agents()[0].kind(), agent.kind());
+        command(&mut c, Command::LeaveProviderReadiness, "");
+        command(&mut c, Command::Screen(Screen::NewAgent), "");
+        command(&mut c, Command::CreateAgent, "Local simulator");
+        assert_eq!(available_agents(c.project().unwrap()).count(), 1);
     }
 
     #[test]
