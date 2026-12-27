@@ -1,7 +1,9 @@
 use super::*;
+mod enrollment;
 use crate::relay_pairing_protocol::{
     MAX_PAIRING_WIRE_BYTES, PairingCode, PairingRequest, PairingResponse,
 };
+pub use enrollment::*;
 
 /// Bounded non-secret configuration received from an untrusted enrollment
 /// source. This is not an approved endpoint: the expected fingerprint and
@@ -18,6 +20,9 @@ impl RelayEnrollmentConfig {
         ca_der: &[u8],
         project_id: &str,
     ) -> Result<Self, RelayClientError> {
+        if crate::relay_protocol::key_shaped(server_name) {
+            return Err(RelayClientError::CredentialEcho);
+        }
         let endpoint = RelayEndpointReview::prepare(address, server_name, ca_der)?;
         RelayCatalogRequest::new(project_id, "11111111111111111111111111111111")
             .map_err(|_| RelayClientError::ReviewUnavailable)?;
@@ -205,7 +210,7 @@ impl AuthorizedRelayPairing {
         let raw_str = std::str::from_utf8(&raw).map_err(|_| RelayClientError::Response)?;
         request
             .reject_code_echo(&[raw_str])
-            .map_err(|_| RelayClientError::CredentialEcho)?;
+            .map_err(|_| RelayClientError::Response)?;
         let response = PairingResponse::parse(&raw).map_err(|_| RelayClientError::Response)?;
         if response.project_id() != request.project_id()
             || response.request_id() != request.request_id()
@@ -215,15 +220,15 @@ impl AuthorizedRelayPairing {
         }
         let session_expires = now
             .checked_add(Duration::from_secs(u64::from(response.ttl_seconds())))
-            .ok_or(RelayClientError::Expired)?;
+            .ok_or(RelayClientError::Response)?;
         if Instant::now() >= session_expires {
-            return Err(RelayClientError::Expired);
+            return Err(RelayClientError::Response);
         }
         let project = request.project_id().to_owned();
         let bearer = RelayClientBearer(response.into_bearer_header());
-        reject_endpoint_echo(&endpoint, &bearer)?;
-        if contains_bearer(project.as_bytes(), &bearer)? {
-            return Err(RelayClientError::CredentialEcho);
+        reject_endpoint_echo(&endpoint, &bearer).map_err(|_| RelayClientError::Response)?;
+        if contains_bearer(project.as_bytes(), &bearer).map_err(|_| RelayClientError::Response)? {
+            return Err(RelayClientError::Response);
         }
         Ok(PairedCatalogSession {
             endpoint,

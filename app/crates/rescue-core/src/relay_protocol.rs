@@ -27,7 +27,7 @@ pub enum RelayProtocolError {
     ReviewMismatch,
 }
 
-fn key_shaped(text: &str) -> bool {
+pub(crate) fn key_shaped(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let boundary = |i: usize| i == 0 || !lower.as_bytes()[i - 1].is_ascii_alphanumeric();
     const PREFIXES: &[&str] = &[

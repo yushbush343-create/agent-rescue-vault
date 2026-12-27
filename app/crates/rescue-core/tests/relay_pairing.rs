@@ -184,10 +184,7 @@ fn actual_pairing(mode: u8) {
     let digest = review.digest().to_owned();
     let result = review.confirm(&digest).unwrap().send();
     if matches!(mode, 1 | 2) {
-        assert!(matches!(
-            result,
-            Err(RelayClientError::Response | RelayClientError::CredentialEcho)
-        ));
+        assert!(matches!(result, Err(RelayClientError::Response)));
         worker.join().unwrap();
         return;
     }
@@ -249,4 +246,74 @@ fn independently_reviewed_enrollment_rejects_wrong_fingerprint_and_project() {
         .unwrap();
     assert_eq!(review.endpoint().digest(), expected);
     assert_eq!(review.project_id(), "fixture");
+}
+
+#[test]
+fn enrollment_metadata_round_trip_has_no_self_approval_and_strict_bounds() {
+    use rescue_core::relay_https_client::{MAX_ENROLLMENT_METADATA_BYTES, RelayEnrollmentMetadata};
+    let address = "127.0.0.1:12345".parse().unwrap();
+    let expected = RelayEndpointReview::prepare(address, "127.0.0.1", CA)
+        .unwrap()
+        .digest()
+        .to_owned();
+    let metadata = RelayEnrollmentMetadata::new(address, "127.0.0.1", CA, "fixture").unwrap();
+    let bytes = metadata.encode().unwrap();
+    let raw = std::str::from_utf8(&bytes).unwrap();
+    assert!(!raw.contains(&expected));
+    assert!(
+        !raw.contains("pairing_code") && !raw.contains("bearer") && !raw.contains("provider_key")
+    );
+    let imported = || {
+        RelayEnrollmentMetadata::parse(&bytes)
+            .unwrap()
+            .into_config()
+            .unwrap()
+    };
+    assert!(matches!(
+        imported().review(&"a".repeat(64), "fixture"),
+        Err(RelayClientError::ReviewMismatch)
+    ));
+    assert!(matches!(
+        imported().review(&expected, "other"),
+        Err(RelayClientError::ReviewMismatch)
+    ));
+    assert!(imported().review(&expected, "fixture").is_ok());
+    for bad in [
+        raw.replace("\"version\":1", "\"version\":1,\"version\":1"),
+        raw.replace("\"version\":1", "\"version\":2"),
+        raw.replace(
+            "\"version\":1",
+            "\"version\":1,\"expected_endpoint_digest\":\"fake\"",
+        ),
+        raw.replace(
+            "\"version\":1",
+            "\"version\":1,\"pairing_code\":\"fixture\"",
+        ),
+        raw.replace("\"version\":1", "\"version\":1,\"bearer\":\"fixture\""),
+        raw.replace(
+            "\"version\":1",
+            "\"version\":1,\"provider_key\":\"fixture\"",
+        ),
+        raw.replace("127.0.0.1:12345", "localhost:12345"),
+        raw.replace("fixture", "sk-fixture"),
+        raw.replace(
+            "\"server_name\":\"127.0.0.1\"",
+            "\"server_name\":\"sk-fixture.example\"",
+        ),
+    ] {
+        assert!(RelayEnrollmentMetadata::parse(bad.as_bytes()).is_err());
+    }
+    assert!(
+        RelayEnrollmentMetadata::parse(&vec![b' '; MAX_ENROLLMENT_METADATA_BYTES + 1]).is_err()
+    );
+    let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    for malformed in [
+        "0".to_owned(),
+        "00".to_owned(),
+        "FF".to_owned(),
+        "0".repeat(32770),
+    ] {
+        json["ca_der_hex"] = serde_json::Value::String(malformed);
+        assert!(RelayEnrollmentMetadata::parse(&serde_json::to_vec(&json).unwrap()).is_err());
+    }
 }
