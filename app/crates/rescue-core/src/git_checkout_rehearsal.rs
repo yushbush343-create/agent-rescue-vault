@@ -178,6 +178,7 @@ pub fn prepare_private_checkout(
         || selections.len() > MAX_CHECKOUT_NOTES
         || destination_id.is_empty()
         || destination_id.len() > 64
+        || is_credential_shaped_git_label(destination_id)
         || !destination_id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
@@ -334,6 +335,25 @@ impl ApprovedPrivateCheckout {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "atomic private checkout publication unsupported",
+            ))
+        }
+    }
+    /// Native publication uses only the retained app-private root descriptor.
+    /// Once renamed, readback failure remains Published/Unverified.
+    pub fn materialize_in_private_root(
+        self,
+        root: &crate::checkout_private_root::PrivateCheckoutRoot,
+    ) -> io::Result<VerifiedMaterializedPrivateCheckout> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            materialize::publish_private(self.0, root)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = (self, root);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "private checkout publication unsupported",
             ))
         }
     }
@@ -751,6 +771,26 @@ mod materialize {
         parent: &File,
         root: &File,
     ) -> io::Result<CheckoutReadback> {
+        verify_anchored_checked(plan, parent, root, || {
+            if !same(&parent.metadata()?, &fs::symlink_metadata(canonical)?)
+                || !same(
+                    &parent.metadata()?,
+                    &open_parent(parent_path)?.1.metadata()?,
+                )
+            {
+                return Err(invalid("checkout parent identity changed during readback"));
+            }
+            Ok(())
+        })
+    }
+
+    fn verify_anchored_checked(
+        plan: &PrivateCheckoutPlan,
+        parent: &File,
+        root: &File,
+        recheck: impl Fn() -> io::Result<()>,
+    ) -> io::Result<CheckoutReadback> {
+        recheck()?;
         // Never accept a replacement directory (even identical bytes) as
         // evidence of the just-published inode.
         if !same(
@@ -769,16 +809,11 @@ mod materialize {
         let (verified_directories, observed) =
             verify_directory(root, &expected, "", &mut all_observed)?;
         recheck_observations(root, &expected, &all_observed)?;
-        if !same(&parent.metadata()?, &fs::symlink_metadata(canonical)?)
-            || !same(
-                &parent.metadata()?,
-                &open_parent(parent_path)?.1.metadata()?,
-            )
-            || !metadata_stable(
-                &observed,
-                &open_dir(parent, plan.manifest.destination_id())?.metadata()?,
-            )
-        {
+        recheck()?;
+        if !metadata_stable(
+            &observed,
+            &open_dir(parent, plan.manifest.destination_id())?.metadata()?,
+        ) {
             return Err(invalid("checkout identity changed during readback"));
         }
         Ok(CheckoutReadback {
@@ -911,10 +946,239 @@ mod materialize {
             durability_confirmed,
         })
     }
+    // Native staging uses only descriptor-relative creation. Track each
+    // owned entry before writing, and remove only matching inode/type entries
+    // on prepublication failure. Unknown/replaced entries are left alone.
+    struct OwnedEntry {
+        parent: File,
+        name: CString,
+        metadata: Metadata,
+        directory: bool,
+    }
+    struct OwnedStage {
+        entries: Vec<OwnedEntry>,
+        committed: bool,
+    }
+    impl OwnedStage {
+        fn remember(
+            &mut self,
+            parent: &File,
+            name: &str,
+            file: &File,
+            directory: bool,
+        ) -> io::Result<()> {
+            self.entries.push(OwnedEntry {
+                parent: parent.try_clone()?,
+                name: component(name)?,
+                metadata: file.metadata()?,
+                directory,
+            });
+            Ok(())
+        }
+        fn create_dir(&mut self, parent: &File, name: &str) -> io::Result<File> {
+            mkdir(parent, name)?;
+            let dir = open_dir(parent, name)?;
+            self.remember(parent, name, &dir, true)?;
+            Ok(dir)
+        }
+        fn create_file(&mut self, parent: &File, name: &str, bytes: &[u8]) -> io::Result<()> {
+            let cname = component(name)?;
+            let fd = unsafe {
+                libc::openat(
+                    parent.as_raw_fd(),
+                    cname.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o600,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut file = unsafe { File::from_raw_fd(fd) };
+            self.remember(parent, name, &file, false)?;
+            let meta = file.metadata()?;
+            if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
+                return Err(invalid("unsafe checkout staging file"));
+            }
+            file.write_all(bytes)?;
+            file.sync_all()
+        }
+    }
+    impl Drop for OwnedStage {
+        fn drop(&mut self) {
+            if self.committed {
+                return;
+            }
+            for entry in self.entries.iter().rev() {
+                let mut raw = std::mem::MaybeUninit::<libc::stat>::uninit();
+                if unsafe {
+                    libc::fstatat(
+                        entry.parent.as_raw_fd(),
+                        entry.name.as_ptr(),
+                        raw.as_mut_ptr(),
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } != 0
+                {
+                    continue;
+                }
+                let observed = unsafe { raw.assume_init() };
+                let kind = if entry.directory {
+                    libc::S_IFDIR
+                } else {
+                    libc::S_IFREG
+                };
+                #[allow(clippy::unnecessary_cast)]
+                if observed.st_mode & libc::S_IFMT == kind
+                    && observed.st_dev as u64 == entry.metadata.dev()
+                    && observed.st_ino as u64 == entry.metadata.ino()
+                    && (entry.directory || observed.st_nlink == 1)
+                {
+                    // Nonrecursive rmdir only: unexpected content remains.
+                    // Like the authority itself this assumes a non-hostile
+                    // same-UID app process; never follow a substituted path.
+                    unsafe {
+                        libc::unlinkat(
+                            entry.parent.as_raw_fd(),
+                            entry.name.as_ptr(),
+                            if entry.directory {
+                                libc::AT_REMOVEDIR
+                            } else {
+                                0
+                            },
+                        )
+                    };
+                }
+            }
+        }
+    }
+
+    pub(super) fn publish_private(
+        plan: PrivateCheckoutPlan,
+        authority: &crate::checkout_private_root::PrivateCheckoutRoot,
+    ) -> io::Result<VerifiedMaterializedPrivateCheckout> {
+        let (_, parent) = authority.verified_parent()?;
+        let recheck = || {
+            let (_, current) = authority.verified_parent()?;
+            if !same(&parent.metadata()?, &current.metadata()?) {
+                return Err(invalid("private checkout root authority changed"));
+            }
+            Ok(())
+        };
+        let mut stage = OwnedStage {
+            entries: vec![],
+            committed: false,
+        };
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random)
+            .map_err(|_| invalid("checkout staging identity unavailable"))?;
+        let stage_name = format!(
+            ".checkout-stage-{}",
+            random
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        let staging = stage.create_dir(&parent, &stage_name)?;
+        let mut created = BTreeSet::<String>::new();
+        for (entry, body) in plan.manifest.entries.iter().zip(&plan.bodies) {
+            let mut dir = staging.try_clone()?;
+            let mut prefix = String::new();
+            let mut parts = entry.path.split('/').peekable();
+            while let Some(part) = parts.next() {
+                if parts.peek().is_none() {
+                    stage.create_file(&dir, part, body)?;
+                    dir.sync_all()?;
+                    break;
+                }
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(part);
+                let child = if created.insert(prefix.clone()) {
+                    stage.create_dir(&dir, part)?
+                } else {
+                    open_dir(&dir, part)?
+                };
+                dir.sync_all()?;
+                dir = child;
+            }
+        }
+        stage.create_file(&staging, MANIFEST_NAME, &manifest_bytes(&plan.manifest)?)?;
+        staging.sync_all()?;
+        recheck()?;
+        if !same(
+            &staging.metadata()?,
+            &open_dir(&parent, &stage_name)?.metadata()?,
+        ) {
+            return Err(invalid("checkout staging authority changed"));
+        }
+        let old = component(&stage_name)?;
+        let new = component(plan.manifest.destination_id())?;
+        if unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                parent.as_raw_fd(),
+                old.as_ptr(),
+                parent.as_raw_fd(),
+                new.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        stage.committed = true;
+        let durability_confirmed = parent.sync_all().is_ok();
+        let readback = match verify_anchored_checked(&plan, &parent, &staging, recheck) {
+            Ok(report) => CheckoutPublicationReadback::Verified(report),
+            Err(_) => CheckoutPublicationReadback::Unverified,
+        };
+        Ok(VerifiedMaterializedPrivateCheckout {
+            published: MaterializedPrivateCheckout {
+                manifest: plan.manifest,
+                durability_confirmed,
+            },
+            readback,
+            review_digest: plan.digest,
+        })
+    }
+
     #[cfg(test)]
     mod readback_race_tests {
         use super::*;
         use std::sync::{Arc, Barrier};
+
+        #[test]
+        fn descriptor_stage_cleanup_leaves_replaced_and_unexpected_entries_alone() {
+            let temp = tempfile::tempdir().unwrap();
+            let parent = temp.path().join("private");
+            fs::create_dir(&parent).unwrap();
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+            let (_, dir) = open_parent(&parent).unwrap();
+            let mut stage = OwnedStage {
+                entries: vec![],
+                committed: false,
+            };
+            let child = stage.create_dir(&dir, "owned-stage").unwrap();
+            stage
+                .create_file(&child, "replace.md", b"original")
+                .unwrap();
+            stage.create_file(&child, "remove.md", b"owned").unwrap();
+            let sub = parent.join("owned-stage");
+            fs::rename(sub.join("replace.md"), sub.join("moved.md")).unwrap();
+            fs::write(sub.join("replace.md"), b"replacement").unwrap();
+            fs::write(sub.join("unexpected.md"), b"not ours").unwrap();
+            drop(stage);
+            assert!(!sub.join("remove.md").exists());
+            assert_eq!(fs::read(sub.join("replace.md")).unwrap(), b"replacement");
+            assert_eq!(fs::read(sub.join("moved.md")).unwrap(), b"original");
+            assert_eq!(fs::read(sub.join("unexpected.md")).unwrap(), b"not ours");
+        }
 
         #[test]
         fn identical_replacement_after_rename_is_published_but_unverified() {

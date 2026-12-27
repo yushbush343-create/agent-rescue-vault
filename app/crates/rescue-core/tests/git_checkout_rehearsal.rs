@@ -624,3 +624,110 @@ fn deceptive_existing_subset_or_symlink_does_not_become_publication_success() {
     );
     assert_eq!(fs::read_dir(&parent).unwrap().count(), 2);
 }
+
+#[test]
+fn app_private_root_authority_materializes_exact_subset_and_refuses_replaced_parent() {
+    use rescue_core::{
+        checkout_private_root::{PRIVATE_CHECKOUT_DIRECTORY, PrivateCheckoutRoot},
+        git_checkout_rehearsal::CheckoutPublicationReadback,
+    };
+    let temp = tempdir().unwrap();
+    let app = private_parent(temp.path());
+    let (_, snap) = fixture(temp.path());
+    let root = PrivateCheckoutRoot::prepare(&app).unwrap();
+    let selected = [
+        selected(&snap, "Docs/Note.md"),
+        selected(&snap, "Docs/Umñ.md"),
+    ];
+    let plan =
+        |dest| prepare_private_checkout(&snap, snap.source().commit_id(), dest, &selected).unwrap();
+    let good = plan("exact");
+    let digest = good.digest().to_owned();
+    let result = good
+        .confirm(&digest)
+        .unwrap()
+        .materialize_in_private_root(&root)
+        .unwrap();
+    let CheckoutPublicationReadback::Verified(report) = result.readback() else {
+        panic!("unverified exact subset")
+    };
+    assert_eq!(report.verified_notes(), 2);
+    assert_eq!(result.review_digest(), digest);
+    let parent = app.join(PRIVATE_CHECKOUT_DIRECTORY);
+    assert_eq!(
+        fs::read(parent.join("exact/Docs/Note.md")).unwrap(),
+        b"exact nested note\r\n"
+    );
+    assert_eq!(
+        fs::read(parent.join("exact/Docs/Umñ.md")).unwrap(),
+        b"UTF-8 private note\n"
+    );
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+    assert!(
+        plan("exact")
+            .confirm(&digest)
+            .unwrap()
+            .materialize_in_private_root(&root)
+            .is_err()
+    );
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+    let moved = app.join("moved-parent");
+    fs::rename(&parent, &moved).unwrap();
+    fs::create_dir(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    let bad = plan("other");
+    let digest = bad.digest().to_owned();
+    assert!(
+        bad.confirm(&digest)
+            .unwrap()
+            .materialize_in_private_root(&root)
+            .is_err()
+    );
+    assert!(!parent.join("other").exists());
+    assert!(!moved.join("other").exists());
+}
+
+#[test]
+fn replaced_app_root_and_credential_shaped_destination_are_refused() {
+    use rescue_core::checkout_private_root::{PRIVATE_CHECKOUT_DIRECTORY, PrivateCheckoutRoot};
+    let temp = tempdir().unwrap();
+    let app = private_parent(temp.path());
+    let (_, snap) = fixture(temp.path());
+    let root = PrivateCheckoutRoot::prepare(&app).unwrap();
+    let selected = [selected(&snap, "Docs/Note.md")];
+    assert!(
+        prepare_private_checkout(&snap, snap.source().commit_id(), "ghp_fixture", &selected)
+            .is_err()
+    );
+    let plan =
+        prepare_private_checkout(&snap, snap.source().commit_id(), "new-copy", &selected).unwrap();
+    let digest = plan.digest().to_owned();
+    let moved = temp.path().join("moved-app");
+    fs::rename(&app, &moved).unwrap();
+    fs::create_dir(&app).unwrap();
+    fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(app.join(PRIVATE_CHECKOUT_DIRECTORY)).unwrap();
+    fs::set_permissions(
+        app.join(PRIVATE_CHECKOUT_DIRECTORY),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    assert!(
+        plan.confirm(&digest)
+            .unwrap()
+            .materialize_in_private_root(&root)
+            .is_err()
+    );
+    assert_eq!(
+        fs::read_dir(app.join(PRIVATE_CHECKOUT_DIRECTORY))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert_eq!(
+        fs::read_dir(moved.join(PRIVATE_CHECKOUT_DIRECTORY))
+            .unwrap()
+            .count(),
+        0
+    );
+}
