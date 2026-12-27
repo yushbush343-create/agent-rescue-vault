@@ -2,7 +2,7 @@ use rescue_core::memory_export::{render_task_history, write_new_markdown};
 use rescue_core::{Project, TaskState, database::DatabaseStore as Store};
 use std::path::{Path, PathBuf};
 fn usage() -> &'static str {
-    "usage: rescue-cli probe-openai-models --confirm-read (opt-in host-only GET model catalog; OPENAI_API_KEY in environment; no generation)\n       rescue-cli preview-openai-text MODEL PROMPT_FILE MAX_OUTPUT_TOKENS\n       rescue-cli execute-openai-text MODEL PROMPT_FILE MAX_OUTPUT_TOKENS REVIEWED_DIGEST --confirm-paid-request [--show-text]\n       rescue-cli <store-dir> <projects | list-sync-attempts PROJECT_ID [--show-details] | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | inspect-git-checkout CHECKOUT sha1|sha256 [--show-paths] | check-public-remote OWNER REPO | inspect-public-pack OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-tree-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-shallow-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-shallow-tree-response ADVERTISEMENT_FILE RESPONSE_FILE BRANCH REVIEWED_SHA1 | inspect-public-note OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | inspect-pack-shallow-note-response ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | compare-pack-shallow-snapshots OWNER REPO BRANCH BEFORE_AD BEFORE_RESPONSE BEFORE_SHA1 AFTER_AD AFTER_RESPONSE AFTER_SHA1 | plan-pack-shallow-note-write ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH OLD_COMMIT PATH OLD_BLOB REPLACEMENT_FILE AUTHOR_METADATA_FILE MESSAGE_FILE | verify-pack-shallow-note-receive-report ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH OLD_COMMIT PATH OLD_BLOB REPLACEMENT_FILE AUTHOR_METADATA_FILE MESSAGE_FILE REVIEWED_PLAN_DIGEST RECEIVE_AD_FILE REPORT_FILE | preview-pack-private-checkout AD RESPONSE OWNER REPO BRANCH SHA1 DEST_ID PATH BLOB [PATH BLOB ...] | materialize-pack-private-checkout AD RESPONSE OWNER REPO BRANCH SHA1 DEST_ID PRIVATE_PARENT REVIEWED_DIGEST PATH BLOB [PATH BLOB ...] | verify-pack-private-checkout AD RESPONSE OWNER REPO BRANCH SHA1 DEST_ID PRIVATE_PARENT REVIEWED_DIGEST PATH BLOB [PATH BLOB ...] | reconcile-note VAULT_ID NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE> (each reconciliation SOURCE: absent or file:PATH; author metadata file: four UTF-8 lines name/email/Unix seconds/timezone; Unix file reads only)"
+    "usage: rescue-cli probe-openai-models --confirm-read (opt-in host-only GET model catalog; OPENAI_API_KEY in environment; no generation)\n       rescue-cli preview-openai-text MODEL PROMPT_FILE MAX_OUTPUT_TOKENS\n       rescue-cli execute-openai-text MODEL PROMPT_FILE MAX_OUTPUT_TOKENS REVIEWED_DIGEST --confirm-paid-request [--show-text] [--record-usage RECEIPT_DIR]\n       rescue-cli list-provider-usage RECEIPT_DIR [--show-totals]\n       rescue-cli <store-dir> <projects | list-sync-attempts PROJECT_ID [--show-details] | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | inspect-git-checkout CHECKOUT sha1|sha256 [--show-paths] | check-public-remote OWNER REPO | inspect-public-pack OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-tree-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-shallow-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-shallow-tree-response ADVERTISEMENT_FILE RESPONSE_FILE BRANCH REVIEWED_SHA1 | inspect-public-note OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | inspect-pack-shallow-note-response ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | compare-pack-shallow-snapshots OWNER REPO BRANCH BEFORE_AD BEFORE_RESPONSE BEFORE_SHA1 AFTER_AD AFTER_RESPONSE AFTER_SHA1 | plan-pack-shallow-note-write ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH OLD_COMMIT PATH OLD_BLOB REPLACEMENT_FILE AUTHOR_METADATA_FILE MESSAGE_FILE | verify-pack-shallow-note-receive-report ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH OLD_COMMIT PATH OLD_BLOB REPLACEMENT_FILE AUTHOR_METADATA_FILE MESSAGE_FILE REVIEWED_PLAN_DIGEST RECEIVE_AD_FILE REPORT_FILE | preview-pack-private-checkout AD RESPONSE OWNER REPO BRANCH SHA1 DEST_ID PATH BLOB [PATH BLOB ...] | materialize-pack-private-checkout AD RESPONSE OWNER REPO BRANCH SHA1 DEST_ID PRIVATE_PARENT REVIEWED_DIGEST PATH BLOB [PATH BLOB ...] | verify-pack-private-checkout AD RESPONSE OWNER REPO BRANCH SHA1 DEST_ID PRIVATE_PARENT REVIEWED_DIGEST PATH BLOB [PATH BLOB ...] | reconcile-note VAULT_ID NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE> (each reconciliation SOURCE: absent or file:PATH; author metadata file: four UTF-8 lines name/email/Unix seconds/timezone; Unix file reads only)"
 }
 /// Read only a caller-selected regular snapshot. Missing or inaccessible
 /// files are errors, never evidence of a deleted note. The input is not
@@ -625,21 +625,120 @@ fn escaped_openai_text(text: &str) -> (String, bool) {
     (escaped, false)
 }
 
+/// Aggregate only validated provider counters, never estimating missing
+/// usage or wrapping integer totals.
+#[cfg(all(
+    feature = "provider-openai-host",
+    any(target_os = "linux", target_os = "macos")
+))]
+fn checked_usage_totals(
+    counters: impl IntoIterator<Item = (u64, u64, u64)>,
+) -> Option<(u64, u64, u64)> {
+    counters
+        .into_iter()
+        .try_fold((0_u64, 0_u64, 0_u64), |sum, next| {
+            Some((
+                sum.0.checked_add(next.0)?,
+                sum.1.checked_add(next.1)?,
+                sum.2.checked_add(next.2)?,
+            ))
+        })
+}
+
+fn list_provider_usage(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let (directory, show_totals) = match args {
+        [directory] => (directory, false),
+        [directory, flag] if flag == "--show-totals" => (directory, true),
+        _ => {
+            return Err("usage: rescue-cli list-provider-usage RECEIPT_DIR [--show-totals]".into());
+        }
+    };
+    #[cfg(all(
+        feature = "provider-openai-host",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    {
+        use rescue_core::provider_usage_receipt::{ProviderUsageReceiptStore, ReportedTextStatus};
+        let receipts = ProviderUsageReceiptStore::new(directory)
+            .list()
+            .map_err(|_| "private provider usage receipt history unavailable or invalid")?;
+        let mut statuses = [0_usize; 4];
+        for record in &receipts {
+            statuses[match record.status() {
+                ReportedTextStatus::Completed => 0,
+                ReportedTextStatus::Incomplete => 1,
+                ReportedTextStatus::Rejected => 2,
+                ReportedTextStatus::Unknown => 3,
+            }] += 1;
+        }
+        let known = receipts
+            .iter()
+            .filter(|record| record.usage().is_some())
+            .count();
+        println!("Historical local OpenAI metadata receipts (not live telemetry).");
+        println!("Receipts: {}", receipts.len());
+        println!(
+            "Completed: {}; Incomplete: {}; Rejected: {}; Unknown: {}",
+            statuses[0], statuses[1], statuses[2], statuses[3]
+        );
+        println!("Receipts with provider-reported usage: {known}");
+        println!(
+            "Receipts without provider-reported usage: {}",
+            receipts.len() - known
+        );
+        if known == 0 {
+            println!("Usage unavailable; absence is not zero usage.");
+        } else if show_totals {
+            let totals = checked_usage_totals(
+                receipts
+                    .iter()
+                    .filter_map(|r| r.usage())
+                    .map(|u| (u.input_tokens(), u.output_tokens(), u.total_tokens())),
+            );
+            if let Some((input, output, total)) = totals {
+                println!(
+                    "Checked sums for {known} recorded observations with usage: input {input}; output {output}; total {total}."
+                );
+            } else {
+                println!("Usage sums unavailable; checked arithmetic overflow.");
+            }
+        }
+        println!(
+            "Historical observations only; not complete account usage, pricing, quota, balance, or proof of execution absence."
+        );
+        Ok(())
+    }
+    #[cfg(not(all(
+        feature = "provider-openai-host",
+        any(target_os = "linux", target_os = "macos")
+    )))]
+    {
+        let _ = (directory, show_totals);
+        Err("Provider usage receipts not enabled; requires Linux/macOS with --features provider-openai-host".into())
+    }
+}
+
 /// Preview and execute a single caller-selected prompt. No project state is
 /// loaded; content is held only in memory. Re-read on execute, then use exactly
 /// those reviewed bytes (never re-open after approval).
 fn openai_text_command(command: &str, args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let (model, prompt_file, max_tokens, approved_digest, show_text) =
+    let (model, prompt_file, max_tokens, approved_digest, show_text, receipt_directory) =
         match (command, args) {
             ("preview-openai-text", [model, file, tokens]) =>
-                (model, file, tokens, None, false),
+                (model, file, tokens, None, false, None),
             ("execute-openai-text", [model, file, tokens, digest, confirm])
                 if confirm == "--confirm-paid-request" =>
-                (model, file, tokens, Some(digest), false),
+                (model, file, tokens, Some(digest), false, None),
             ("execute-openai-text", [model, file, tokens, digest, confirm, show])
                 if confirm == "--confirm-paid-request" && show == "--show-text" =>
-                (model, file, tokens, Some(digest), true),
-            _ => return Err("usage: rescue-cli preview-openai-text MODEL PROMPT_FILE MAX_OUTPUT_TOKENS | execute-openai-text MODEL PROMPT_FILE MAX_OUTPUT_TOKENS REVIEWED_DIGEST --confirm-paid-request [--show-text]".into()),
+                (model, file, tokens, Some(digest), true, None),
+            ("execute-openai-text", [model, file, tokens, digest, confirm, record, directory])
+                if confirm == "--confirm-paid-request" && record == "--record-usage" =>
+                (model, file, tokens, Some(digest), false, Some(directory)),
+            ("execute-openai-text", [model, file, tokens, digest, confirm, show, record, directory])
+                if confirm == "--confirm-paid-request" && show == "--show-text" && record == "--record-usage" =>
+                (model, file, tokens, Some(digest), true, Some(directory)),
+            _ => return Err("usage: rescue-cli preview-openai-text MODEL PROMPT_FILE MAX_OUTPUT_TOKENS | execute-openai-text MODEL PROMPT_FILE MAX_OUTPUT_TOKENS REVIEWED_DIGEST --confirm-paid-request [--show-text] [--record-usage RECEIPT_DIR]".into()),
         };
     #[cfg(all(
         feature = "provider-openai-host",
@@ -668,35 +767,75 @@ fn openai_text_command(command: &str, args: &[String]) -> Result<(), Box<dyn std
             println!(
                 "Inspect your selected file yourself before approval. No project context attached; no automatic retry or fallback."
             );
+            println!(
+                "No local usage receipt by default. Separately opt in with --record-usage RECEIPT_DIR for metadata only (private review digest, status and reported token counts). Use an existing owner-only 0700 directory; this may create local integrity and history files."
+            );
             return Ok(());
         };
         if approved_digest != review.digest() {
             return Err("review digest mismatch; preview the exact current request again before any credential read".into());
         }
+        // --record-usage is separate, explicit local metadata authorization;
+        // the paid request digest continues to bind only the exact HTTP body.
+        // Preflight is non-mutating and the one-shot permit binds root identity.
+        let receipt_permit = if let Some(directory) = receipt_directory {
+            use rescue_core::provider_usage_receipt::ProviderUsageReceiptStore;
+            let prompt_path = std::fs::canonicalize(prompt_file)
+                .map_err(|_| "prompt path unavailable before receipt preflight")?;
+            let receipt_path = std::fs::canonicalize(directory)
+                .map_err(|_| "private receipt directory unavailable before paid request")?;
+            if prompt_path.starts_with(&receipt_path) {
+                return Err(
+                    "receipt directory must be separate from the selected prompt file".into(),
+                );
+            }
+            Some(
+                ProviderUsageReceiptStore::new(directory)
+                    .preflight_record()
+                    .map_err(
+                        |_| "private receipt directory or history invalid before paid request",
+                    )?,
+            )
+        } else {
+            None
+        };
         let credential = OpenAiHostCredential::from_env().map_err(
             |_| "OPENAI_API_KEY missing or invalid; use a host/server environment credential",
         )?;
         let grant = review.confirm(approved_digest, credential)?;
         let outcome = execute_openai_text(grant)?;
-        println!(
-            "OpenAI one-shot text response status: {:?}",
-            outcome.status()
-        );
-        if let Some(usage) = outcome.usage() {
-            println!("Provider-reported input tokens: {}", usage.input_tokens());
-            println!("Provider-reported output tokens: {}", usage.output_tokens());
-            println!("Provider-reported total tokens: {}", usage.total_tokens());
+        let status = outcome.status();
+        let usage = outcome
+            .usage()
+            .map(|u| (u.input_tokens(), u.output_tokens(), u.total_tokens()));
+        let displayed_text = if show_text {
+            outcome.text().map(escaped_openai_text)
+        } else {
+            None
+        };
+        let recorded = receipt_permit.map(|permit| permit.record(outcome).is_ok());
+        println!("OpenAI one-shot text response status: {status:?}");
+        if let Some((input, output, total)) = usage {
+            println!("Provider-reported input tokens: {input}");
+            println!("Provider-reported output tokens: {output}");
+            println!("Provider-reported total tokens: {total}");
         } else {
             println!("Provider-reported token usage unavailable.");
         }
         println!(
             "Not evidence of price, balance, quota, or agent/task completion. No automatic retry; unknown status may have incurred cost."
         );
+        if let Some(recorded) = recorded {
+            if recorded {
+                println!("Local metadata receipt recorded.");
+            } else {
+                println!(
+                    "Local metadata receipt unavailable after request; do not repeat the paid request to repair local history."
+                );
+            }
+        }
         if show_text {
-            if let Some(text) = outcome.text() {
-                // ASCII escapes prevent terminal control sequences, hidden
-                // directionality and line injection. Never interpret output.
-                let (escaped, truncated) = escaped_openai_text(text);
+            if let Some((escaped, truncated)) = displayed_text {
                 println!("Untrusted response text (escaped): {escaped}");
                 if truncated {
                     println!("Response text display truncated at local output limit.");
@@ -712,12 +851,25 @@ fn openai_text_command(command: &str, args: &[String]) -> Result<(), Box<dyn std
         any(target_os = "linux", target_os = "macos")
     )))]
     {
-        let _ = (model, prompt_file, max_tokens, approved_digest, show_text);
+        let _ = (
+            model,
+            prompt_file,
+            max_tokens,
+            approved_digest,
+            show_text,
+            receipt_directory,
+        );
         Err("OpenAI text request not enabled; requires Linux/macOS with --features provider-openai-host and safe regular-file reads".into())
     }
 }
 
 fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some((command, rest)) = args.split_first()
+        && command == "list-provider-usage"
+    {
+        return list_provider_usage(rest);
+    }
+
     if let Some((command, rest)) = args.split_first()
         && matches!(
             command.as_str(),
@@ -1345,7 +1497,19 @@ fn main() -> std::process::ExitCode {
     any(target_os = "linux", target_os = "macos")
 ))]
 mod openai_text_cli_tests {
-    use super::escaped_openai_text;
+    use super::{checked_usage_totals, escaped_openai_text};
+
+    #[test]
+    fn aggregates_reported_usage_without_wrapping() {
+        assert_eq!(
+            checked_usage_totals([(2, 1, 3), (4, 2, 6)]),
+            Some((6, 3, 9))
+        );
+        assert_eq!(
+            checked_usage_totals([(u64::MAX, 0, u64::MAX), (1, 0, 1)]),
+            None
+        );
+    }
 
     #[test]
     fn response_display_escapes_controls_and_unicode_with_bounded_output() {
