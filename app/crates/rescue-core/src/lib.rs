@@ -569,3 +569,9 @@ mod qa31_provider_boundary_tests;
 pub mod relay_session;
 
 pub mod relay_protocol;
+
+#[cfg(all(
+    feature = "provider-openai-host",
+    any(target_os = "linux", target_os = "windows", target_os = "macos")
+))]
+pub mod relay_attempt_journal;
