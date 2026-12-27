@@ -610,3 +610,17 @@ verified exact bytes and readback; no live source vault or remote changes.
 Physical Tecno acceptance remains open, as do native full Git worktree,
 authenticated synchronization/push and real agent connectivity. QA30
 publication is pending owner approval.
+
+### QA31 — three waves, Phase 5 provider foundations
+QA30 published at 1a2544e. Six specialists per wave (18 assignments);
+QA31 local 616 all-feature Rust, 501 default, 924 Android host policy cases,
+strict host/ARM64 Clippy and signed non-debug ARM64 previews. Offline
+provider profiles and project agents remain disconnected; historical
+provider evidence has no execution authority. Host-only OpenAI catalog and
+exact separately approved bounded text adapter, explicit CLI consent,
+validated optional usage and sealed historical receipts tested with controlled
+mock replies. No real credentials, paid calls, deployed relay, actual account
+connection, live agent execution or physical phone run. Provider keys remain
+server-side by design; secure authorized relay and real provider acceptance
+are next. Phase 4 live sync and physical gates remain open. QA31 public
+publication awaits owner approval.

@@ -476,3 +476,58 @@ versionCode 30/versionName 0.1.30:
   and SELinux, kernel renameat2, lifecycle, accessibility, performance and
   real account acceptance remain open. No native full Git worktree/live
   synchronization or agent-provider delivery claimed.
+
+## QA31 — three six-specialist waves (18 assignments)
+
+QA30 public main `1a2544e` was independently fetched: 21 approved
+commits published by fast-forward, exact tested tree and mobile sync
+preserved, fresh all-feature QA30 regression 565/565.
+
+| Wave | Rust all features | Rust default | Android JVM policy |
+| --- | ---: | ---: | ---: |
+| 1 | 580 | 490 | 829 |
+| 2 | 597 | 495 | 861 |
+| 3 | 616 | 501 | 924 |
+
+Final integrated suites: zero failed/ignored, formatting, strict host
+all-target Clippy and ARM64 Clippy both configurations, both API35 Java
+variants, 142 opt-in credential and 102 checkout repeats, 24 authenticated
+build, 30 checkout bridge source, 29 provider build, 43 provider source and
+50 provider payload policy cases. Both actual Android packages passed
+locked feature graph, exact JNI inventory and DEX/stripped-native payload
+scans. Final integration caught an owner-only receipt-directory fixture
+mismatch, a source-gate/doc-comment ordering issue, and a false positive
+from adjacent harmless token-prefix string constants in Android compiled
+data. Explicit fixture permissions, cfg/doc ordering and NUL-separated
+prefix data fixed the root causes; no scanner exceptions or safety weakening.
+Full tests and both builds rerun green.
+
+Offline profiles and named provider agents across six descriptive kinds are
+distinct local metadata and remain disconnected. Legacy historical
+observations cannot authorize execution, assignment or handoff, and
+provider-like labels are guarded against common token shapes (not a
+universal secret detector). A host-only Linux/macOS/Windows adapter provides
+explicit one-page OpenAI catalog GET and one separately approved text POST
+with exact model/input/digest, bounded 16–512 output tokens, store:false,
+stream:false, no tools, previous context, redirect, retry or fallback.
+Text CLI bounded nofollow file review/execute and receipt storage currently
+fail closed outside supported Unix hosts. Controlled mock transports
+exercise valid, partial, incomplete, rejected, unknown, malformed,
+contradictory scope, usage, token echo, and oversized responses.
+Explicit metadata-only host receipts distinguish historical reported usage
+from unavailable; no inferred price, credentials, prompt, output text,
+model IDs or account details stored. No actual API key, paid call, account
+connection, deployment, remote provider execution or native phone run.
+
+Signed non-debug ARM64 previews, separate package
+`dev.agentrescue.mobile.qa31`, versionCode 31/versionName 0.1.31:
+- Auth-read (Git opt-in only): 6,169,173 bytes, SHA256
+  `636d05d72cde40ebcfc8d1d680d9269c7a2e8cf0601cd71122286e00d3a276ac`.
+- Default: 6,062,677 bytes, SHA256
+  `a70dfa161df0f7ff6ec5d1e35cd08d9ac39f338066095a6285690aca0d46c9de`.
+- Signing cert SHA256
+  `0dee970566fd06f53d344992adc9f61b2940ebd1841d5c295e4ec70d8a9746eb`.
+- Exact package/launcher, non-debug badging, CRC, v2/v3 signatures,
+  ELF/ZIP 16KiB alignment, feature JNI inventory and host-provider
+  exclusion checked. Physical Tecno and actual provider/backend acceptance
+  remain open; no production deployment or provider API client in the APK.

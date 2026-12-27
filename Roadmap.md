@@ -5,7 +5,7 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [ ] Phase 2 — Task management (in progress)
 - [ ] Phase 3 — Rescue engine (in progress)
 - [ ] Phase 4 — Obsidian memory (in progress)
-- [ ] Phase 5 — Agent connectivity
+- [ ] Phase 5 — Agent connectivity (in progress)
 - [ ] Phase 6 — Collaboration
 - [ ] Phase 7 — MCP
 - [ ] Phase 8 — Execution environments
@@ -87,6 +87,17 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [x] QA30 explicit bounded multi-note historical selection/review, separate native isolated publication consent, descriptor-bound private worker and durable metadata-only history (real temporary Git host/controller tests; physical Android unverified)
 - [ ] Native isolated checkout physical Android acceptance, full Git checkout, authenticated synchronization/commit/push, live local status and actual shared agent memory
 - [ ] UI accessibility/large-text and lifecycle acceptance on Android
+
+## Phase 5 checkpoint
+- [x] Descriptive provider profile registry and named workspace provider agents (six kinds, offline only; no credentials or endpoints)
+- [x] Provider readiness separates local profiles, legacy historical evidence and host-tested capability; no provider execution/assignment/handoff authority from registration
+- [x] Host-only OpenAI model catalog adapter, explicit one-page read, fixed TLS scope, no live connectivity inference (mock tests)
+- [x] Host-only one-shot text Requests adapter and exact file/digest/paid-consent CLI, bounded output and optional validated reported token counts (mock tests, no paid API call)
+- [x] Optional sealed, metadata-only private host usage receipts and read-only historical count/usage CLI; no inferred prices, no automatic retry/fallback
+- [x] Android host-provider exclusion, secure offline metadata registration and token-shape guards; both feature variants host/build verified
+- [ ] User-authorized server backend deployment and identity, secure server-side credentials, actual provider catalog/text request acceptance, real agent health/usage and scoped execution/handoff
+- [ ] Physical Android profile/readiness/secure UI verification; authenticated relay session and explicit context-delivery authorization
+- [ ] Authorized fallback policy respecting account restrictions and rate limits, never quota circumvention
 
 See [[Master Development Prompt]], [[Project Status]], [[Architecture]].
 
