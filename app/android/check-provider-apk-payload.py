@@ -55,14 +55,17 @@ CLIENT_MARKERS = (
     b"relay_https_client", b"RelayClientBearer", b"ApprovedRelayEndpoint",
     b"agent-rescue/relay-https-endpoint/v1", b"/v1/relay", b"/v1/pair", b"relay_pairing_protocol", b"relay-pairing", b"relay_https_client::RelayPairingReview", b"agent-rescue/pair-consent/v1", b"RelayEnrollmentMetadata", b"ca_der_hex",
 )
-FIXTURE_DIRS = (
-    Path(__file__).resolve().parent.parent / "crates/rescue-relay/tests/fixtures/tls",
-)
+FIXTURE_ROOT = Path(__file__).resolve().parent.parent / "crates/rescue-relay/tests/fixtures"
+FIXTURE_DIRS = (FIXTURE_ROOT / "tls",)
+if (FIXTURE_ROOT / "private-deployment").is_dir():
+    FIXTURE_DIRS += (FIXTURE_ROOT / "private-deployment",)
 def fixture_signatures():
     signatures = []
     for directory in FIXTURE_DIRS:
         files = sorted(directory.glob("*.der"))
-        if not files or not any("key" in path.name for path in files):
+        if not files or (directory.name == "tls" and not any("key" in path.name for path in files)):
+            raise SystemExit("Provider APK payload check failed: TLS fixture inventory unavailable")
+        if directory.name == "private-deployment" and any("key" in path.name for path in files):
             raise SystemExit("Provider APK payload check failed: TLS fixture inventory unavailable")
         for path in files:
             if not path.is_file() or not 0 < path.stat().st_size <= 16 * 1024:
