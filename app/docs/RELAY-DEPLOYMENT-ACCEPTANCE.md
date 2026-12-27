@@ -76,3 +76,35 @@ of a deployed authenticated Android backend.
    background/rotation/process-death cancellation, session expiry and stale
    callback suppression. This QA32 host mock does not fulfill physical Tecno
    Spark 10 Pro acceptance or production backend security.
+
+## QA33 evidence separation
+
+A local TLS fixture can demonstrate that the host test client rejects an
+untrusted certificate, mismatched server identity, malformed framing and
+unauthorized session; it does not establish that an Android installation
+trusts a production endpoint. Use disposable test certificates and keys,
+numeric loopback only, no ambient trust-store changes, and bounded local
+requests. Record exact test cases and fixture configuration separately from
+the signed APK's dependency/payload exclusion checks.
+
+A mock provider result must remain explicitly synthetic even when transported
+over authenticated TLS. An actual provider execution requires separately
+approved server credentials, provider/model, exact reviewed bytes, usage cap
+and charge consent. Verify the actual provider request/response boundary,
+one-shot durable uncertainty and independent usage classification. Do not
+infer successful remote work or billing from a local fixture, TLS handshake,
+HTTP response, mock usage, or historical receipt.
+
+The cross-session bearer-echo check covers exact raw hexadecimal values of
+currently live issued relay tokens in bounded reviewed fields, using a keyed
+in-memory membership lookup. It is not a constant-time interface, complete
+secret scanner, or guarantee that expired, revoked, foreign, transformed or
+unrecognized credentials cannot be pasted. The operator must still review
+exact content; a restricted private copy is never automatically attached.
+
+Physical Android acceptance remains independent: install the exact signed
+APK, inspect permissions and real UI, verify any future separately
+authorized backend TLS identity, scoped client session, revocation,
+background/process-death behavior and explicit paid-review controls on the
+target Tecno device. No actual backend deployment, phone verification or
+paid API request is implied by host tests.

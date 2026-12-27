@@ -157,6 +157,19 @@ impl MockRelayBackend {
         Ok(())
     }
 
+    fn reject_bearer_echo(
+        &self,
+        bearer: &RelayBearer,
+        fields: &[&str],
+    ) -> Result<(), MockRelayError> {
+        for text in fields {
+            if bearer.contains_presented_value(text) || self.sessions.contains_live_bearer(text)? {
+                return Err(MockRelayError::Protocol(RelayProtocolError::CredentialLike));
+            }
+        }
+        Ok(())
+    }
+
     /// Trusted local read of the exact retained prompt for independent review.
     /// Do not expose over HTTP; the returned copy is ephemeral.
     pub fn retained_text(
@@ -180,6 +193,10 @@ impl MockRelayBackend {
             .and_then(|entry| entry.preview.as_ref())
             .filter(|preview| preview.project_id() == project_id)
             .ok_or(MockRelayError::ApprovalRequired)?;
+        self.reject_bearer_echo(
+            bearer,
+            &[preview.project_id(), preview.model(), preview.prompt()],
+        )?;
         Ok(RelayTextPreview::new(
             preview.project_id(),
             preview.request_id(),
@@ -215,6 +232,15 @@ impl MockRelayBackend {
                 preview.project_id() == project_id && preview.digest() == review_digest
             })
             .ok_or(MockRelayError::ApprovalRequired)?;
+        self.reject_bearer_echo(
+            bearer,
+            &[
+                preview.project_id(),
+                preview.model(),
+                preview.prompt(),
+                preview.digest(),
+            ],
+        )?;
         self.sessions.approve_text(
             bearer,
             preview.project_id(),
@@ -237,21 +263,27 @@ impl MockRelayBackend {
         request: RelayRequest,
     ) -> Result<RelayResponse, MockRelayError> {
         self.prune()?;
-        let echoes_bearer = match &request {
-            RelayRequest::Catalog(request) => bearer.contains_presented_value(request.project_id()),
-            RelayRequest::TextPreview(preview) => {
-                [preview.project_id(), preview.model(), preview.prompt()]
-                    .iter()
-                    .any(|value| bearer.contains_presented_value(value))
-            }
-            RelayRequest::TextConfirm(confirmation) => {
-                bearer.contains_presented_value(confirmation.project_id())
-                    || bearer.contains_presented_value(confirmation.review_digest())
-            }
+        // Authenticate scope before any registry-wide echo checks. Wire
+        // callers cannot probe live membership using an invalid session.
+        let (project, scope, fields): (&str, RelayScope, Vec<&str>) = match &request {
+            RelayRequest::Catalog(request) => (
+                request.project_id(),
+                RelayScope::CatalogRead,
+                vec![request.project_id()],
+            ),
+            RelayRequest::TextPreview(preview) => (
+                preview.project_id(),
+                RelayScope::TextApproval,
+                vec![preview.project_id(), preview.model(), preview.prompt()],
+            ),
+            RelayRequest::TextConfirm(confirmation) => (
+                confirmation.project_id(),
+                RelayScope::TextApproval,
+                vec![confirmation.project_id(), confirmation.review_digest()],
+            ),
         };
-        if echoes_bearer {
-            return Err(MockRelayError::Protocol(RelayProtocolError::CredentialLike));
-        }
+        self.sessions.validate_scope(bearer, project, scope)?;
+        self.reject_bearer_echo(bearer, &fields)?;
         match request {
             RelayRequest::Catalog(request) => {
                 let auth = {
@@ -355,6 +387,15 @@ impl MockRelayBackend {
                         .as_ref()
                         .filter(|preview| confirmation.matches_preview(preview))
                         .ok_or(MockRelayError::ApprovalRequired)?;
+                    self.reject_bearer_echo(
+                        bearer,
+                        &[
+                            preview.project_id(),
+                            preview.model(),
+                            preview.prompt(),
+                            preview.digest(),
+                        ],
+                    )?;
                     let grant = self.sessions.consume_text(
                         bearer,
                         preview.project_id(),
@@ -427,6 +468,37 @@ mod tests {
             .issue_session(PROJECT, scope, Duration::from_secs(60))
             .unwrap()
     }
+    #[test]
+    fn other_live_session_bearer_in_model_or_prompt_never_retained() {
+        let dir = root();
+        let backend = MockRelayBackend::new(dir.path()).unwrap();
+        let text_bearer = issue(&backend, RelayScope::TextApproval);
+        let other = issue(&backend, RelayScope::CatalogRead).into_header();
+        let token = other.as_str().strip_prefix("Bearer ").unwrap();
+        let embedded =
+            zeroize::Zeroizing::new(format!("private {} content", token.to_ascii_uppercase()));
+        let preview = RelayTextPreview::new(PROJECT, ID, "mock-model", &embedded, 32).unwrap();
+        assert!(matches!(
+            backend.handle(&text_bearer, RelayRequest::TextPreview(preview)),
+            Err(MockRelayError::Protocol(RelayProtocolError::CredentialLike))
+        ));
+        let preview = RelayTextPreview::new(PROJECT, ID, token, PROMPT, 32).unwrap();
+        assert!(matches!(
+            backend.handle(&text_bearer, RelayRequest::TextPreview(preview)),
+            Err(MockRelayError::Protocol(RelayProtocolError::CredentialLike))
+        ));
+        assert!(backend.retained_text(&text_bearer, PROJECT, ID).is_err());
+        assert!(backend.attempts().unwrap().is_empty());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        let normal = backend
+            .handle(&text_bearer, RelayRequest::TextPreview(text(ID)))
+            .unwrap();
+        assert_eq!(
+            normal.preview_status(),
+            Some(RelayPreviewStatus::PreviewOnly)
+        );
+    }
+
     #[test]
     fn exact_trusted_operator_approval_before_durable_mock_only_result() {
         let dir = root();

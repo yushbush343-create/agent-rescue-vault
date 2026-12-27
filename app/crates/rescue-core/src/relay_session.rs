@@ -207,6 +207,49 @@ impl RelaySessionRegistry {
         h.update(bearer.0.as_ref());
         *h.finalize().as_bytes()
     }
+    /// Reject an exact currently live issued bearer pasted as raw hex into
+    /// bounded reviewed fields, including a bearer from another session.
+    /// No raw token is stored or returned; membership is checked by keyed
+    /// lookup. This is a defensive echo check, not a general secret scanner
+    /// or a constant-time interface. Revoked/expired/foreign tokens are not
+    /// recognized by this registry.
+    pub(crate) fn contains_live_bearer(&self, text: &str) -> Result<bool, RelaySessionError> {
+        if text.len() > crate::relay_protocol::MAX_RELAY_PROMPT_BYTES {
+            return Err(RelaySessionError::InvalidScope);
+        }
+        let sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| RelaySessionError::Unavailable)?;
+        Ok(self.contains_live_bearer_locked(&sessions, text, (self.clock)()))
+    }
+
+    fn contains_live_bearer_locked(
+        &self,
+        sessions: &HashMap<SessionKey, Session>,
+        text: &str,
+        now: Instant,
+    ) -> bool {
+        let nibble = |b: u8| match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        };
+        text.as_bytes().windows(64).any(|window| {
+            let mut bytes = Zeroizing::new([0u8; 32]);
+            for (i, pair) in window.as_chunks::<2>().0.iter().enumerate() {
+                let (Some(hi), Some(lo)) = (nibble(pair[0]), nibble(pair[1])) else {
+                    return false;
+                };
+                bytes[i] = (hi << 4) | lo;
+            }
+            sessions
+                .get(&self.hash(&RelayBearer(bytes)))
+                .is_some_and(|s| now < s.expires)
+        })
+    }
+
     /// Explicit backend-controlled issuance. TTL is measured using only the
     /// server monotonic clock, never a client timestamp.
     pub fn issue(
@@ -225,6 +268,9 @@ impl RelaySessionRegistry {
             .map_err(|_| RelaySessionError::Unavailable)?;
         let now = (self.clock)();
         sessions.retain(|_, session| now < session.expires);
+        if self.contains_live_bearer_locked(&sessions, project_id, now) {
+            return Err(RelaySessionError::InvalidScope);
+        }
         if sessions.len() >= MAX_RELAY_SESSIONS {
             return Err(RelaySessionError::Capacity);
         }
@@ -339,6 +385,12 @@ impl RelaySessionRegistry {
     ) -> Result<(), RelaySessionError> {
         validate_request_id(request_id)?;
         validate_digest(review_digest)?;
+        self.validate_scope(bearer, project_id, RelayScope::TextApproval)?;
+        if self.contains_live_bearer(review_digest)?
+            || bearer.contains_presented_value(review_digest)
+        {
+            return Err(RelaySessionError::InvalidScope);
+        }
         self.with_session(bearer, project_id, RelayScope::TextApproval, |session| {
             reserve_request(
                 session,
@@ -357,6 +409,12 @@ impl RelaySessionRegistry {
     ) -> Result<ConsumedRelayGrant, RelaySessionError> {
         validate_request_id(request_id)?;
         validate_digest(review_digest)?;
+        self.validate_scope(bearer, project_id, RelayScope::TextApproval)?;
+        if self.contains_live_bearer(review_digest)?
+            || bearer.contains_presented_value(review_digest)
+        {
+            return Err(RelaySessionError::InvalidScope);
+        }
         self.with_session(bearer, project_id, RelayScope::TextApproval, |session| {
             match session.requests.get(request_id) {
                 Some(RequestState::PendingText(digest)) if digest == review_digest => {}
@@ -731,6 +789,72 @@ mod binding_tests {
     use std::sync::{Arc, Barrier};
 
     const REQUEST: &str = "11111111111111111111111111111111";
+
+    #[test]
+    fn live_bearer_membership_rejects_cross_session_secret_scope_and_digest() {
+        let registry = RelaySessionRegistry::new().unwrap();
+        let alpha = registry
+            .issue("project", RelayScope::TextApproval, Duration::from_secs(30))
+            .unwrap();
+        let beta = registry
+            .issue("project", RelayScope::CatalogRead, Duration::from_secs(30))
+            .unwrap()
+            .into_header();
+        let beta_token = beta.as_str().strip_prefix("Bearer ").unwrap();
+        let upper = Zeroizing::new(beta_token.to_ascii_uppercase());
+        let embedded = Zeroizing::new(format!("private {} text", upper.as_str()));
+        assert!(registry.contains_live_bearer(&embedded).unwrap());
+        assert!(!alpha.contains_presented_value(beta_token));
+        assert_eq!(
+            registry
+                .issue(
+                    beta_token,
+                    RelayScope::TextApproval,
+                    Duration::from_secs(30)
+                )
+                .err(),
+            Some(RelaySessionError::InvalidScope)
+        );
+        assert_eq!(
+            registry
+                .approve_text(&alpha, "project", REQUEST, beta_token)
+                .err(),
+            Some(RelaySessionError::InvalidScope)
+        );
+        assert_eq!(
+            registry
+                .consume_text(&alpha, "project", REQUEST, beta_token)
+                .err(),
+            Some(RelaySessionError::InvalidScope)
+        );
+        assert_eq!(
+            registry
+                .contains_live_bearer(
+                    &"a".repeat(crate::relay_protocol::MAX_RELAY_PROMPT_BYTES + 1)
+                )
+                .err(),
+            Some(RelaySessionError::InvalidScope)
+        );
+        assert!(
+            !registry
+                .contains_live_bearer("ordinary synthetic text")
+                .unwrap()
+        );
+        registry
+            .revoke(&RelayBearer::from_header(beta.as_str()).unwrap())
+            .unwrap();
+        assert!(!registry.contains_live_bearer(beta_token).unwrap());
+        // Explicit current-scope digest still works after denying accidental
+        // credential metadata; no request reservation happened on refusal.
+        registry
+            .approve_text(&alpha, "project", REQUEST, &"a".repeat(64))
+            .unwrap();
+        assert!(
+            registry
+                .consume_text(&alpha, "project", REQUEST, &"a".repeat(64))
+                .is_ok()
+        );
+    }
 
     #[test]
     fn presented_bearer_echo_guard_is_exact_case_insensitive_and_never_returns_secret() {
