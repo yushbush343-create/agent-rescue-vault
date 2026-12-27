@@ -196,11 +196,27 @@ pub(crate) fn contains_secret(haystack: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-/// Long token substrings in server bytes are suspicious. Very short
-/// synthetic values use exact metadata-component matching to avoid falsely
-/// rejecting ordinary Git hex/text bytes (real tokens are much longer).
+/// Check the exact Basic credential payload (base64(username:token)), not
+/// merely raw token bytes. Match even without the "Basic " prefix, e.g. an
+/// echoed credential in a returned branch label or decompressed note. This
+/// is a bounded exact echo guard, not a general secret scanner.
+fn encoded_basic_echo(bytes: &[u8], credentials: &GitReadCredentials) -> bool {
+    let encoded_len = (credentials.username.len() + 1 + credentials.token.len()).div_ceil(3) * 4;
+    if bytes.len() < encoded_len {
+        return false;
+    }
+    let authorization = credentials.authorization();
+    // authorization() always constructs this prefix, and its owned buffer
+    // is zeroized on drop. Do not create a second encoded secret String.
+    contains_secret(bytes, &authorization.as_bytes()[6..])
+}
+
+/// Long raw token substrings are suspicious. Very short synthetic values
+/// use exact metadata-component matching, but a complete Basic credential
+/// payload remains sensitive at every length.
 fn echoed_secret(bytes: &[u8], credentials: &GitReadCredentials) -> bool {
-    credentials.token.len() >= 8 && contains_secret(bytes, credentials.token.as_bytes())
+    (credentials.token.len() >= 8 && contains_secret(bytes, credentials.token.as_bytes()))
+        || encoded_basic_echo(bytes, credentials)
 }
 
 fn sensitive_metadata(label: &str, credentials: &GitReadCredentials) -> bool {
@@ -858,7 +874,11 @@ fn fetch_note_with_transport(
     }
     // Check decompressed exact selected body, including short tokens; the
     // compressed wire scan alone cannot detect a compressed credential echo.
-    if contains_secret(bytes, grant.snapshot.credentials.token.as_bytes()) {
+    // Reject the exact Basic authorization payload too, which can otherwise
+    // expose a reversible credential without containing its raw token.
+    if contains_secret(bytes, grant.snapshot.credentials.token.as_bytes())
+        || encoded_basic_echo(bytes, &grant.snapshot.credentials)
+    {
         return Err(GitAuthError::UnsafeResponse);
     }
     let body = validate_note_body(bytes).map_err(|_| GitAuthError::InvalidNote)?;
@@ -1014,6 +1034,12 @@ pub fn fetch_authenticated_shallow_snapshot(
     grant: AuthorizedGitShallowFetch,
 ) -> Result<AuthenticatedGitSnapshot, GitAuthError> {
     fetch_with_transport(grant, &mut HardenedHttps)
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn fixture_approved_authenticated_note() -> ApprovedAuthenticatedGitNote {
+    tests::fixture_approved_authenticated_note()
 }
 
 #[cfg(test)]
@@ -1459,6 +1485,58 @@ mod tests {
             Ok(reply(RequestKind::ShallowPack, RESPONSE)),
         ])
     }
+    pub(super) fn fixture_approved_authenticated_note() -> ApprovedAuthenticatedGitNote {
+        let (blob, _) = selected_note();
+        let grant = authorize_github_note_fetch(note_selection(&blob), credentials()).unwrap();
+        let review = fetch_note_with_transport(grant, &mut note_fake()).unwrap();
+        let digest = review.digest().to_owned();
+        review.confirm(&digest).unwrap()
+    }
+
+    #[test]
+    fn encoded_basic_credential_echo_never_reaches_selected_note_artifact() {
+        let ad = include_bytes!("../tests/fixtures/upload-pack/auth-note-basic-echo-ad.bin");
+        let response =
+            include_bytes!("../tests/fixtures/upload-pack/auth-note-basic-echo-response.bin");
+        let oid = include_str!("../tests/fixtures/upload-pack/auth-note-basic-echo-oid.txt").trim();
+        let blob =
+            include_str!("../tests/fixtures/upload-pack/auth-note-basic-echo-blob.txt").trim();
+        let selection = GitNoteSelection {
+            commit_id: oid,
+            ..note_selection(blob)
+        };
+        let grant = authorize_github_note_fetch(selection, credentials()).unwrap();
+        let mut fake = Fake::new([
+            Ok(reply(RequestKind::Advertisement, ad)),
+            Ok(reply(RequestKind::ShallowPack, response)),
+        ]);
+        fake.expected_tip = oid;
+        assert_eq!(
+            fetch_note_with_transport(grant, &mut fake).err(),
+            Some(GitAuthError::UnsafeResponse)
+        );
+        assert_eq!(
+            fake.calls,
+            [RequestKind::Advertisement, RequestKind::ShallowPack]
+        );
+    }
+
+    #[test]
+    fn encoded_basic_credential_in_scope_or_advertised_ref_is_rejected() {
+        let authorization = credentials().authorization();
+        let encoded = authorization.strip_prefix("Basic ").unwrap();
+        let branch = format!("topic/{encoded}");
+        assert!(
+            authorize_github_shallow_fetch(OWNER, REPO, &branch, tip(), credentials()).is_err()
+        );
+        let ad = reconcile_ad(tip(), &format!("refs/heads/{branch}"), "sha1");
+        let mut fake = Fake::new([Ok(reply(RequestKind::Advertisement, &ad))]);
+        assert_eq!(
+            discover_with_transport(discovery_grant(), &mut fake).err(),
+            Some(GitAuthError::UnsafeResponse)
+        );
+    }
+
     #[test]
     fn exact_authenticated_note_review_is_immutable_and_domain_separated() {
         let (blob, root) = selected_note();

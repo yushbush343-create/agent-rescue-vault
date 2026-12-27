@@ -194,3 +194,27 @@ Write captures outside the scratch repository so the fixture commit does not
 accidentally include generated files. Actual pack compression and capability
 agent labels can differ across Git versions, but canonical object IDs remain
 the same. No token/account/remote request was used.
+
+## Authenticated note Basic-echo fixture (QA29)
+
+This synthetic fixture deliberately contains the exact Basic base64 credential
+payload for the **fake** test-only account used by the private HTTP test
+adapter. No real username, token, endpoint call or vault body is present.
+The payload appears only after decompression of a valid selected Git blob;
+the transport must reject it rather than issue an approved private-copy
+artifact. Regenerate in an empty scratch Git repository:
+```sh
+git init -q --object-format=sha1 --initial-branch=main
+git config user.name Fixture
+git config user.email fixture@example.invalid
+git config commit.gpgsign false
+python3 -c 'import base64; open("Note.md", "wb").write(b"fixture echo: Basic "+base64.b64encode(b"fixture-user:fixture-only-not-a-real-token")+b"\n")'
+git add Note.md
+GIT_AUTHOR_DATE=2020-01-01T00:00:00Z GIT_COMMITTER_DATE=2020-01-01T00:00:00Z git commit -qm 'synthetic header echo'
+# Set fixture to the absolute output directory outside this scratch repo.
+oid=$(git rev-parse HEAD)
+printf '%s\n' "$oid" >"$fixture/auth-note-basic-echo-oid.txt"
+git rev-parse HEAD:Note.md >"$fixture/auth-note-basic-echo-blob.txt"
+(printf '001e# service=git-upload-pack\n0000'; git upload-pack --stateless-rpc --advertise-refs .) >"$fixture/auth-note-basic-echo-ad.bin"
+printf '003awant %s shallow\n000ddeepen 1\n00000009done\n' "$oid" | git upload-pack --stateless-rpc . >"$fixture/auth-note-basic-echo-response.bin"
+```
