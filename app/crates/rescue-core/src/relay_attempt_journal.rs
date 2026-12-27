@@ -336,6 +336,37 @@ fn check_lock(root: &Path, lock: &File) -> Result<()> {
     }
     Ok(())
 }
+/// Bound lock contention independently of socket deadlines. Filesystem
+/// operations themselves can still block at the OS boundary.
+fn acquire_bounded(file: &File, write: bool) -> Result<()> {
+    use std::time::{Duration, Instant};
+    const LOCK_WAIT: Duration = Duration::from_millis(500);
+    const LOCK_POLL: Duration = Duration::from_millis(10);
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        let result = if write {
+            FileExt::try_lock_exclusive(file)
+        } else {
+            FileExt::try_lock_shared(file)
+        };
+        match result {
+            Ok(()) => {
+                if Instant::now() >= deadline {
+                    return Err(invalid());
+                }
+                return Ok(());
+            }
+            Err(err) if err.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(invalid());
+                }
+                std::thread::sleep(LOCK_POLL.min(deadline.saturating_duration_since(now)));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
 fn lock(root: &Path, write: bool) -> Result<Option<File>> {
     let f = match open_existing(root, LOCK, write)? {
         Some(f) => f,
@@ -362,11 +393,7 @@ fn lock(root: &Path, write: bool) -> Result<Option<File>> {
         }
     };
     private_file(&f)?;
-    if write {
-        FileExt::lock_exclusive(&f)?;
-    } else {
-        FileExt::lock_shared(&f)?;
-    }
+    acquire_bounded(&f, write)?;
     check_lock(root, &f)?;
     Ok(Some(f))
 }
@@ -759,11 +786,7 @@ impl RelayAttemptJournal {
         // A previously reserved request must not recreate a deleted lock or
         // key, even if the entire previous journal vanished.
         let lock = open_existing(&identity.path, LOCK, write)?.ok_or_else(invalid)?;
-        if write {
-            FileExt::lock_exclusive(&lock)?;
-        } else {
-            FileExt::lock_shared(&lock)?;
-        }
+        acquire_bounded(&lock, write)?;
         check_lock(&identity.path, &lock)?;
         if self.current_identity()? != *identity {
             return Err(invalid());
@@ -871,6 +894,36 @@ mod tests {
             operation: RelayAttemptOperation::Text,
         }
     }
+    #[test]
+    fn contended_attempt_lock_does_not_hold_local_operator_loop_indefinitely() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = private_temp();
+        let store = RelayAttemptJournal::new(dir.path());
+        store.reserve_binding(binding(1)).unwrap();
+        let held = open_existing(dir.path(), LOCK, true).unwrap().unwrap();
+        FileExt::lock_exclusive(&held).unwrap();
+        let (read_result, write_result) = std::thread::scope(|scope| {
+            let (r_tx, r_rx) = mpsc::channel();
+            let (w_tx, w_rx) = mpsc::channel();
+            let store = &store;
+            scope.spawn(move || {
+                let _ = r_tx.send(store.list().is_err());
+            });
+            scope.spawn(move || {
+                let _ = w_tx.send(store.reserve_binding(binding(2)).is_err());
+            });
+            let read = r_rx.recv_timeout(Duration::from_secs(2));
+            let write = w_rx.recv_timeout(Duration::from_secs(2));
+            drop(held);
+            (read, write)
+        });
+        assert_eq!(read_result, Ok(true));
+        assert_eq!(write_result, Ok(true));
+        assert_eq!(store.list().unwrap().len(), 1);
+        assert!(store.reserve_binding(binding(2)).is_ok());
+    }
+
     #[test]
     fn empty_history_never_initializes_and_duplicate_concurrent_reservation_denied() {
         let dir = private_temp();
