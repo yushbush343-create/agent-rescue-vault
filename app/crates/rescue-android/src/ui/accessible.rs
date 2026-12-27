@@ -90,6 +90,8 @@ enum Screen {
     BackendRelayReadiness,
     RelayScopeRehearsal,
     RelayConnectionReview,
+    #[cfg(feature = "relay-catalog-client")]
+    RelayCatalogObservation,
     ProviderRegistration,
     ProviderProfileKind,
     ProviderProfileRegistration,
@@ -245,6 +247,12 @@ enum Command {
     CloseRelayScopeRehearsal,
     OpenRelayConnectionReview,
     CloseRelayConnectionReview,
+    #[cfg(feature = "relay-catalog-client")]
+    ConfirmRelayCatalog(String),
+    #[cfg(feature = "relay-catalog-client")]
+    RefreshRelayCatalog,
+    #[cfg(feature = "relay-catalog-client")]
+    CloseRelayCatalog,
     ChooseProvider(ProviderChoice),
     SaveProviderAgent,
     CancelProviderRegistration,
@@ -1484,6 +1492,43 @@ struct RelayEndpointDisplay {
 }
 struct RelayConnectionReviewState {
     endpoint: Option<RelayEndpointDisplay>,
+    #[cfg(feature = "relay-catalog-client")]
+    provisioned: Option<ProvisionedRelayCatalog>,
+}
+#[cfg(feature = "relay-catalog-client")]
+struct ProvisionedRelayCatalog {
+    review: rescue_core::relay_https_client::RelayCatalogReview,
+    bearer: rescue_core::relay_https_client::RelayClientBearer,
+}
+#[cfg(feature = "relay-catalog-client")]
+struct RelayCatalogObservationState {
+    cancellation: rescue_core::relay_https_client::RelayCatalogCancellation,
+    receiver: std::sync::mpsc::Receiver<
+        Result<
+            rescue_core::relay_protocol::RelayResponse,
+            rescue_core::relay_https_client::RelayClientError,
+        >,
+    >,
+    result: Option<bool>,
+    request_id: String,
+    request_digest: String,
+}
+#[cfg(feature = "relay-catalog-client")]
+impl Drop for RelayCatalogObservationState {
+    fn drop(&mut self) {
+        self.cancellation.cancel();
+    }
+}
+#[cfg(feature = "relay-catalog-client")]
+static RELAY_CATALOG_WORKER_BUSY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "relay-catalog-client")]
+struct RelayWorkerReservation;
+#[cfg(feature = "relay-catalog-client")]
+impl Drop for RelayWorkerReservation {
+    fn drop(&mut self) {
+        RELAY_CATALOG_WORKER_BUSY.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 struct Controller {
@@ -1502,6 +1547,8 @@ struct Controller {
     relay_preview: Option<RelayReadinessPreview>,
     relay_rehearsal: Option<RelayScopeRehearsal>,
     relay_connection_review: Option<RelayConnectionReviewState>,
+    #[cfg(feature = "relay-catalog-client")]
+    relay_catalog_observation: Option<RelayCatalogObservationState>,
     profile_snapshot: Option<rescue_core::provider_catalog::ProviderProfileSnapshot>,
     profile_snapshot_root: Option<CheckoutRootStamp>,
     profile_page: usize,
@@ -1645,6 +1692,8 @@ impl Controller {
             relay_preview: None,
             relay_rehearsal: None,
             relay_connection_review: None,
+            #[cfg(feature = "relay-catalog-client")]
+            relay_catalog_observation: None,
             profile_snapshot: None,
             profile_snapshot_root: None,
             profile_page: 0,
@@ -1869,6 +1918,8 @@ impl Controller {
             Screen::BackendRelayReadiness => Command::CloseBackendRelayReadiness,
             Screen::RelayScopeRehearsal => Command::CloseRelayScopeRehearsal,
             Screen::RelayConnectionReview => Command::CloseRelayConnectionReview,
+            #[cfg(feature = "relay-catalog-client")]
+            Screen::RelayCatalogObservation => Command::CloseRelayCatalog,
             Screen::ProviderRegistration => Command::CancelProviderRegistration,
             Screen::ProviderProfileKind
             | Screen::ProviderProfileRegistration
@@ -1913,12 +1964,22 @@ impl Controller {
             .ok_or(rescue_core::RescueError::Invalid("no open project"))
     }
     fn choose_screen(&mut self, screen: Screen) {
-        if !matches!(
-            screen,
-            Screen::BackendRelayReadiness
-                | Screen::RelayScopeRehearsal
-                | Screen::RelayConnectionReview
-        ) {
+        #[cfg(feature = "relay-catalog-client")]
+        let catalog_screen = screen == Screen::RelayCatalogObservation;
+        #[cfg(not(feature = "relay-catalog-client"))]
+        let catalog_screen = false;
+        #[cfg(feature = "relay-catalog-client")]
+        if !catalog_screen {
+            self.relay_catalog_observation = None;
+        }
+        if !catalog_screen
+            && !matches!(
+                screen,
+                Screen::BackendRelayReadiness
+                    | Screen::RelayScopeRehearsal
+                    | Screen::RelayConnectionReview
+            )
+        {
             self.relay_preview = None;
         }
         if screen != Screen::RelayConnectionReview {
@@ -5908,6 +5969,12 @@ impl Controller {
                 self.choose_screen(Screen::Main);
             }
             Command::Screen(screen) => {
+                #[cfg(feature = "relay-catalog-client")]
+                if screen == Screen::RelayCatalogObservation {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "catalog observation requires explicit review",
+                    ));
+                }
                 if matches!(
                     screen,
                     Screen::PrivateNoteExport
@@ -6174,8 +6241,144 @@ impl Controller {
                         return Err(rescue_core::RescueError::Invalid("relay scope changed"));
                     }
                 }
-                self.relay_connection_review = Some(RelayConnectionReviewState { endpoint: None });
+                self.relay_connection_review = Some(RelayConnectionReviewState {
+                    endpoint: None,
+                    #[cfg(feature = "relay-catalog-client")]
+                    provisioned: None,
+                });
                 self.choose_screen(Screen::RelayConnectionReview);
+            }
+            #[cfg(feature = "relay-catalog-client")]
+            Command::ConfirmRelayCatalog(digest) => {
+                if self.screen != Screen::RelayConnectionReview {
+                    return Err(rescue_core::RescueError::Invalid("catalog review closed"));
+                }
+                if !self
+                    .relay_preview
+                    .as_ref()
+                    .is_some_and(|r| self.relay_preview_current(r))
+                    || self.build_relay_preview().is_err()
+                {
+                    self.close_profile_edit();
+                    return Err(rescue_core::RescueError::Invalid(
+                        "catalog review scope changed",
+                    ));
+                }
+                let provisioned = self
+                    .relay_connection_review
+                    .take()
+                    .and_then(|r| r.provisioned)
+                    .ok_or(rescue_core::RescueError::Invalid(
+                        "no trusted catalog provisioning",
+                    ))?;
+                let project = self.project()?.id();
+                if provisioned.review.project_id() != project {
+                    self.close_profile_edit();
+                    return Err(rescue_core::RescueError::Invalid(
+                        "catalog provision outside workspace scope",
+                    ));
+                }
+                let request_id = provisioned.review.request_id().to_owned();
+                let request_digest =
+                    rescue_core::relay_protocol::catalog_review_digest(project, &request_id)
+                        .map_err(|_| {
+                            rescue_core::RescueError::Invalid("catalog request binding invalid")
+                        })?;
+                let grant = provisioned
+                    .review
+                    .confirm(&digest, provisioned.bearer)
+                    .map_err(|_| {
+                        rescue_core::RescueError::Invalid("catalog approval invalid or expired")
+                    })?;
+                if RELAY_CATALOG_WORKER_BUSY
+                    .compare_exchange(
+                        false,
+                        true,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    self.close_profile_edit();
+                    return Err(rescue_core::RescueError::Invalid(
+                        "previous catalog worker still finishing; reopen review",
+                    ));
+                }
+                let reservation = RelayWorkerReservation;
+                let cancellation = grant.cancellation();
+                let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+                // The callback is a private typed channel, never a Java-supplied result.
+                // A bounded worker owns the one-shot grant outside controller locks.
+                std::thread::Builder::new()
+                    .name("relay-catalog-read".into())
+                    .spawn(move || {
+                        let _reservation = reservation;
+                        let _ = sender.send(grant.send());
+                    })
+                    .map_err(|_| {
+                        rescue_core::RescueError::Invalid(
+                            "catalog worker did not start; reopen review",
+                        )
+                    })?;
+                self.relay_catalog_observation = Some(RelayCatalogObservationState {
+                    cancellation,
+                    receiver,
+                    result: None,
+                    request_id,
+                    request_digest,
+                });
+                self.choose_screen(Screen::RelayCatalogObservation);
+            }
+            #[cfg(feature = "relay-catalog-client")]
+            Command::RefreshRelayCatalog => {
+                if self.screen != Screen::RelayCatalogObservation {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "catalog observation closed",
+                    ));
+                }
+                if !self
+                    .relay_preview
+                    .as_ref()
+                    .is_some_and(|r| self.relay_preview_current(r))
+                    || self.build_relay_preview().is_err()
+                {
+                    self.close_profile_edit();
+                    return Err(rescue_core::RescueError::Invalid(
+                        "catalog scope changed; observation discarded",
+                    ));
+                }
+                let project_id = self.project()?.id().to_owned();
+                let observation = self
+                    .relay_catalog_observation
+                    .as_mut()
+                    .ok_or(rescue_core::RescueError::Invalid("no catalog observation"))?;
+                if observation.result.is_none() {
+                    use std::sync::mpsc::TryRecvError;
+                    match observation.receiver.try_recv() {
+                        Ok(Ok(response)) => {
+                            observation.result = Some(
+                                response.catalog_status() == Some(rescue_core::relay_protocol::RelayCatalogStatus::MockOnly)
+                                    && response.catalog_completeness() == Some(rescue_core::relay_protocol::RelayCatalogCompleteness::Unknown)
+                                    && response.project_id() == project_id
+                                    && response.request_id() == observation.request_id
+                                    && response.review_digest() == observation.request_digest,
+                            )
+                        }
+                        Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                            observation.result = Some(false)
+                        }
+                        Err(TryRecvError::Empty) => {}
+                    }
+                }
+            }
+            #[cfg(feature = "relay-catalog-client")]
+            Command::CloseRelayCatalog => {
+                if self.screen != Screen::RelayCatalogObservation {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "catalog observation closed",
+                    ));
+                }
+                self.close_profile_edit();
             }
             Command::CloseRelayConnectionReview => {
                 if self.screen != Screen::RelayConnectionReview {
@@ -6709,6 +6912,8 @@ impl Controller {
             Screen::BackendRelayReadiness => "Backend relay readiness",
             Screen::RelayScopeRehearsal => "Local relay scope rehearsal",
             Screen::RelayConnectionReview => "Review backend connection",
+            #[cfg(feature = "relay-catalog-client")]
+            Screen::RelayCatalogObservation => "Backend catalog observation",
             Screen::ProviderRegistration => "Register disconnected provider agent",
             Screen::ProviderProfileKind => "Choose provider profile kind",
             Screen::ProviderProfileRegistration => "Register disconnected provider profile",
@@ -9581,10 +9786,48 @@ impl Controller {
                         ));
                         p.secondary("Display metadata does not authenticate an endpoint or prove trusted provisioning. No connection approval is available in this build.");
                     } else {
-                        p.info("Trusted endpoint", "No trusted endpoint provisioned in this build. A reviewed socket address, TLS server name and CA fingerprint are required.", "Unavailable");
+                        #[cfg(feature = "relay-catalog-client")]
+                        let missing = review.provisioned.is_none();
+                        #[cfg(not(feature = "relay-catalog-client"))]
+                        let missing = true;
+                        if missing {
+                            p.info("Trusted endpoint", "No trusted endpoint provisioned in this build. A reviewed socket address, TLS server name and CA fingerprint are required.", "Unavailable");
+                        }
                     }
                     p.info("Initial session scope", "Catalog discovery only. No text approval, provider execution, note or task content transfer, or usage access.", "Not granted");
-                    p.info("Session lifetime", "Future sessions must expire and be held in memory only. Leaving, cancellation or backgrounding discards local approval; a fresh review is required.", "No session");
+                    p.info("Session lifetime", "Only short-lived, in-memory authority is allowed. Leaving, cancellation or backgrounding discards local approval; a fresh review is required.", "No session");
+                    #[cfg(feature = "relay-catalog-client")]
+                    if let Some(provisioned) = &review.provisioned {
+                        let endpoint = provisioned.review.endpoint();
+                        p.heading("Exact typed catalog request review");
+                        p.text(format!("Socket address: {}", endpoint.address()));
+                        p.text(format!(
+                            "TLS server name: {}",
+                            safe_context_text(endpoint.server_name())
+                        ));
+                        p.text(format!(
+                            "CA fingerprint (BLAKE3 DER): {}",
+                            endpoint.ca_digest()
+                        ));
+                        p.text(format!("Endpoint review digest: {}", endpoint.digest()));
+                        p.text(format!(
+                            "Project ID sent: {}",
+                            safe_context_text(provisioned.review.project_id())
+                        ));
+                        p.text(format!("Request ID: {}", provisioned.review.request_id()));
+                        p.text(format!(
+                            "Catalog review digest: {}",
+                            provisioned.review.digest()
+                        ));
+                        p.secondary("One catalog-only read. A scoped ephemeral bearer and these identifiers are sent to the reviewed TLS endpoint. No task or note content, provider key, paid execution or retry.");
+                        p.button(
+                            "Authorize one catalog read",
+                            Command::ConfirmRelayCatalog(provisioned.review.digest().to_owned()),
+                        );
+                    } else {
+                        p.text("Connection is unavailable until trusted provisioning and device verification are complete. No endpoint or token entry is offered.");
+                    }
+                    #[cfg(not(feature = "relay-catalog-client"))]
                     p.text("Connection is unavailable until trusted provisioning and device verification are complete. No endpoint or token entry is offered.");
                 } else {
                     p.error("Connection review changed or unavailable; reopen readiness.");
@@ -9593,6 +9836,29 @@ impl Controller {
                     "Discard connection review",
                     Command::CloseRelayConnectionReview,
                 );
+            }
+            #[cfg(feature = "relay-catalog-client")]
+            Screen::RelayCatalogObservation => {
+                p.heading("Catalog read · one-shot observation");
+                p.secondary("One scoped read only. No provider execution or usage evidence; no reusable session or connected account is retained.");
+                if let Some(observation) = &self.relay_catalog_observation
+                    && self
+                        .relay_preview
+                        .as_ref()
+                        .is_some_and(|r| self.relay_preview_current(r))
+                {
+                    match observation.result {
+                        Some(true) => p.info("Historical mock catalog response", "Exact mock protocol response matched the reviewed request. Catalog completeness unknown; no live model or provider capability.", "Mock only"),
+                        Some(false) => p.error("Catalog read unavailable or result invalid; no retry. Reopen with fresh trusted provisioning."),
+                        None => {
+                            p.text("Catalog worker pending; it may be in flight. No result observed yet. Leaving discards the local observation, but cannot undo a request already sent.");
+                            p.button("Check result", Command::RefreshRelayCatalog);
+                        }
+                    }
+                } else {
+                    p.error("Catalog scope changed; discard observation.");
+                }
+                p.button("Discard observation", Command::CloseRelayCatalog);
             }
             Screen::RelayScopeRehearsal => {
                 use rescue_core::relay_protocol::{RELAY_PROTOCOL_VERSION, RelayRequest};
@@ -11368,6 +11634,10 @@ mod jni_bridge {
                     let mut current = slot.borrow_mut();
                     if let Some(s) = current.as_mut().filter(|s| s.id == session) {
                         s.controller.system_dark = dark;
+                        #[cfg(feature = "relay-catalog-client")]
+                        if s.controller.screen == Screen::RelayCatalogObservation {
+                            s.controller.close_profile_edit();
+                        }
                         if matches!(
                             s.controller.screen,
                             Screen::ProviderRegistration
@@ -11552,6 +11822,10 @@ mod jni_bridge {
                                     session,
                                     request: id,
                                 });
+                            }
+                            #[cfg(feature = "relay-catalog-client")]
+                            if s.controller.screen == Screen::RelayCatalogObservation {
+                                s.controller.close_profile_edit();
                             }
                             if matches!(
                                 s.controller.screen,
@@ -13036,6 +13310,185 @@ mod tests {
             .unwrap();
         c.finish_typed_remote_tree(id, &json, Some(snapshot), 1);
         assert!(c.tree_snapshot.is_some());
+    }
+
+    #[cfg(all(feature = "relay-catalog-client", not(target_os = "android")))]
+    #[test]
+    fn typed_catalog_consent_dispatches_one_tls_fixture_and_discards_on_lifecycle() {
+        use rescue_core::{
+            relay_https_client::{RelayCatalogReview, RelayClientBearer, RelayEndpointReview},
+            relay_protocol::{RelayRequest, RelayResponse},
+        };
+        use rustls::{
+            ServerConfig, ServerConnection, StreamOwned,
+            pki_types::{CertificateDer, PrivatePkcs8KeyDer},
+        };
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            sync::Arc,
+            time::Duration,
+        };
+        const CA: &[u8] = include_bytes!("../../../rescue-relay/tests/fixtures/tls/fixture-ca.der");
+        const CERT: &[u8] =
+            include_bytes!("../../../rescue-relay/tests/fixtures/tls/fixture-server.der");
+        const KEY: &[u8] =
+            include_bytes!("../../../rescue-relay/tests/fixtures/tls/fixture-server-key.der");
+        const REQUEST: &str = "1234567890abcdef1234567890abcdef";
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Catalog fixture");
+        let project = c.project().unwrap().id().to_owned();
+        let baseline = c.store().unwrap().load(&project).unwrap();
+        command(&mut c, Command::Screen(Screen::Settings), "");
+        command(&mut c, Command::OpenProviderReadiness, "");
+        command(&mut c, Command::OpenBackendRelayReadiness, "");
+        command(&mut c, Command::OpenRelayConnectionReview, "");
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let synthetic_header = format!("Bearer {}", "a".repeat(64));
+        let endpoint = RelayEndpointReview::prepare(address, "127.0.0.1", CA).unwrap();
+        let review =
+            RelayCatalogReview::prepare(endpoint, &project, REQUEST, Duration::from_secs(30))
+                .unwrap();
+        let digest = review.digest().to_owned();
+        c.relay_connection_review.as_mut().unwrap().provisioned = Some(ProvisionedRelayCatalog {
+            review,
+            bearer: RelayClientBearer::new(synthetic_header.clone()).unwrap(),
+        });
+        let preview = c.presentation();
+        let rendered = format!("{:?}", preview.widgets);
+        assert!(
+            rendered.contains("Authorize one catalog read")
+                && rendered.contains(&digest)
+                && rendered.contains(&project)
+        );
+        assert!(
+            !rendered.contains(&synthetic_header)
+                && !rendered.contains("No trusted endpoint provisioned")
+        );
+        // Old or altered consent digest fails closed and consumes the draft.
+        c.execute(
+            Command::ConfirmRelayCatalog("not-the-reviewed-digest".into()),
+            String::new(),
+        );
+        assert!(!c.error.is_empty() && c.relay_catalog_observation.is_none());
+        c.close_profile_edit();
+        command(&mut c, Command::OpenBackendRelayReadiness, "");
+        command(&mut c, Command::OpenRelayConnectionReview, "");
+        let review = RelayCatalogReview::prepare(
+            RelayEndpointReview::prepare(address, "127.0.0.1", CA).unwrap(),
+            &project,
+            REQUEST,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        assert_ne!(review.digest(), digest);
+        let digest = review.digest().to_owned();
+        c.relay_connection_review.as_mut().unwrap().provisioned = Some(ProvisionedRelayCatalog {
+            review,
+            bearer: RelayClientBearer::new(synthetic_header.clone()).unwrap(),
+        });
+        // Nothing connects before explicit authorization.
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let expected_project = project.clone();
+        let worker = std::thread::spawn(move || {
+            let cfg = ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(CERT.to_vec())],
+                PrivatePkcs8KeyDer::from(KEY.to_vec()).into(),
+            )
+            .unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let (socket, _) = loop {
+                match listener.accept() {
+                    Ok(connection) => break connection,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(e) => panic!("fixture listener did not receive reviewed request: {e}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut tls = StreamOwned::new(ServerConnection::new(Arc::new(cfg)).unwrap(), socket);
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") && header.len() < 8192 {
+                let mut b = [0];
+                tls.read_exact(&mut b).unwrap();
+                header.push(b[0]);
+            }
+            let header = String::from_utf8(header).unwrap();
+            assert!(header.contains(&synthetic_header));
+            let len: usize = header
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(len <= rescue_core::relay_protocol::MAX_RELAY_WIRE_BYTES);
+            let mut body = vec![0; len];
+            tls.read_exact(&mut body).unwrap();
+            let RelayRequest::Catalog(request) = RelayRequest::parse(&body).unwrap() else {
+                panic!("unexpected fixture request")
+            };
+            assert_eq!(request.project_id(), expected_project);
+            assert_eq!(request.request_id(), REQUEST);
+            let body = RelayResponse::mock_catalog(&request).encode().unwrap();
+            write!(tls, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n", body.len()).unwrap();
+            tls.write_all(&body).unwrap();
+            tls.conn.send_close_notify();
+            tls.flush().unwrap();
+        });
+        command(&mut c, Command::ConfirmRelayCatalog(digest.clone()), "");
+        assert_eq!(c.screen, Screen::RelayCatalogObservation);
+        worker.join().unwrap();
+        for _ in 0..100 {
+            command(&mut c, Command::RefreshRelayCatalog, "");
+            if c.relay_catalog_observation
+                .as_ref()
+                .unwrap()
+                .result
+                .is_some()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            c.relay_catalog_observation.as_ref().unwrap().result,
+            Some(true)
+        );
+        assert!(
+            format!("{:?}", c.presentation().widgets).contains("Historical mock catalog response")
+        );
+        assert_eq!(c.store().unwrap().load(&project).unwrap(), baseline);
+        c.close_profile_edit();
+        assert!(c.relay_catalog_observation.is_none() && c.relay_connection_review.is_none());
+        c.execute(Command::RefreshRelayCatalog, String::new());
+        assert!(!c.error.is_empty());
+        command(&mut c, Command::OpenBackendRelayReadiness, "");
+        command(&mut c, Command::OpenRelayConnectionReview, "");
+        c.execute(Command::ConfirmRelayCatalog(digest), String::new());
+        assert!(!c.error.is_empty() && c.relay_catalog_observation.is_none());
     }
 
     #[test]

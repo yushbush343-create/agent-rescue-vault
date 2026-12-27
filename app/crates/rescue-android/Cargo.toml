@@ -15,6 +15,7 @@ zeroize = { version = "=1.9.2", optional = true }
 
 [features]
 authenticated-git = ["rescue-core/authenticated-git", "dep:zeroize"]
+relay-catalog-client = ["rescue-core/relay-https-client"]
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6", features = ["native-activity"] }
@@ -32,3 +33,6 @@ target_sdk_version = 35
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dev-dependencies]
+rustls = { version = "=0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }

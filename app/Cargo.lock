@@ -1197,6 +1197,7 @@ dependencies = [
  "log",
  "ndk",
  "rescue-core",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
