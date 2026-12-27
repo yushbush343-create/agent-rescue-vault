@@ -2,7 +2,7 @@ use rescue_core::memory_export::{render_task_history, write_new_markdown};
 use rescue_core::{Project, TaskState, database::DatabaseStore as Store};
 use std::path::{Path, PathBuf};
 fn usage() -> &'static str {
-    "usage: rescue-cli probe-openai-models --confirm-read (opt-in host-only GET model catalog; OPENAI_API_KEY in environment; no generation)\n       rescue-cli <store-dir> <projects | list-sync-attempts PROJECT_ID [--show-details] | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | inspect-git-checkout CHECKOUT sha1|sha256 [--show-paths] | check-public-remote OWNER REPO | inspect-public-pack OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-tree-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-shallow-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-shallow-tree-response ADVERTISEMENT_FILE RESPONSE_FILE BRANCH REVIEWED_SHA1 | inspect-public-note OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | inspect-pack-shallow-note-response ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | compare-pack-shallow-snapshots OWNER REPO BRANCH BEFORE_AD BEFORE_RESPONSE BEFORE_SHA1 AFTER_AD AFTER_RESPONSE AFTER_SHA1 | plan-pack-shallow-note-write ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH OLD_COMMIT PATH OLD_BLOB REPLACEMENT_FILE AUTHOR_METADATA_FILE MESSAGE_FILE | verify-pack-shallow-note-receive-report ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH OLD_COMMIT PATH OLD_BLOB REPLACEMENT_FILE AUTHOR_METADATA_FILE MESSAGE_FILE REVIEWED_PLAN_DIGEST RECEIVE_AD_FILE REPORT_FILE | preview-pack-private-checkout AD RESPONSE OWNER REPO BRANCH SHA1 DEST_ID PATH BLOB [PATH BLOB ...] | materialize-pack-private-checkout AD RESPONSE OWNER REPO BRANCH SHA1 DEST_ID PRIVATE_PARENT REVIEWED_DIGEST PATH BLOB [PATH BLOB ...] | verify-pack-private-checkout AD RESPONSE OWNER REPO BRANCH SHA1 DEST_ID PRIVATE_PARENT REVIEWED_DIGEST PATH BLOB [PATH BLOB ...] | reconcile-note VAULT_ID NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE> (each reconciliation SOURCE: absent or file:PATH; author metadata file: four UTF-8 lines name/email/Unix seconds/timezone; Unix file reads only)"
+    "usage: rescue-cli probe-openai-models --confirm-read (opt-in host-only GET model catalog; OPENAI_API_KEY in environment; no generation)\n       rescue-cli preview-openai-text MODEL PROMPT_FILE MAX_OUTPUT_TOKENS\n       rescue-cli execute-openai-text MODEL PROMPT_FILE MAX_OUTPUT_TOKENS REVIEWED_DIGEST --confirm-paid-request [--show-text]\n       rescue-cli <store-dir> <projects | list-sync-attempts PROJECT_ID [--show-details] | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | inspect-git-checkout CHECKOUT sha1|sha256 [--show-paths] | check-public-remote OWNER REPO | inspect-public-pack OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-tree-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-shallow-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-shallow-tree-response ADVERTISEMENT_FILE RESPONSE_FILE BRANCH REVIEWED_SHA1 | inspect-public-note OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | inspect-pack-shallow-note-response ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | compare-pack-shallow-snapshots OWNER REPO BRANCH BEFORE_AD BEFORE_RESPONSE BEFORE_SHA1 AFTER_AD AFTER_RESPONSE AFTER_SHA1 | plan-pack-shallow-note-write ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH OLD_COMMIT PATH OLD_BLOB REPLACEMENT_FILE AUTHOR_METADATA_FILE MESSAGE_FILE | verify-pack-shallow-note-receive-report ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH OLD_COMMIT PATH OLD_BLOB REPLACEMENT_FILE AUTHOR_METADATA_FILE MESSAGE_FILE REVIEWED_PLAN_DIGEST RECEIVE_AD_FILE REPORT_FILE | preview-pack-private-checkout AD RESPONSE OWNER REPO BRANCH SHA1 DEST_ID PATH BLOB [PATH BLOB ...] | materialize-pack-private-checkout AD RESPONSE OWNER REPO BRANCH SHA1 DEST_ID PRIVATE_PARENT REVIEWED_DIGEST PATH BLOB [PATH BLOB ...] | verify-pack-private-checkout AD RESPONSE OWNER REPO BRANCH SHA1 DEST_ID PRIVATE_PARENT REVIEWED_DIGEST PATH BLOB [PATH BLOB ...] | reconcile-note VAULT_ID NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE> (each reconciliation SOURCE: absent or file:PATH; author metadata file: four UTF-8 lines name/email/Unix seconds/timezone; Unix file reads only)"
 }
 /// Read only a caller-selected regular snapshot. Missing or inaccessible
 /// files are errors, never evidence of a deleted note. The input is not
@@ -607,7 +607,126 @@ fn probe_openai_models(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     }
 }
 
+/// Render inert, ASCII-only text with an independent terminal output cap.
+#[cfg(all(
+    feature = "provider-openai-host",
+    any(target_os = "linux", target_os = "macos")
+))]
+fn escaped_openai_text(text: &str) -> (String, bool) {
+    const MAX_ESCAPED_BYTES: usize = 16_384;
+    let mut escaped = String::new();
+    for ch in text.chars() {
+        let piece = ch.escape_default();
+        if escaped.len() + piece.len() > MAX_ESCAPED_BYTES {
+            return (escaped, true);
+        }
+        escaped.extend(piece);
+    }
+    (escaped, false)
+}
+
+/// Preview and execute a single caller-selected prompt. No project state is
+/// loaded; content is held only in memory. Re-read on execute, then use exactly
+/// those reviewed bytes (never re-open after approval).
+fn openai_text_command(command: &str, args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let (model, prompt_file, max_tokens, approved_digest, show_text) =
+        match (command, args) {
+            ("preview-openai-text", [model, file, tokens]) =>
+                (model, file, tokens, None, false),
+            ("execute-openai-text", [model, file, tokens, digest, confirm])
+                if confirm == "--confirm-paid-request" =>
+                (model, file, tokens, Some(digest), false),
+            ("execute-openai-text", [model, file, tokens, digest, confirm, show])
+                if confirm == "--confirm-paid-request" && show == "--show-text" =>
+                (model, file, tokens, Some(digest), true),
+            _ => return Err("usage: rescue-cli preview-openai-text MODEL PROMPT_FILE MAX_OUTPUT_TOKENS | execute-openai-text MODEL PROMPT_FILE MAX_OUTPUT_TOKENS REVIEWED_DIGEST --confirm-paid-request [--show-text]".into()),
+        };
+    #[cfg(all(
+        feature = "provider-openai-host",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    {
+        use rescue_core::provider_openai_host::{
+            MAX_OPENAI_INPUT_BYTES, OpenAiHostCredential, OpenAiTextReview, execute_openai_text,
+        };
+        let max_tokens: u32 = max_tokens
+            .parse()
+            .map_err(|_| "invalid max output token cap")?;
+        let bytes = read_regular_snapshot(prompt_file, MAX_OPENAI_INPUT_BYTES)
+            .map_err(|_| "prompt must be a stable bounded regular file; symlinks refused")?;
+        let input = String::from_utf8(bytes).map_err(|_| "prompt must be valid UTF-8")?;
+        let review = OpenAiTextReview::prepare(model, &input, max_tokens)?;
+        let Some(approved_digest) = approved_digest else {
+            println!("Offline OpenAI request preview; no credential read or request sent.");
+            println!("Request endpoint: {}", review.endpoint());
+            println!("Review digest: {}", review.digest());
+            println!("Exact prompt byte count: {}", input.len());
+            println!("Maximum output tokens: {max_tokens}");
+            println!(
+                "Execution sends your exact prompt to OpenAI and can incur cost; no pricing estimate or privacy guarantee (store=false is not a retention guarantee)."
+            );
+            println!(
+                "Inspect your selected file yourself before approval. No project context attached; no automatic retry or fallback."
+            );
+            return Ok(());
+        };
+        if approved_digest != review.digest() {
+            return Err("review digest mismatch; preview the exact current request again before any credential read".into());
+        }
+        let credential = OpenAiHostCredential::from_env().map_err(
+            |_| "OPENAI_API_KEY missing or invalid; use a host/server environment credential",
+        )?;
+        let grant = review.confirm(approved_digest, credential)?;
+        let outcome = execute_openai_text(grant)?;
+        println!(
+            "OpenAI one-shot text response status: {:?}",
+            outcome.status()
+        );
+        if let Some(usage) = outcome.usage() {
+            println!("Provider-reported input tokens: {}", usage.input_tokens());
+            println!("Provider-reported output tokens: {}", usage.output_tokens());
+            println!("Provider-reported total tokens: {}", usage.total_tokens());
+        } else {
+            println!("Provider-reported token usage unavailable.");
+        }
+        println!(
+            "Not evidence of price, balance, quota, or agent/task completion. No automatic retry; unknown status may have incurred cost."
+        );
+        if show_text {
+            if let Some(text) = outcome.text() {
+                // ASCII escapes prevent terminal control sequences, hidden
+                // directionality and line injection. Never interpret output.
+                let (escaped, truncated) = escaped_openai_text(text);
+                println!("Untrusted response text (escaped): {escaped}");
+                if truncated {
+                    println!("Response text display truncated at local output limit.");
+                }
+            } else {
+                println!("No validated response text available.");
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(all(
+        feature = "provider-openai-host",
+        any(target_os = "linux", target_os = "macos")
+    )))]
+    {
+        let _ = (model, prompt_file, max_tokens, approved_digest, show_text);
+        Err("OpenAI text request not enabled; requires Linux/macOS with --features provider-openai-host and safe regular-file reads".into())
+    }
+}
+
 fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some((command, rest)) = args.split_first()
+        && matches!(
+            command.as_str(),
+            "preview-openai-text" | "execute-openai-text"
+        )
+    {
+        return openai_text_command(command, rest);
+    }
+
     if let Some((command, rest)) = args.split_first()
         && command == "probe-openai-models"
     {
@@ -1217,5 +1336,24 @@ fn main() -> std::process::ExitCode {
             eprintln!("{e}");
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "provider-openai-host",
+    any(target_os = "linux", target_os = "macos")
+))]
+mod openai_text_cli_tests {
+    use super::escaped_openai_text;
+
+    #[test]
+    fn response_display_escapes_controls_and_unicode_with_bounded_output() {
+        let (text, truncated) = escaped_openai_text("hi\n\r\x1b[31m\u{202e}🙂");
+        assert_eq!(text, "hi\\n\\r\\u{1b}[31m\\u{202e}\\u{1f642}");
+        assert!(!truncated);
+        let (text, truncated) = escaped_openai_text(&"🙂".repeat(20_000));
+        assert!(truncated && text.len() <= 16_384 && text.is_ascii());
+        assert!(text.ends_with("}"));
     }
 }
