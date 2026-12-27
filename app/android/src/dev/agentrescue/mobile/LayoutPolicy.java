@@ -23,6 +23,7 @@ final class LayoutPolicy {
     }
     /** The native renderer may display private titles, paths, bodies or receipt metadata. */
     static boolean secureWindow(String title) {
+        if(relayEnrollmentReviewScreen(title))return true;
         if(title==null)return false;
         switch(title){
             case "Sync readiness": case "Memory": case "Git conflict snapshot": case "Git tree result":
@@ -81,7 +82,7 @@ final class LayoutPolicy {
         return transientCredentialedScreen(title)||historicalCheckoutReview(title)||"Git tree result".equals(title)
                 ||checkoutPublicationScreen(title)||providerProfileInput(title)
                 ||"Choose provider profile kind".equals(title)||"Review provider profile removal".equals(title)
-                ||backendRelayReadinessScreen(title)||localRelayScopeRehearsalScreen(title);
+                ||backendRelayReadinessScreen(title)||localRelayScopeRehearsalScreen(title)||relayEnrollmentReviewScreen(title);
     }
     static boolean canClearSecureWindow(boolean sameMountedRoot,boolean attached,boolean drawn,String title) {
         return canClearSecureWindow(sameMountedRoot,attached,drawn,title,false);
@@ -112,8 +113,15 @@ final class LayoutPolicy {
     }
     static boolean backendRelayReadinessScreen(String title){return "Backend relay readiness".equals(title);}
     static boolean localRelayScopeRehearsalScreen(String title){return "Local relay scope rehearsal".equals(title);}
+    /** No generic field, credential, or retained draft is permitted on these
+     * ephemeral relay reviews, even when an optional client is compiled. */
+    static boolean relayEnrollmentReviewScreen(String title){
+        return "Review backend connection".equals(title)||"Backend catalog observation".equals(title)
+                ||"Review backend pairing".equals(title)||"Backend pairing observation".equals(title)
+                ||"Review paired catalog read".equals(title);
+    }
     static boolean ordinaryInputAllowed(String screen,String field,boolean numeric,boolean multiline){
-        if(backendRelayReadinessScreen(screen)||localRelayScopeRehearsalScreen(screen)||"Provider readiness".equals(screen)||"Choose provider profile kind".equals(screen)
+        if(relayEnrollmentReviewScreen(screen)||backendRelayReadinessScreen(screen)||localRelayScopeRehearsalScreen(screen)||"Provider readiness".equals(screen)||"Choose provider profile kind".equals(screen)
                 ||"Review provider profile removal".equals(screen))return false;
         if(providerProfileLabelInput(screen))return "Profile label".equals(field)&&!numeric&&!multiline;
         if(providerProfileInput(screen))return "Agent display name".equals(field)&&!numeric&&!multiline;

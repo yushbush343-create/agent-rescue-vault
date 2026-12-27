@@ -37,3 +37,4 @@ tempfile.workspace = true
 
 [target.'cfg(not(target_os = "android"))'.dev-dependencies]
 rustls = { version = "=0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rescue-relay = { path = "../rescue-relay", features = ["provider-openai-host"] }

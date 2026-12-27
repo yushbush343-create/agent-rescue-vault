@@ -208,6 +208,23 @@ public class LayoutPolicyTest {
                 ||LayoutPolicy.pagedReview("Local relay scope rehearsal"))
             throw new AssertionError("local relay rehearsal private synthetic read-only lifecycle");
         checked++;
+        for(String title:new String[]{"Review backend connection","Backend catalog observation",
+                "Review backend pairing","Backend pairing observation","Review paired catalog read"}) {
+            if(!LayoutPolicy.secureWindow(title)||!LayoutPolicy.detachTransientReview(title)
+                    ||LayoutPolicy.canClearSecureWindow(true,true,true,title)
+                    ||LayoutPolicy.preserveInputDraft(true,true,title)
+                    ||LayoutPolicy.exactPrivateInput(title)
+                    ||LayoutPolicy.pagedReview(title))
+                throw new AssertionError("relay review privacy and lifecycle");
+            checked++;
+            for(String field:new String[]{"Pairing code","Token","URL","CA","Provider key","Project","Prompt"})
+                for(boolean numeric:new boolean[]{false,true})
+                    for(boolean multiline:new boolean[]{false,true}) {
+                        if(LayoutPolicy.ordinaryInputAllowed(title,field,numeric,multiline))
+                            throw new AssertionError("relay review never accepts generic input");
+                        checked++;
+                    }
+        }
         if(!LayoutPolicy.privateDraftInput("Replacement commit details")
                 ||!LayoutPolicy.exactPrivateInput("Replacement commit details")
                 ||LayoutPolicy.privateDraftInput("Review offline replacement")

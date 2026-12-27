@@ -3483,6 +3483,51 @@ impl Controller {
             && self.build_relay_preview().is_ok()
             && self.ui.project.is_some()
     }
+    // Host-only provisioning seam. Production has no independently trusted
+    // operator channel or Android secret entry; untrusted imported metadata
+    // cannot populate this controller. A future platform provisioner must
+    // reproduce the same scope checks and use opaque code ownership.
+    #[cfg(all(test, feature = "relay-pairing-client", not(target_os = "android")))]
+    fn review_host_enrollment(
+        &mut self,
+        metadata: &[u8],
+        independently_verified_digest: &str,
+        independently_verified_project: &str,
+        request_id: &str,
+        code: rescue_core::relay_pairing_protocol::PairingCode,
+    ) -> rescue_core::Result<()> {
+        use rescue_core::relay_https_client::RelayEnrollmentMetadata;
+        if self.screen != Screen::RelayPairingReview
+            || !self.pairing_scope_current()
+            || self.project()?.id() != independently_verified_project
+        {
+            self.close_profile_edit();
+            return Err(rescue_core::RescueError::Invalid(
+                "enrollment outside current workspace",
+            ));
+        }
+        // Old ephemeral review is discarded before accepting new metadata.
+        let state = self
+            .relay_pairing_review
+            .as_mut()
+            .ok_or(rescue_core::RescueError::Invalid("pairing review closed"))?;
+        state.review = None;
+        let review = RelayEnrollmentMetadata::parse(metadata)
+            .and_then(|m| m.into_config())
+            .and_then(|c| {
+                c.review(
+                    independently_verified_digest,
+                    independently_verified_project,
+                )
+            })
+            .and_then(|c| c.prepare_pairing(request_id, code, std::time::Duration::from_secs(60)))
+            .map_err(|_| {
+                rescue_core::RescueError::Invalid("enrollment not independently verified")
+            })?;
+        state.review = Some(review);
+        Ok(())
+    }
+
     fn apply(&mut self, cmd: Command) -> rescue_core::Result<()> {
         match cmd {
             Command::OpenContext => {
@@ -14077,6 +14122,188 @@ mod tests {
             command(&mut c, Command::OpenRelayConnectionReview, "");
             c.execute(Command::ConfirmRelayCatalog(digest), String::new());
             assert!(!c.error.is_empty() && c.relay_catalog_observation.is_none());
+        }
+    }
+
+    #[cfg(all(
+        feature = "relay-pairing-client",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[test]
+    fn actual_operator_route_pairs_and_reads_only_after_separate_controller_consent() {
+        let _fixture_lock = RELAY_FIXTURE_LOCK.lock().unwrap();
+        use rescue_core::{
+            relay_enrollment_journal::{EnrollmentAction, EnrollmentObservation},
+            relay_https_client::RelayEnrollmentMetadata,
+            relay_pairing_protocol::PairingCode,
+        };
+        use rescue_relay::{OperatorTlsRelay, ServeOutcome};
+        use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+        use std::{os::unix::fs::PermissionsExt, time::Duration};
+        const CA: &[u8] = include_bytes!("../../../rescue-relay/tests/fixtures/tls/fixture-ca.der");
+        const CERT: &[u8] =
+            include_bytes!("../../../rescue-relay/tests/fixtures/tls/fixture-server.der");
+        const KEY: &[u8] =
+            include_bytes!("../../../rescue-relay/tests/fixtures/tls/fixture-server-key.der");
+        let operator_root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(operator_root.path(), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let operator = OperatorTlsRelay::bind(
+            operator_root.path(),
+            CA,
+            vec![CertificateDer::from(CERT.to_vec())],
+            PrivatePkcs8KeyDer::from(KEY.to_vec()).into(),
+        )
+        .unwrap();
+        let client_root = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(client_root.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Operator pairing fixture");
+        let project = c.project().unwrap().id().to_owned();
+        let baseline = c.store().unwrap().load(&project).unwrap();
+        command(&mut c, Command::Screen(Screen::Settings), "");
+        command(&mut c, Command::OpenProviderReadiness, "");
+        command(&mut c, Command::OpenBackendRelayReadiness, "");
+        command(&mut c, Command::OpenRelayPairingReview, "");
+        let metadata =
+            RelayEnrollmentMetadata::new(operator.local_addr().unwrap(), "127.0.0.1", CA, &project)
+                .unwrap()
+                .encode()
+                .unwrap();
+        // Trusted operator supplied fingerprint separately from untrusted metadata.
+        let digest = operator.endpoint_digest().to_owned();
+        let request = "1234567890abcdef1234567890abcdef";
+        assert!(
+            c.review_host_enrollment(
+                &metadata,
+                "wrong",
+                &project,
+                request,
+                PairingCode::from_transfer("f".repeat(32)).unwrap()
+            )
+            .is_err()
+        );
+        assert!(c.relay_pairing_review.as_ref().unwrap().review.is_none());
+        assert!(operator.enrollment_history().unwrap().is_empty());
+        let issued = operator
+            .issue_pairing(&project, &digest, Duration::from_secs(60))
+            .unwrap();
+        let (code, _cancel) = issued.into_parts();
+        // Test fixture can inspect a synthetic operator code only to prove
+        // no UI/file echo; the controller consumes opaque ownership.
+        let transfer = code.into_transfer();
+        let secret = transfer.as_str();
+        c.review_host_enrollment(
+            &metadata,
+            &digest,
+            &project,
+            request,
+            PairingCode::from_transfer(secret.to_owned()).unwrap(),
+        )
+        .unwrap();
+        let approval = c
+            .relay_pairing_review
+            .as_ref()
+            .unwrap()
+            .review
+            .as_ref()
+            .unwrap()
+            .digest()
+            .to_owned();
+        let preview = format!("{:?}", c.presentation().widgets);
+        assert!(preview.contains("Authorize one pairing request") && !preview.contains(secret));
+        assert_eq!(operator.enrollment_history().unwrap().len(), 1);
+        let revocation = std::thread::scope(|scope| {
+            let server = scope.spawn(|| operator.serve_once().unwrap());
+            command(&mut c, Command::ConfirmRelayPairing(approval), "");
+            let observation = server.join().unwrap();
+            assert_eq!(observation.outcome(), ServeOutcome::Handled);
+            observation.into_revocation().unwrap()
+        });
+        for _ in 0..100 {
+            command(&mut c, Command::RefreshRelayPairing, "");
+            if c.relay_pairing_observation
+                .as_ref()
+                .unwrap()
+                .lease
+                .is_some()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let paired = format!("{:?}", c.presentation().widgets);
+        assert!(paired.contains("No catalog request has been sent") && !paired.contains(secret));
+        let history = operator.enrollment_history().unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[1].action(), EnrollmentAction::Redeem);
+        assert_eq!(
+            history[1].observation(),
+            EnrollmentObservation::LocalActionObserved
+        );
+        command(&mut c, Command::ReviewPairedCatalog, "");
+        let catalog_digest = c
+            .paired_catalog_review
+            .as_ref()
+            .unwrap()
+            .digest()
+            .to_owned();
+        assert!(format!("{:?}", c.presentation().widgets).contains("Authorize one catalog read"));
+        std::thread::scope(|scope| {
+            let server = scope.spawn(|| operator.serve_once().unwrap());
+            command(&mut c, Command::ConfirmPairedCatalog(catalog_digest), "");
+            let response = server.join().unwrap();
+            assert_eq!(response.outcome(), ServeOutcome::Handled);
+            assert!(response.into_revocation().is_none());
+        });
+        for _ in 0..100 {
+            command(&mut c, Command::RefreshRelayCatalog, "");
+            if c.relay_catalog_observation
+                .as_ref()
+                .unwrap()
+                .result
+                .is_some()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            c.relay_catalog_observation.as_ref().unwrap().result,
+            Some(true)
+        );
+        assert!(
+            format!("{:?}", c.presentation().widgets).contains("Historical mock catalog response")
+        );
+        assert!(c.back());
+        assert!(
+            c.relay_pairing_observation.is_none()
+                && c.paired_catalog_review.is_none()
+                && c.relay_catalog_observation.is_none()
+        );
+        assert_eq!(operator.enrollment_history().unwrap().len(), 2); // local discard is not remote revoke
+        operator.revoke_session(revocation).unwrap();
+        let revoked = operator.enrollment_history().unwrap();
+        assert_eq!(revoked.last().unwrap().action(), EnrollmentAction::Revoke);
+        assert_eq!(
+            revoked.last().unwrap().observation(),
+            EnrollmentObservation::LocalActionObserved
+        );
+        assert_eq!(c.store().unwrap().load(&project).unwrap(), baseline);
+        // Neither the client workspace nor private operator journal stores the code.
+        for root in [client_root.path(), operator_root.path()] {
+            fn assert_no_secret(root: &std::path::Path, secret: &str) {
+                for entry in std::fs::read_dir(root).unwrap() {
+                    let entry = entry.unwrap();
+                    if entry.file_type().unwrap().is_dir() {
+                        assert_no_secret(&entry.path(), secret);
+                    } else if entry.file_type().unwrap().is_file() {
+                        let bytes = std::fs::read(entry.path()).unwrap();
+                        assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()));
+                    }
+                }
+            }
+            assert_no_secret(root, secret);
         }
     }
 
