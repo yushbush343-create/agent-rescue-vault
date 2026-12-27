@@ -287,3 +287,72 @@ fn malformed_auth_project_link_invalidates_existing_context_and_export_reviews_w
     assert!(lib.get(auth).unwrap().project_ids.is_empty());
     assert!(lib.get(auth).unwrap().authenticated_git_source().is_some());
 }
+
+#[cfg(unix)]
+#[test]
+fn unsafe_authenticated_storage_never_reuses_ordinary_receipt_or_export_approval() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = DatabaseStore::new(dir.path().join("state"));
+    let p = project(&db);
+    let lib = MemoryLibrary::new(dir.path());
+    let auth = import(&lib);
+    let note = lib.get(auth).unwrap();
+    let origin = note.authenticated_git_source().unwrap();
+    let private = [
+        note.body.as_str(),
+        origin.owner(),
+        origin.repo(),
+        origin.path(),
+    ];
+    let manual = lib.import(b"MANUAL_CONTROL_BODY").unwrap().0;
+    lib.set_project_link(manual, p.id(), false, true).unwrap();
+    let receipts = ContextReceiptStore::new(dir.path());
+    let preview =
+        ContextPreview::prepare_with_database(&db, &p, &lib, "task", "agent", &[manual]).unwrap();
+    let (_, initial) = receipts
+        .confirm_and_record_with_database(&preview, preview.digest(), &db)
+        .unwrap();
+    let receipt_path = dir.path().join(".context-preparations.json");
+    let receipt_before = fs::read(&receipt_path).unwrap();
+    let original_library = fs::read(dir.path().join(".memory-library.json")).unwrap();
+
+    // Both the sealed evidence key and the restricted-containing snapshot
+    // must retain private permissions. Historical receipts cannot bypass a
+    // fresh validated read, even for an ordinary copy with unchanged bytes.
+    for leaf in [".memory-library.json", ".memory-git-key"] {
+        let path = dir.path().join(leaf);
+        let export = review_private_note_export(&lib, manual).unwrap();
+        let digest = export.digest().to_owned();
+        let before = fs::read(&path).unwrap();
+        let original_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(original_mode & 0o077, 0);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        deny(
+            receipts.confirm_and_record_with_database(&preview, preview.digest(), &db),
+            &private,
+        );
+        deny(export.confirm(&lib, manual, &digest), &private);
+        deny(lib.remove(auth), &private);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read(&receipt_path).unwrap(), receipt_before);
+        // Metadata history is historical only; reading it is not approval.
+        assert_eq!(receipts.list_for_task(p.id(), "task").unwrap().len(), 1);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(original_mode)).unwrap();
+        assert!(lib.get(auth).unwrap().authenticated_git_source().is_some());
+        let (_, restored) = receipts
+            .confirm_and_record_with_database(&preview, preview.digest(), &db)
+            .unwrap();
+        assert_eq!(restored.sequence(), initial.sequence());
+        assert_eq!(fs::read(&receipt_path).unwrap(), receipt_before);
+    }
+    assert_eq!(
+        fs::read(dir.path().join(".memory-library.json")).unwrap(),
+        original_library
+    );
+}
