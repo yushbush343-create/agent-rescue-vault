@@ -2,7 +2,7 @@ use rescue_core::memory_export::{render_task_history, write_new_markdown};
 use rescue_core::{Project, TaskState, database::DatabaseStore as Store};
 use std::path::{Path, PathBuf};
 fn usage() -> &'static str {
-    "usage: rescue-cli <store-dir> <projects | list-sync-attempts PROJECT_ID [--show-details] | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | inspect-git-checkout CHECKOUT sha1|sha256 [--show-paths] | check-public-remote OWNER REPO | inspect-public-pack OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-tree-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-shallow-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-shallow-tree-response ADVERTISEMENT_FILE RESPONSE_FILE BRANCH REVIEWED_SHA1 | inspect-public-note OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | inspect-pack-shallow-note-response ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | compare-pack-shallow-snapshots OWNER REPO BRANCH BEFORE_AD BEFORE_RESPONSE BEFORE_SHA1 AFTER_AD AFTER_RESPONSE AFTER_SHA1 | plan-pack-shallow-note-write ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH OLD_COMMIT PATH OLD_BLOB REPLACEMENT_FILE AUTHOR_METADATA_FILE MESSAGE_FILE | verify-pack-shallow-note-receive-report ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH OLD_COMMIT PATH OLD_BLOB REPLACEMENT_FILE AUTHOR_METADATA_FILE MESSAGE_FILE REVIEWED_PLAN_DIGEST RECEIVE_AD_FILE REPORT_FILE | preview-pack-private-checkout AD RESPONSE OWNER REPO BRANCH SHA1 DEST_ID PATH BLOB [PATH BLOB ...] | materialize-pack-private-checkout AD RESPONSE OWNER REPO BRANCH SHA1 DEST_ID PRIVATE_PARENT REVIEWED_DIGEST PATH BLOB [PATH BLOB ...] | verify-pack-private-checkout AD RESPONSE OWNER REPO BRANCH SHA1 DEST_ID PRIVATE_PARENT REVIEWED_DIGEST PATH BLOB [PATH BLOB ...] | reconcile-note VAULT_ID NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE> (each reconciliation SOURCE: absent or file:PATH; author metadata file: four UTF-8 lines name/email/Unix seconds/timezone; Unix file reads only)"
+    "usage: rescue-cli probe-openai-models --confirm-read (opt-in host-only GET model catalog; OPENAI_API_KEY in environment; no generation)\n       rescue-cli <store-dir> <projects | list-sync-attempts PROJECT_ID [--show-details] | dashboard ID | new ID TITLE | add ID TASK TITLE | rename ID TASK TITLE | progress ID TASK PERCENT | transition ID TASK STATE | show ID | recover-stopped ID | show-handoff ID TASK | preview-history ID | export-history ID VAULT FILENAME DIGEST | inspect-git-index INDEX sha1|sha256 | inspect-git-checkout CHECKOUT sha1|sha256 [--show-paths] | check-public-remote OWNER REPO | inspect-public-pack OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-tree-response RESPONSE_FILE REVIEWED_SHA1 | inspect-public-shallow-tree OWNER REPO BRANCH REVIEWED_SHA1 | inspect-pack-shallow-tree-response ADVERTISEMENT_FILE RESPONSE_FILE BRANCH REVIEWED_SHA1 | inspect-public-note OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | inspect-pack-shallow-note-response ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH REVIEWED_SHA1 PATH REVIEWED_BLOB_SHA1 | compare-pack-shallow-snapshots OWNER REPO BRANCH BEFORE_AD BEFORE_RESPONSE BEFORE_SHA1 AFTER_AD AFTER_RESPONSE AFTER_SHA1 | plan-pack-shallow-note-write ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH OLD_COMMIT PATH OLD_BLOB REPLACEMENT_FILE AUTHOR_METADATA_FILE MESSAGE_FILE | verify-pack-shallow-note-receive-report ADVERTISEMENT_FILE RESPONSE_FILE OWNER REPO BRANCH OLD_COMMIT PATH OLD_BLOB REPLACEMENT_FILE AUTHOR_METADATA_FILE MESSAGE_FILE REVIEWED_PLAN_DIGEST RECEIVE_AD_FILE REPORT_FILE | preview-pack-private-checkout AD RESPONSE OWNER REPO BRANCH SHA1 DEST_ID PATH BLOB [PATH BLOB ...] | materialize-pack-private-checkout AD RESPONSE OWNER REPO BRANCH SHA1 DEST_ID PRIVATE_PARENT REVIEWED_DIGEST PATH BLOB [PATH BLOB ...] | verify-pack-private-checkout AD RESPONSE OWNER REPO BRANCH SHA1 DEST_ID PRIVATE_PARENT REVIEWED_DIGEST PATH BLOB [PATH BLOB ...] | reconcile-note VAULT_ID NOTE_PATH BASE_REV BASE_SOURCE LOCAL_REV LOCAL_SOURCE REMOTE_REV REMOTE_SOURCE> (each reconciliation SOURCE: absent or file:PATH; author metadata file: four UTF-8 lines name/email/Unix seconds/timezone; Unix file reads only)"
 }
 /// Read only a caller-selected regular snapshot. Missing or inaccessible
 /// files are errors, never evidence of a deleted note. The input is not
@@ -562,7 +562,57 @@ fn check_isolated_checkout_parent(
     Ok(())
 }
 
+/// Standalone, opt-in host request. No database/store path, model generation,
+/// user-supplied destination, credentials in arguments, or automatic retry.
+fn probe_openai_models(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if args != ["--confirm-read"] {
+        return Err("usage: rescue-cli probe-openai-models --confirm-read (explicitly authorize one read-only OpenAI model catalog GET; no generation)".into());
+    }
+    #[cfg(all(
+        feature = "provider-openai-host",
+        any(target_os = "linux", target_os = "windows", target_os = "macos")
+    ))]
+    {
+        use rescue_core::provider_openai_host::{
+            CatalogCompleteness, OpenAiCatalogReview, OpenAiHostCredential, observe_openai_catalog,
+        };
+        let review = OpenAiCatalogReview::prepare();
+        // CLI consent is for the fixed reviewed request above, never for
+        // arbitrary provider operations. The adapter owns the credential.
+        let digest = review.digest().to_owned();
+        let credential = OpenAiHostCredential::from_env().map_err(
+            |_| "OPENAI_API_KEY missing or invalid; use a host/server environment credential",
+        )?;
+        let authorization = review.confirm(&digest, credential)?;
+        let observation = observe_openai_catalog(authorization)?;
+        let status = match observation.completeness() {
+            CatalogCompleteness::Complete => "server reports no more pages",
+            CatalogCompleteness::Partial => "server reports more pages; stopped after one",
+            CatalogCompleteness::Unknown => "pagination completeness unknown",
+        };
+        println!("Read-only OpenAI model catalog response");
+        println!("Observed model count: {}", observation.model_count());
+        println!("Page status: {status}");
+        println!(
+            "Not evidence of account identity, inference readiness, usage, quota or provider health."
+        );
+        Ok(())
+    }
+    #[cfg(not(all(
+        feature = "provider-openai-host",
+        any(target_os = "linux", target_os = "windows", target_os = "macos")
+    )))]
+    {
+        Err("OpenAI host catalog probe not enabled; requires a host build with --features provider-openai-host".into())
+    }
+}
+
 fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some((command, rest)) = args.split_first()
+        && command == "probe-openai-models"
+    {
+        return probe_openai_models(rest);
+    }
     let [root, command, rest @ ..] = args else {
         return Err(usage().into());
     };

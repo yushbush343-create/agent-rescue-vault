@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+provider-openai-host = ["rescue-core/provider-openai-host"]
+
 [dependencies]
 blake3.workspace = true
 rescue-core = { path = "../rescue-core", features = ["remote-https"] }
