@@ -21,8 +21,11 @@ To package the Android preview with the standard native widgets, use the checked
 Rust, packages the native library, signs with a private external key, and checks
 the package/launcher, exact bundled bytes and alignment. See script required
 environment variables. The preview package is distinct from the original QA5
-application so a lost debug key cannot force removal of prior user data.
-No network permission, AI-provider connection or background agent execution.
+application so a lost preview key cannot force removal of prior user data.
+QA29 previews explicitly disable application debugging; do not treat a preview
+signing key as a production distribution identity. Android has Internet permission
+for explicit supported Git reads, not real AI-provider connection or background
+agent execution.
 
 ## Honest limits
 SQLite stores checked, bounded project snapshots and imports legacy JSON without
@@ -147,8 +150,9 @@ most 64 KiB). For example, with placeholders substituted:
 
     rescue-cli STORE preview-pack-private-checkout AD RESPONSE OWNER REPO BRANCH SHA1 DEST_ID PATH BLOB
     rescue-cli STORE materialize-pack-private-checkout AD RESPONSE OWNER REPO BRANCH SHA1 DEST_ID PRIVATE_PARENT REVIEWED_DIGEST PATH BLOB
+    rescue-cli STORE verify-pack-private-checkout AD RESPONSE OWNER REPO BRANCH SHA1 DEST_ID PRIVATE_PARENT REVIEWED_DIGEST PATH BLOB
 
-Append more exact PATH BLOB pairs to either command when needed. The first
+Append more exact PATH BLOB pairs to each command when needed. The first
 prints only origin, commit/tree, destination ID, counts, and a review digest;
 it neither displays bodies nor creates an output. The second regenerates the
 same plan and requires that retained digest and a separately chosen private
@@ -164,3 +168,10 @@ uncertain final fsync after successful publication is reported distinctly.
 CLI checks for recognizable Git/Obsidian markers and input packet containment,
 but that is not proof of destination authority. Actual Android runtime,
 provider access and authenticated synchronization remain unverified.
+
+The third command (QA29) independently regenerates the exact expected subset and
+verifies the published manifest, selected note bytes and complete bounded directory
+namespace without repairing or modifying anything. Missing/extra, linked, unsafe
+or changed entries fail closed. Success reports counts, not private file contents,
+paths or source authority. This is a point-in-time readback, not a full Git status,
+a continuing integrity guarantee or proof of original-vault synchronization.
