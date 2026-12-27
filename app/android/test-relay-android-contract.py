@@ -95,11 +95,16 @@ if demo.is_file():
     expected_edges.add("dep:tempfile")
     expected_deps.add("tempfile")
     demo_main = compact(server_main.read_text()).replace(",)", ")")
-    if "relay_https_client" in demo.read_text() or "RelayEndpointReview" in demo.read_text():
-        expected_edges.add("rescue-core/relay-https-client")
+    tls_demo = server_manifest.parent / "src/tls_demo.rs"
+    tls_demo_cli = server_manifest.parent / "src/tls_demo_cli.rs"
+    require(tls_demo.is_file() and tls_demo_cli.is_file(), "explicit TLS mock demo fixture modules")
+    expected_edges.add("rescue-core/relay-https-client")
     demo_cfg = '#[cfg(all(feature="provider-openai-host",any(target_os="linux",target_os="macos")))]'
     require(demo_cfg + "moddemo;" in demo_main and demo_main.count(demo_cfg) >= 2,
             "host demo module and execution gated to opted-in Unix desktop")
+    require(demo_cfg + "modtls_demo_cli;" in demo_main
+            and demo_cfg + "{usestd::path::Path;returnmatchtls_demo_cli::run(" in demo_main,
+            "TLS demo CLI and invocation gated to opted-in Unix desktop")
 else:
     require(not demo.is_file(), "standalone baseline before host demo integration")
 require(set(server_features.get(host_feature, [])) == expected_edges,
@@ -129,6 +134,9 @@ if tls.is_file():
             "TLS server module and exports are desktop-only host opt-in")
     require("TcpListener::bind((Ipv4Addr::LOCALHOST,0))" in compact(tls.read_text()),
             "TLS fixture listener is fixed numeric loopback")
+require(demo_cfg + "modtls_demo;" in server_lib
+        and demo_cfg + "pubusetls_demo::{TlsMockSummary,exercise_tls_mock_fixture};" in server_lib,
+        "TLS demo fixture and exports gated to opted-in Unix desktop")
 transport = compact((server_manifest.parent / "src/transport.rs").read_text())
 require("TcpListener::bind((Ipv4Addr::LOCALHOST,0))" in transport
         and '#[cfg(feature="provider-openai-host")]pubfnserve_mock_once(' in transport,
@@ -155,7 +163,8 @@ for marker in ("relay_session", "relay_attempt_journal", "relay_mock_backend", "
                "MockRelayBackend", "approve_retained_text", "RelayBearerHeader", "RelaySessionBinding",
                "HttpRelayRequest", "RelayTransportError", "loopback relay transport failure",
                "loopback relay deadline exceeded", "invalid bounded relay response", "usage: rescue-relay demo",
-               "Mock-only local demo", "Durable mock attempts verified:"):
+               "Mock-only local demo", "Durable mock attempts verified:", "tls_demo_cli",
+               "exercise_tls_mock_fixture", "TlsMockSummary", "--test-key-der", "begin_provider_invocation"):
     require(marker not in android_source and marker not in JAVA,
             "Android has no host relay module/authority/filename route")
 require("nativeBeginRelay" not in JAVA and "nativeRelayResult" not in JAVA,
@@ -182,9 +191,12 @@ if '"Backend relay readiness"' in ACCESSIBLE:
         start = ACCESSIBLE.index("fn Java_dev_agentrescue_mobile_RescueActivity_" + native)
         end = ACCESSIBLE.index("#[unsafe(no_mangle)]", start)
         body = compact(ACCESSIBLE[start:end])
-        require(body.index("Screen::BackendRelayReadiness") < body.index("s.controller.close_profile_edit()")
+        require(body.index("Screen::BackendRelayReadiness") < body.index("s.controller.close_profile_edit()", body.index("Screen::BackendRelayReadiness"))
                 < body.index("render(env,&activity,s)"),
                 native + " discards detached readiness before provider redraw")
+        if "relay-catalog-client" in ANDROID["features"]:
+            require('#[cfg(feature="relay-catalog-client")]ifs.controller.screen==Screen::RelayCatalogObservation{s.controller.close_profile_edit();}' in body,
+                    native + " explicitly discards optional catalog observation")
 else:
     require("BackendRelayReadiness" not in ACCESSIBLE, "standalone controller has no partial readiness title")
 if '"Local relay scope rehearsal"' in ACCESSIBLE:
@@ -199,7 +211,7 @@ if '"Local relay scope rehearsal"' in ACCESSIBLE:
         start = ACCESSIBLE.index("fn Java_dev_agentrescue_mobile_RescueActivity_" + native)
         end = ACCESSIBLE.index("#[unsafe(no_mangle)]", start)
         body = compact(ACCESSIBLE[start:end])
-        require(body.index("Screen::RelayScopeRehearsal") < body.index("s.controller.close_profile_edit()")
+        require(body.index("Screen::RelayScopeRehearsal") < body.index("s.controller.close_profile_edit()", body.index("Screen::RelayScopeRehearsal"))
                 < body.index("render(env,&activity,s)"),
                 native + " discards local rehearsal before provider redraw")
 else:

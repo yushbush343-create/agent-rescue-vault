@@ -27,6 +27,8 @@ HOST_MARKERS = (
     b"HttpRelayRequest", b"RelayTransportError", b"loopback relay transport failure",
     b"loopback relay deadline exceeded", b"invalid bounded relay response",
     b"usage: rescue-relay demo", b"Mock-only local demo", b"Durable mock attempts verified:",
+    b"tls_demo_cli", b"exercise_tls_mock_fixture", b"TlsMockSummary",
+    b"--test-key-der", b"begin_provider_invocation",
     b"ProviderDispatchBridge", b"ProviderDispatchReview", b"PreparedProviderDispatch",
     b"ApprovedProviderDispatch", b"ProviderBudgetPolicy",
     b"Agent Rescue Loopback Test", b"Agent Rescue Test Root",
@@ -43,7 +45,6 @@ CLIENT_MARKERS = (
 )
 FIXTURE_DIRS = (
     Path(__file__).resolve().parent.parent / "crates/rescue-relay/tests/fixtures/tls",
-    Path(__file__).resolve().parent.parent / "crates/rescue-core/tests/fixtures/relay_tls",
 )
 def fixture_signatures():
     signatures = []

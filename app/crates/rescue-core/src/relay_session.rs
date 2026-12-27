@@ -135,9 +135,10 @@ impl RelayBearer {
 pub struct RelaySessionBinding([u8; 32]);
 
 /// One-shot authority for an already consumed, exact scoped operation.
-/// Cancellation/revocation can prevent future consumption, not revoke a grant
-/// that already left the registry: subsequent dispatch is potentially in
-/// flight and must be journaled before any possible provider request.
+/// Text consumption is not invocation authority. Immediately before provider
+/// invocation the journal must revalidate this exact grant and atomically
+/// mark invocation begun. Revocation after that boundary is potentially in
+/// flight, not evidence of cancellation.
 /// This is not evidence that a provider operation occurred.
 ///
 /// ```compile_fail
@@ -145,6 +146,7 @@ pub struct RelaySessionBinding([u8; 32]);
 /// let _: ConsumedRelayGrant = serde_json::from_str("{}").unwrap();
 /// ```
 pub struct ConsumedRelayGrant {
+    session_key: SessionKey,
     project_id: String,
     request_id: String,
     scope: RelayScope,
@@ -168,7 +170,9 @@ impl ConsumedRelayGrant {
 enum RequestState {
     PendingText(String),
     Cancelled,
-    Consumed,
+    ConsumedCatalog,
+    ConsumedText(String),
+    InvocationStarted,
 }
 struct Session {
     project_id: String,
@@ -423,10 +427,12 @@ impl RelaySessionRegistry {
                 }
                 _ => return Err(RelaySessionError::ReplayDenied),
             }
-            session
-                .requests
-                .insert(request_id.into(), RequestState::Consumed);
+            session.requests.insert(
+                request_id.into(),
+                RequestState::ConsumedText(review_digest.into()),
+            );
             Ok(ConsumedRelayGrant {
+                session_key: self.hash(bearer),
                 project_id: project_id.into(),
                 request_id: request_id.into(),
                 scope: RelayScope::TextApproval,
@@ -434,6 +440,44 @@ impl RelaySessionRegistry {
             })
         })
     }
+    /// Irreversible invocation boundary after durable journal reservation.
+    /// Rechecks exact consumed text authority under the registry mutex. The
+    /// lock is released before any network operation; revocation winning
+    /// before this transition denies invocation, afterward it is uncertain.
+    pub(crate) fn begin_provider_invocation(
+        &self,
+        grant: &ConsumedRelayGrant,
+    ) -> Result<(), RelaySessionError> {
+        if grant.scope != RelayScope::TextApproval {
+            return Err(RelaySessionError::ScopeDenied);
+        }
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| RelaySessionError::Unavailable)?;
+        let now = (self.clock)();
+        let session = sessions
+            .get_mut(&grant.session_key)
+            .filter(|s| now < s.expires)
+            .ok_or(RelaySessionError::SessionUnavailable)?;
+        if session.project_id != grant.project_id || session.scope != grant.scope {
+            return Err(RelaySessionError::ScopeDenied);
+        }
+        match session.requests.get_mut(&grant.request_id) {
+            Some(state @ RequestState::ConsumedText(_)) => {
+                let RequestState::ConsumedText(digest) = state else {
+                    unreachable!()
+                };
+                if Some(digest.as_str()) != grant.review_digest() {
+                    return Err(RelaySessionError::ApprovalRequired);
+                }
+                *state = RequestState::InvocationStarted;
+                Ok(())
+            }
+            _ => Err(RelaySessionError::ReplayDenied),
+        }
+    }
+
     /// Cancel only a pending approval. A cancelled request ID remains spent
     /// within the session; cannot silently approve/consume it again.
     pub fn cancel_text(
@@ -465,8 +509,9 @@ impl RelaySessionRegistry {
     ) -> Result<ConsumedRelayGrant, RelaySessionError> {
         validate_request_id(request_id)?;
         self.with_session(bearer, project_id, RelayScope::CatalogRead, |session| {
-            reserve_request(session, request_id, RequestState::Consumed)?;
+            reserve_request(session, request_id, RequestState::ConsumedCatalog)?;
             Ok(ConsumedRelayGrant {
+                session_key: self.hash(bearer),
                 project_id: project_id.into(),
                 request_id: request_id.into(),
                 scope: RelayScope::CatalogRead,
@@ -730,6 +775,97 @@ mod tests {
             )
             .err(),
             Some(RelaySessionError::InvalidScope)
+        );
+    }
+
+    #[test]
+    fn invocation_rechecks_live_exact_grant_and_is_one_shot() {
+        let start = Instant::now();
+        let clock = Arc::new(Mutex::new(start));
+        let server_clock = clock.clone();
+        let r = RelaySessionRegistry::with_clock(move || *server_clock.lock().unwrap()).unwrap();
+        let first = r.issue("project", RelayScope::TextApproval, ttl()).unwrap();
+        let second = r.issue("project", RelayScope::TextApproval, ttl()).unwrap();
+        let catalog = r.issue("project", RelayScope::CatalogRead, ttl()).unwrap();
+        let d = digest();
+        for b in [&first, &second] {
+            r.approve_text(b, "project", ID, &d).unwrap();
+        }
+        let revoked = r.consume_text(&first, "project", ID, &d).unwrap();
+        let mut live = r.consume_text(&second, "project", ID, &d).unwrap();
+        r.revoke(&first).unwrap();
+        assert_eq!(
+            r.begin_provider_invocation(&revoked),
+            Err(RelaySessionError::SessionUnavailable)
+        );
+        let foreign = RelaySessionRegistry::new().unwrap();
+        assert_eq!(
+            foreign.begin_provider_invocation(&live),
+            Err(RelaySessionError::SessionUnavailable)
+        );
+        assert_eq!(
+            r.begin_provider_invocation(&r.consume_catalog(&catalog, "project", ID).unwrap()),
+            Err(RelaySessionError::ScopeDenied)
+        );
+        // Internal-only tampering models exact validation, not a public constructor.
+        live.review_digest = Some("b".repeat(64));
+        assert_eq!(
+            r.begin_provider_invocation(&live),
+            Err(RelaySessionError::ApprovalRequired)
+        );
+        live.review_digest = Some(d.clone());
+        assert!(r.begin_provider_invocation(&live).is_ok());
+        assert_eq!(
+            r.begin_provider_invocation(&live),
+            Err(RelaySessionError::ReplayDenied)
+        );
+        r.approve_text(&second, "project", OTHER, &d).unwrap();
+        let expired = r.consume_text(&second, "project", OTHER, &d).unwrap();
+        *clock.lock().unwrap() = start + ttl();
+        assert_eq!(
+            r.begin_provider_invocation(&expired),
+            Err(RelaySessionError::SessionUnavailable)
+        );
+    }
+
+    #[test]
+    fn concurrent_invocation_and_revocation_linearize_under_registry_lock() {
+        let r = RelaySessionRegistry::new().unwrap();
+        let b = r.issue("project", RelayScope::TextApproval, ttl()).unwrap();
+        let d = digest();
+        r.approve_text(&b, "project", ID, &d).unwrap();
+        let grant = r.consume_text(&b, "project", ID, &d).unwrap();
+        let gate = Barrier::new(9);
+        let winners = std::thread::scope(|s| {
+            let jobs = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        gate.wait();
+                        r.begin_provider_invocation(&grant)
+                    })
+                })
+                .collect::<Vec<_>>();
+            let revoke = s.spawn(|| {
+                gate.wait();
+                r.revoke(&b).unwrap();
+            });
+            revoke.join().unwrap();
+            let mut winners = 0;
+            for job in jobs {
+                match job.join().unwrap() {
+                    Ok(()) => winners += 1,
+                    Err(
+                        RelaySessionError::ReplayDenied | RelaySessionError::SessionUnavailable,
+                    ) => {}
+                    other => panic!("unexpected invocation result: {other:?}"),
+                }
+            }
+            winners
+        });
+        assert!(winners <= 1);
+        assert_eq!(
+            r.begin_provider_invocation(&grant),
+            Err(RelaySessionError::SessionUnavailable)
         );
     }
 
