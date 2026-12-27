@@ -1,7 +1,10 @@
 //! Host-only TCP loopback relay transport fixture. No public listener, TLS,
-//! deployment, provider adapter, credentials or automatic retry. A caller
+//! deployment, live provider adapter, provider credentials or automatic retry. A caller
 //! explicitly services one accepted connection; each connection dispatches
-//! at most one bounded request. HTTP framing does not authenticate a caller.
+//! at most one bounded request. HTTP framing alone does not authenticate a caller.
+//! The default fixture rejects auth; the optional mock router accepts only
+//! an independently issued local scoped bearer. This is not a production
+//! secure channel or permission to expose the listener beyond loopback.
 #![forbid(unsafe_code)]
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]

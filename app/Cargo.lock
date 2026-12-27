@@ -1240,6 +1240,11 @@ dependencies = [
 [[package]]
 name = "rescue-relay"
 version = "0.1.0"
+dependencies = [
+ "rescue-core",
+ "tempfile",
+ "zeroize",
+]
 
 [[package]]
 name = "ring"

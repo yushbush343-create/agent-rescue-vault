@@ -6,6 +6,29 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "provider-openai-host")]
+use rescue_core::{
+    relay_mock_backend::MockRelayBackend, relay_protocol::RelayRequest, relay_session::RelayBearer,
+};
+#[cfg(feature = "provider-openai-host")]
+use zeroize::Zeroizing;
+
+#[cfg(feature = "provider-openai-host")]
+type RequestBytes = Zeroizing<Vec<u8>>;
+#[cfg(not(feature = "provider-openai-host"))]
+type RequestBytes = Vec<u8>;
+
+fn private_bytes(bytes: Vec<u8>) -> RequestBytes {
+    #[cfg(feature = "provider-openai-host")]
+    {
+        Zeroizing::new(bytes)
+    }
+    #[cfg(not(feature = "provider-openai-host"))]
+    {
+        bytes
+    }
+}
+
 pub const MAX_HEADER_BYTES: usize = 8192;
 pub const MAX_BODY_BYTES: usize = 16 * 1024;
 const MAX_HEADER_COUNT: usize = 16;
@@ -50,7 +73,9 @@ fn remaining(deadline: Instant) -> Result<Duration, RelayTransportError> {
 
 /// No Debug/Display: request bytes are caller-private untrusted data.
 pub struct HttpRelayRequest {
-    body: Vec<u8>,
+    body: RequestBytes,
+    #[cfg(feature = "provider-openai-host")]
+    bearer: Option<RelayBearer>,
 }
 impl HttpRelayRequest {
     pub fn body(&self) -> &[u8] {
@@ -100,6 +125,14 @@ impl HttpRelayResponse {
         Self {
             status: RelayHttpStatus::BadRequest,
             body: br#"{"error":"invalid relay request"}"#.to_vec(),
+        }
+    }
+
+    #[cfg(feature = "provider-openai-host")]
+    fn mock_denied() -> Self {
+        Self {
+            status: RelayHttpStatus::Forbidden,
+            body: br#"{"error":"mock relay request denied or unavailable"}"#.to_vec(),
         }
     }
 
@@ -153,7 +186,13 @@ fn read_until(
     Ok(())
 }
 
-fn parse_headers(header: &[u8], local: SocketAddr) -> Option<usize> {
+struct HeaderFields {
+    length: usize,
+    #[cfg(feature = "provider-openai-host")]
+    bearer: Option<RelayBearer>,
+}
+
+fn parse_headers(header: &[u8], local: SocketAddr, require_auth: bool) -> Option<HeaderFields> {
     if !header.ends_with(b"\r\n\r\n")
         || !header
             .iter()
@@ -170,14 +209,25 @@ fn parse_headers(header: &[u8], local: SocketAddr) -> Option<usize> {
     let mut content_type = false;
     let mut content_length = None;
     let mut close = false;
+    #[cfg(feature = "provider-openai-host")]
+    let mut bearer = None;
     for (i, line) in lines.enumerate() {
         if i >= MAX_HEADER_COUNT {
             return None;
         }
         let (name, value) = line.split_once(": ")?;
         // Explicit allowlist prevents hop-by-hop ambiguities, whitespace
-        // variants, folded lines, Transfer-Encoding, auth and proxy metadata.
-        // Every allowed header is single-valued and unique.
+        // variants, folded lines, Transfer-Encoding and proxy metadata.
+        // The fixture rejects Authorization. The authenticated mock path
+        // permits exactly one strict bearer header, with no raw accessor.
+        #[cfg(feature = "provider-openai-host")]
+        if name.eq_ignore_ascii_case("authorization") {
+            if !require_auth || bearer.is_some() {
+                return None;
+            }
+            bearer = Some(RelayBearer::from_header(value).ok()?);
+            continue;
+        }
         if name.eq_ignore_ascii_case("host") && !host && value == local.to_string() {
             host = true;
         } else if name.eq_ignore_ascii_case("content-type")
@@ -206,27 +256,50 @@ fn parse_headers(header: &[u8], local: SocketAddr) -> Option<usize> {
             return None;
         }
     }
+    #[cfg(feature = "provider-openai-host")]
+    if require_auth != bearer.is_some() {
+        return None;
+    }
+    #[cfg(not(feature = "provider-openai-host"))]
+    if require_auth {
+        return None;
+    }
     if host && content_type {
-        content_length
+        Some(HeaderFields {
+            length: content_length?,
+            #[cfg(feature = "provider-openai-host")]
+            bearer,
+        })
     } else {
         None
     }
 }
 
-fn read_request(stream: &mut TcpStream, local: SocketAddr) -> Option<HttpRelayRequest> {
+fn read_request(
+    stream: &mut TcpStream,
+    local: SocketAddr,
+    require_auth: bool,
+) -> Option<HttpRelayRequest> {
     let deadline = Instant::now() + IO_DEADLINE;
     // Header accumulation is bounded before body allocation. An absolute
     // deadline applies to the whole header and body, not each fresh read.
-    let mut header = Vec::new();
+    // Preallocate the whole bound so growth cannot copy owned bearer bytes
+    // into abandoned allocations. In authenticated builds this buffer and
+    // the request body are zeroized on drop; the parsed bearer is opaque.
+    let mut header = private_bytes(Vec::with_capacity(MAX_HEADER_BYTES));
     while header.len() < MAX_HEADER_BYTES {
         let mut byte = [0_u8; 1];
         read_until(stream, &mut byte, deadline).ok()?;
         header.push(byte[0]);
         if header.ends_with(b"\r\n\r\n") {
-            let length = parse_headers(&header, local)?;
-            let mut body = vec![0; length];
+            let fields = parse_headers(&header, local, require_auth)?;
+            let mut body = private_bytes(vec![0; fields.length]);
             read_until(stream, &mut body, deadline).ok()?;
-            return Some(HttpRelayRequest { body });
+            return Some(HttpRelayRequest {
+                body,
+                #[cfg(feature = "provider-openai-host")]
+                bearer: fields.bearer,
+            });
         }
     }
     None
@@ -263,6 +336,41 @@ impl LoopbackRelay {
         &self,
         handler: impl FnOnce(HttpRelayRequest) -> HttpRelayResponse,
     ) -> Result<ServeOutcome, RelayTransportError> {
+        self.serve_one(false, |request| (handler(request), ServeOutcome::Handled))
+    }
+
+    /// Explicit authenticated mock router, not a provider or deployment
+    /// endpoint. Only the trusted local operator can issue sessions or approve
+    /// retained text; the HTTP body has no such operation. Errors are static.
+    #[cfg(feature = "provider-openai-host")]
+    pub fn serve_mock_once(
+        &self,
+        backend: &MockRelayBackend,
+    ) -> Result<ServeOutcome, RelayTransportError> {
+        self.serve_one(true, |request| {
+            let Some(bearer) = request.bearer.as_ref() else {
+                return (HttpRelayResponse::mock_denied(), ServeOutcome::Rejected);
+            };
+            let Ok(typed) = RelayRequest::parse(request.body()) else {
+                return (HttpRelayResponse::bad_request(), ServeOutcome::Rejected);
+            };
+            let response = backend
+                .handle(bearer, typed)
+                .ok()
+                .and_then(|r| r.encode().ok())
+                .and_then(|body| HttpRelayResponse::new(RelayHttpStatus::Ok, body).ok());
+            match response {
+                Some(response) => (response, ServeOutcome::Handled),
+                None => (HttpRelayResponse::mock_denied(), ServeOutcome::Rejected),
+            }
+        })
+    }
+
+    fn serve_one(
+        &self,
+        require_auth: bool,
+        handler: impl FnOnce(HttpRelayRequest) -> (HttpRelayResponse, ServeOutcome),
+    ) -> Result<ServeOutcome, RelayTransportError> {
         let deadline = Instant::now() + IO_DEADLINE;
         let (mut stream, peer) = loop {
             remaining(deadline)?;
@@ -286,17 +394,17 @@ impl LoopbackRelay {
         {
             return Ok(ServeOutcome::Rejected);
         }
-        let Some(request) = read_request(&mut stream, local) else {
+        let Some(request) = read_request(&mut stream, local, require_auth) else {
             // Static, non-sensitive rejection; if the client already closed,
             // no result can be delivered, but no handler was called.
             let _ = HttpRelayResponse::bad_request().write(&mut stream);
             let _ = stream.shutdown(Shutdown::Both);
             return Ok(ServeOutcome::Rejected);
         };
-        let response = handler(request);
+        let (response, outcome) = handler(request);
         let result = response.write(&mut stream);
         let _ = stream.shutdown(Shutdown::Both);
         result?;
-        Ok(ServeOutcome::Handled)
+        Ok(outcome)
     }
 }

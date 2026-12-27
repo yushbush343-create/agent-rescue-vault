@@ -3,3 +3,13 @@ name = "rescue-relay"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+
+[features]
+provider-openai-host = ["dep:rescue-core", "rescue-core/provider-openai-host", "dep:zeroize"]
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+rescue-core = { path = "../rescue-core", optional = true }
+zeroize = { version = "=1.9.2", optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
