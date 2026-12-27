@@ -14,6 +14,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 pub const MAX_ENROLLMENT_EVENTS: usize = 128;
@@ -21,6 +22,10 @@ const LOCK: &str = ".relay-enrollments.lock";
 const KEY: &str = ".relay-enrollments-key";
 const FILE_NAME: &str = ".relay-enrollments.json";
 const MAX_FILE: usize = 32768;
+/// Only lock contention is bounded; ordinary filesystem operations can still
+/// be delayed by the operating system. Safety actions do not wait at all.
+const LOCK_WAIT: Duration = Duration::from_millis(500);
+const LOCK_POLL: Duration = Duration::from_millis(5);
 fn invalid() -> RescueError {
     RescueError::Invalid("invalid private relay enrollment journal")
 }
@@ -200,12 +205,32 @@ fn lock(root: &Path, write: bool, nonblocking: bool) -> Result<Option<File>> {
         }
     };
     private_file(&f)?;
-    if write && nonblocking {
-        FileExt::try_lock_exclusive(&f)?;
-    } else if write {
-        FileExt::lock_exclusive(&f)?;
-    } else {
-        FileExt::lock_shared(&f)?;
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        let result = if write {
+            FileExt::try_lock_exclusive(&f)
+        } else {
+            FileExt::try_lock_shared(&f)
+        };
+        match result {
+            Ok(()) => {
+                if !nonblocking && Instant::now() >= deadline {
+                    return Err(invalid());
+                }
+                break;
+            }
+            Err(err)
+                if !nonblocking
+                    && err.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+            {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(invalid());
+                }
+                std::thread::sleep(LOCK_POLL.min(deadline.saturating_duration_since(now)));
+            }
+            Err(err) => return Err(err.into()),
+        }
     }
     check_lock(root, &f)?;
     Ok(Some(f))
@@ -275,6 +300,8 @@ pub struct RelayEnrollmentJournal {
     identity: RootIdentity,
     #[cfg(test)]
     after_local_action: Option<Box<dyn Fn(EnrollmentAction) + Send + Sync>>,
+    #[cfg(test)]
+    after_claim: Option<Box<dyn Fn() + Send + Sync>>,
 }
 impl RelayEnrollmentJournal {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
@@ -282,6 +309,8 @@ impl RelayEnrollmentJournal {
             identity: RootIdentity::capture(root.as_ref())?,
             #[cfg(test)]
             after_local_action: None,
+            #[cfg(test)]
+            after_claim: None,
         })
     }
     fn current(&self) -> Result<()> {
@@ -339,6 +368,10 @@ impl RelayEnrollmentJournal {
         let claim = registry
             .claim_redemption(request)
             .map_err(|_| RescueError::Invalid("local pairing redemption not confirmed"))?;
+        #[cfg(test)]
+        if let Some(hook) = &self.after_claim {
+            hook();
+        }
         let reservation = self.reserve(EnrollmentAction::Redeem)?;
         let redeemed = registry
             .mint_redemption(claim)
@@ -1008,6 +1041,229 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(live.len(), MAX_RELAY_SESSIONS);
+    }
+
+    #[test]
+    fn busy_enrollment_lock_returns_bounded_without_mint_and_spends_code() {
+        use crate::{
+            relay_pairing::RelayPairingRegistry,
+            relay_pairing_protocol::{PairingCode, PairingRequest},
+            relay_session::{MAX_RELAY_SESSIONS, RelayScope, RelaySessionRegistry},
+        };
+        use std::{sync::Arc, time::Duration};
+        let dir = private_temp();
+        let j = RelayEnrollmentJournal::open(dir.path()).unwrap();
+        let digest = "a".repeat(64);
+        let sessions = Arc::new(RelaySessionRegistry::new().unwrap());
+        let registry = RelayPairingRegistry::new(&digest, sessions.clone()).unwrap();
+        let (code, _) = j
+            .issue(&registry, "project", &digest, Duration::from_secs(30))
+            .unwrap()
+            .into_parts();
+        let transfer = code.into_transfer();
+        let request = |id: u64| {
+            PairingRequest::new(
+                "project",
+                &format!("{id:032x}"),
+                &digest,
+                PairingCode::from_transfer(transfer.as_str().to_owned()).unwrap(),
+            )
+            .unwrap()
+        };
+        // Hold the OS-level file lock throughout the worker's attempted
+        // redemption. Baseline waits indefinitely; bounded policy returns.
+        let guard = lock(dir.path(), true, false).unwrap();
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let j = &j;
+            let registry = &registry;
+            let req = request(1);
+            scope.spawn(move || {
+                let _ = tx.send(j.redeem(registry, req).is_err());
+            });
+            let result = rx.recv_timeout(Duration::from_secs(2));
+            drop(guard); // even a regression can unwind rather than hang
+            assert!(result.unwrap());
+        });
+        assert_eq!(j.list().unwrap().len(), 1);
+        assert!(registry.redeem(request(2)).is_err());
+        let held = (0..MAX_RELAY_SESSIONS)
+            .map(|_| {
+                sessions
+                    .issue("project", RelayScope::CatalogRead, Duration::from_secs(120))
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(held.len(), MAX_RELAY_SESSIONS);
+    }
+
+    #[test]
+    fn valid_claim_expires_while_waiting_for_durable_lock_and_never_mints() {
+        use crate::{
+            relay_pairing::RelayPairingRegistry,
+            relay_pairing_protocol::{PairingCode, PairingRequest},
+            relay_session::{MAX_RELAY_SESSIONS, RelayScope, RelaySessionRegistry},
+        };
+        use std::{
+            sync::{Arc, Mutex, mpsc},
+            time::{Duration, Instant},
+        };
+        let dir = private_temp();
+        let mut j = RelayEnrollmentJournal::open(dir.path()).unwrap();
+        let digest = "a".repeat(64);
+        let sessions = Arc::new(RelaySessionRegistry::new().unwrap());
+        let clock = Arc::new(Mutex::new(Instant::now()));
+        let c = clock.clone();
+        let registry =
+            RelayPairingRegistry::with_test_clock(&digest, sessions.clone(), move || {
+                *c.lock().unwrap()
+            })
+            .unwrap();
+        let (code, _) = j
+            .issue(&registry, "project", &digest, Duration::from_secs(1))
+            .unwrap()
+            .into_parts();
+        let transfer = code.into_transfer();
+        let request = |id: u64| {
+            PairingRequest::new(
+                "project",
+                &format!("{id:032x}"),
+                &digest,
+                PairingCode::from_transfer(transfer.as_str().to_owned()).unwrap(),
+            )
+            .unwrap()
+        };
+        let guard = lock(dir.path(), true, false).unwrap();
+        let (claimed_tx, claimed_rx) = mpsc::sync_channel(1);
+        j.after_claim = Some(Box::new(move || {
+            claimed_tx.send(()).unwrap();
+        }));
+        std::thread::scope(|scope| {
+            let (done_tx, done_rx) = mpsc::channel();
+            let journal = &j;
+            let registry = &registry;
+            let req = request(1);
+            scope.spawn(move || {
+                let _ = done_tx.send(journal.redeem(registry, req).is_err());
+            });
+            claimed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(
+                done_rx.recv_timeout(Duration::from_millis(20)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            *clock.lock().unwrap() += Duration::from_secs(1);
+            drop(guard);
+            assert!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        });
+        let rows = j.list().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].action(), EnrollmentAction::Redeem);
+        assert_eq!(rows[1].observation(), EnrollmentObservation::Uncertain);
+        assert!(registry.redeem(request(2)).is_err());
+        let held = (0..MAX_RELAY_SESSIONS)
+            .map(|_| {
+                sessions
+                    .issue("project", RelayScope::CatalogRead, Duration::from_secs(120))
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(held.len(), MAX_RELAY_SESSIONS);
+    }
+
+    #[test]
+    fn root_replaced_during_claim_lock_wait_never_mints_and_revocation_stays_fail_safe() {
+        use crate::{
+            relay_pairing::RelayPairingRegistry,
+            relay_pairing_protocol::{PairingCode, PairingRequest},
+            relay_session::{MAX_RELAY_SESSIONS, RelayScope, RelaySessionRegistry},
+        };
+        use std::{
+            os::unix::fs::PermissionsExt,
+            sync::{Arc, mpsc},
+            time::Duration,
+        };
+        let dir = private_temp();
+        let root = dir.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut j = RelayEnrollmentJournal::open(&root).unwrap();
+        let digest = "a".repeat(64);
+        let sessions = Arc::new(RelaySessionRegistry::new().unwrap());
+        let registry = RelayPairingRegistry::new(&digest, sessions.clone()).unwrap();
+        let (code, _) = j
+            .issue(&registry, "project", &digest, Duration::from_secs(30))
+            .unwrap()
+            .into_parts();
+        let req = PairingRequest::new("project", &"1".repeat(32), &digest, code).unwrap();
+        let (bearer, revoke) = j.redeem(&registry, req).unwrap().into_parts();
+        let (code, _) = j
+            .issue(&registry, "project", &digest, Duration::from_secs(30))
+            .unwrap()
+            .into_parts();
+        let transfer = code.into_transfer();
+        let request = |id: u64| {
+            PairingRequest::new(
+                "project",
+                &format!("{id:032x}"),
+                &digest,
+                PairingCode::from_transfer(transfer.as_str().to_owned()).unwrap(),
+            )
+            .unwrap()
+        };
+        let guard = lock(&root, true, false).unwrap();
+        let (claimed_tx, claimed_rx) = mpsc::sync_channel(1);
+        j.after_claim = Some(Box::new(move || {
+            claimed_tx.send(()).unwrap();
+        }));
+        let moved = dir.path().join("old");
+        std::thread::scope(|scope| {
+            let (done_tx, done_rx) = mpsc::channel();
+            let journal = &j;
+            let registry = &registry;
+            let req = request(2);
+            scope.spawn(move || {
+                let _ = done_tx.send(journal.redeem(registry, req).is_err());
+            });
+            claimed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(
+                done_rx.recv_timeout(Duration::from_millis(20)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            fs::rename(&root, &moved).unwrap();
+            fs::create_dir(&root).unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+            drop(guard);
+            assert!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        });
+        assert!(registry.redeem(request(3)).is_err());
+        assert!(j.list().is_err());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        // An already delivered exact session still revokes under the old
+        // journal object, despite that journal no longer being usable.
+        assert!(
+            sessions
+                .validate_scope(&bearer, "project", RelayScope::CatalogRead)
+                .is_ok()
+        );
+        let err = j.revoke_session(&registry, revoke).unwrap_err();
+        assert!(err.to_string().contains("durable audit unavailable"));
+        assert!(
+            sessions
+                .validate_scope(&bearer, "project", RelayScope::CatalogRead)
+                .is_err()
+        );
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        let old: Envelope =
+            serde_json::from_slice(&fs::read(moved.join(FILE_NAME)).unwrap()).unwrap();
+        assert_eq!(old.rows.len(), 3);
+        let held = (0..MAX_RELAY_SESSIONS)
+            .map(|_| {
+                sessions
+                    .issue("project", RelayScope::CatalogRead, Duration::from_secs(120))
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(held.len(), MAX_RELAY_SESSIONS);
     }
 
     #[test]
