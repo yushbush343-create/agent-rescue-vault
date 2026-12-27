@@ -1,0 +1,646 @@
+//! Host-only in-memory relay session authority foundation. No HTTP listener,
+//! provider requests, key storage, external account, or deployed backend.
+//! The owning backend explicitly issues sessions and approves text requests;
+//! never expose those trusted management methods to an untrusted client.
+//! A catalog read or wire confirmation flag cannot create text approval.
+use std::{
+    collections::HashMap,
+    fmt::Write,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+use thiserror::Error;
+use zeroize::Zeroizing;
+
+pub const MAX_RELAY_SESSIONS: usize = 64;
+pub const MAX_RELAY_REQUESTS_PER_SESSION: usize = 64;
+pub const MAX_RELAY_SESSION_TTL: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayScope {
+    CatalogRead,
+    TextApproval,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum RelaySessionError {
+    #[error("invalid relay session or request scope")]
+    InvalidScope,
+    #[error("relay session unavailable, expired or revoked")]
+    SessionUnavailable,
+    #[error("relay operation outside approved scope")]
+    ScopeDenied,
+    #[error("relay request already reserved, cancelled or consumed")]
+    ReplayDenied,
+    #[error("exact server text approval required")]
+    ApprovalRequired,
+    #[error("relay session or request capacity reached")]
+    Capacity,
+    #[error("relay session authority unavailable")]
+    Unavailable,
+}
+
+/// Opaque, ephemeral 256-bit capability. No Debug, Clone, serialization or
+/// public raw-byte accessor. Explicit consuming header delivery is solely
+/// for an independently authorized client on the intended secure channel.
+///
+/// ```compile_fail
+/// use rescue_core::relay_session::RelayBearer;
+/// fn leak(bearer: &RelayBearer) { let _ = format!("{bearer:?}"); }
+/// ```
+/// ```compile_fail
+/// use rescue_core::relay_session::RelayBearer;
+/// fn duplicate(bearer: RelayBearer) { let _ = bearer.clone(); }
+/// ```
+pub struct RelayBearer(Zeroizing<[u8; 32]>);
+
+/// Explicit ephemeral delivery representation, neither Debug nor serializable.
+/// HTTP implementation must mark sensitive and never log/copy into URLs.
+///
+/// ```compile_fail
+/// use rescue_core::relay_session::RelayBearerHeader;
+/// fn serialize(header: &RelayBearerHeader) { let _ = serde_json::to_string(header); }
+/// ```
+pub struct RelayBearerHeader(Zeroizing<String>);
+impl RelayBearerHeader {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+impl RelayBearer {
+    /// Consume the issued bearer to deliver one authorization header.
+    pub fn into_header(self) -> RelayBearerHeader {
+        let mut value = Zeroizing::new(String::with_capacity(71));
+        value.push_str("Bearer ");
+        for byte in self.0.iter() {
+            write!(&mut value, "{byte:02x}").expect("writing to String cannot fail");
+        }
+        RelayBearerHeader(value)
+    }
+    /// Parse a presented header into an ephemeral candidate. Format validity
+    /// is not authentication: only a matching registered keyed hash grants
+    /// authority. The caller must clear any owned transport header buffer.
+    pub fn from_header(value: &str) -> Result<Self, RelaySessionError> {
+        let raw = value
+            .strip_prefix("Bearer ")
+            .filter(|s| s.len() == 64)
+            .ok_or(RelaySessionError::InvalidScope)?;
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        for (index, pair) in raw.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+            let nibble = |b: u8| match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                _ => None,
+            };
+            let hi = nibble(pair[0]).ok_or(RelaySessionError::InvalidScope)?;
+            let lo = nibble(pair[1]).ok_or(RelaySessionError::InvalidScope)?;
+            bytes[index] = (hi << 4) | lo;
+        }
+        if bytes.iter().all(|b| *b == 0) {
+            return Err(RelaySessionError::InvalidScope);
+        }
+        Ok(Self(bytes))
+    }
+}
+
+/// One-shot authority for an already consumed, exact scoped operation.
+/// Cancellation/revocation can prevent future consumption, not revoke a grant
+/// that already left the registry: subsequent dispatch is potentially in
+/// flight and must be journaled before any possible provider request.
+/// This is not evidence that a provider operation occurred.
+///
+/// ```compile_fail
+/// use rescue_core::relay_session::ConsumedRelayGrant;
+/// let _: ConsumedRelayGrant = serde_json::from_str("{}").unwrap();
+/// ```
+pub struct ConsumedRelayGrant {
+    project_id: String,
+    request_id: String,
+    scope: RelayScope,
+    review_digest: Option<String>,
+}
+impl ConsumedRelayGrant {
+    pub fn project_id(&self) -> &str {
+        &self.project_id
+    }
+    pub fn request_id(&self) -> &str {
+        &self.request_id
+    }
+    pub fn scope(&self) -> RelayScope {
+        self.scope
+    }
+    pub fn review_digest(&self) -> Option<&str> {
+        self.review_digest.as_deref()
+    }
+}
+
+enum RequestState {
+    PendingText(String),
+    Cancelled,
+    Consumed,
+}
+struct Session {
+    project_id: String,
+    scope: RelayScope,
+    expires: Instant,
+    requests: HashMap<String, RequestState>,
+}
+type SessionKey = [u8; 32];
+
+/// Own on the trusted server only. Raw bearers are never retained in this
+/// registry; only domain-separated keyed hashes index bounded session state.
+/// Process restart loses all sessions/approvals. No persistence or logging.
+pub struct RelaySessionRegistry {
+    key: Zeroizing<[u8; 32]>,
+    sessions: Mutex<HashMap<SessionKey, Session>>,
+    clock: Box<dyn Fn() -> Instant + Send + Sync>,
+}
+impl RelaySessionRegistry {
+    pub fn new() -> Result<Self, RelaySessionError> {
+        Self::with_clock(Instant::now)
+    }
+    fn with_clock(
+        clock: impl Fn() -> Instant + Send + Sync + 'static,
+    ) -> Result<Self, RelaySessionError> {
+        let mut key = Zeroizing::new([0; 32]);
+        getrandom::fill(key.as_mut()).map_err(|_| RelaySessionError::Unavailable)?;
+        Ok(Self {
+            key,
+            sessions: Mutex::new(HashMap::new()),
+            clock: Box::new(clock),
+        })
+    }
+    fn hash(&self, bearer: &RelayBearer) -> SessionKey {
+        let mut h = blake3::Hasher::new_keyed(&self.key);
+        h.update(b"agent-rescue/relay-session-bearer/v1\0");
+        h.update(bearer.0.as_ref());
+        *h.finalize().as_bytes()
+    }
+    /// Explicit backend-controlled issuance. TTL is measured using only the
+    /// server monotonic clock, never a client timestamp.
+    pub fn issue(
+        &self,
+        project_id: &str,
+        scope: RelayScope,
+        ttl: Duration,
+    ) -> Result<RelayBearer, RelaySessionError> {
+        validate_id(project_id)?;
+        if ttl.is_zero() || ttl > MAX_RELAY_SESSION_TTL {
+            return Err(RelaySessionError::InvalidScope);
+        }
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| RelaySessionError::Unavailable)?;
+        let now = (self.clock)();
+        sessions.retain(|_, session| now < session.expires);
+        if sessions.len() >= MAX_RELAY_SESSIONS {
+            return Err(RelaySessionError::Capacity);
+        }
+        let expires = now
+            .checked_add(ttl)
+            .ok_or(RelaySessionError::InvalidScope)?;
+        let mut bytes = Zeroizing::new([0; 32]);
+        getrandom::fill(bytes.as_mut()).map_err(|_| RelaySessionError::Unavailable)?;
+        if bytes.iter().all(|b| *b == 0) {
+            return Err(RelaySessionError::Unavailable);
+        }
+        let bearer = RelayBearer(bytes);
+        let key = self.hash(&bearer);
+        if sessions.contains_key(&key) {
+            return Err(RelaySessionError::Unavailable);
+        }
+        sessions.insert(
+            key,
+            Session {
+                project_id: project_id.into(),
+                scope,
+                expires,
+                requests: HashMap::new(),
+            },
+        );
+        Ok(bearer)
+    }
+    fn with_session<T>(
+        &self,
+        bearer: &RelayBearer,
+        project_id: &str,
+        scope: RelayScope,
+        f: impl FnOnce(&mut Session) -> Result<T, RelaySessionError>,
+    ) -> Result<T, RelaySessionError> {
+        validate_id(project_id)?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| RelaySessionError::Unavailable)?;
+        let now = (self.clock)();
+        let session = sessions
+            .get_mut(&self.hash(bearer))
+            .filter(|s| now < s.expires)
+            .ok_or(RelaySessionError::SessionUnavailable)?;
+        if session.project_id != project_id || session.scope != scope {
+            return Err(RelaySessionError::ScopeDenied);
+        }
+        f(session)
+    }
+    /// Validate the current scoped session for a strictly offline preview.
+    /// No grant, request reservation, or provider authority is created.
+    pub fn validate_scope(
+        &self,
+        bearer: &RelayBearer,
+        project_id: &str,
+        scope: RelayScope,
+    ) -> Result<(), RelaySessionError> {
+        self.with_session(bearer, project_id, scope, |_| Ok(()))
+    }
+
+    /// Backend operator approval only, following an exact independent review.
+    /// A client request/digest/consent flag alone never invokes this trusted
+    /// management operation. The later client confirmation must match exactly.
+    pub fn approve_text(
+        &self,
+        bearer: &RelayBearer,
+        project_id: &str,
+        request_id: &str,
+        review_digest: &str,
+    ) -> Result<(), RelaySessionError> {
+        validate_request_id(request_id)?;
+        validate_digest(review_digest)?;
+        self.with_session(bearer, project_id, RelayScope::TextApproval, |session| {
+            reserve_request(
+                session,
+                request_id,
+                RequestState::PendingText(review_digest.into()),
+            )
+        })
+    }
+    /// Exact consuming grant, never a reusable permission. No request sent here.
+    pub fn consume_text(
+        &self,
+        bearer: &RelayBearer,
+        project_id: &str,
+        request_id: &str,
+        review_digest: &str,
+    ) -> Result<ConsumedRelayGrant, RelaySessionError> {
+        validate_request_id(request_id)?;
+        validate_digest(review_digest)?;
+        self.with_session(bearer, project_id, RelayScope::TextApproval, |session| {
+            match session.requests.get(request_id) {
+                Some(RequestState::PendingText(digest)) if digest == review_digest => {}
+                Some(RequestState::PendingText(_)) | None => {
+                    return Err(RelaySessionError::ApprovalRequired);
+                }
+                _ => return Err(RelaySessionError::ReplayDenied),
+            }
+            session
+                .requests
+                .insert(request_id.into(), RequestState::Consumed);
+            Ok(ConsumedRelayGrant {
+                project_id: project_id.into(),
+                request_id: request_id.into(),
+                scope: RelayScope::TextApproval,
+                review_digest: Some(review_digest.into()),
+            })
+        })
+    }
+    /// Cancel only a pending approval. A cancelled request ID remains spent
+    /// within the session; cannot silently approve/consume it again.
+    pub fn cancel_text(
+        &self,
+        bearer: &RelayBearer,
+        project_id: &str,
+        request_id: &str,
+    ) -> Result<(), RelaySessionError> {
+        validate_request_id(request_id)?;
+        self.with_session(bearer, project_id, RelayScope::TextApproval, |session| {
+            match session.requests.get(request_id) {
+                Some(RequestState::PendingText(_)) => {}
+                None => return Err(RelaySessionError::ApprovalRequired),
+                _ => return Err(RelaySessionError::ReplayDenied),
+            }
+            session
+                .requests
+                .insert(request_id.into(), RequestState::Cancelled);
+            Ok(())
+        })
+    }
+    /// Explicit catalog request under dedicated read-only session scope.
+    /// No model execution permission, even if catalog observation succeeds.
+    pub fn consume_catalog(
+        &self,
+        bearer: &RelayBearer,
+        project_id: &str,
+        request_id: &str,
+    ) -> Result<ConsumedRelayGrant, RelaySessionError> {
+        validate_request_id(request_id)?;
+        self.with_session(bearer, project_id, RelayScope::CatalogRead, |session| {
+            reserve_request(session, request_id, RequestState::Consumed)?;
+            Ok(ConsumedRelayGrant {
+                project_id: project_id.into(),
+                request_id: request_id.into(),
+                scope: RelayScope::CatalogRead,
+                review_digest: None,
+            })
+        })
+    }
+    /// Revoke exact bearer, preventing future requests. Any already consumed
+    /// grant is not evidence of cancellation before dispatch.
+    pub fn revoke(&self, bearer: &RelayBearer) -> Result<(), RelaySessionError> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| RelaySessionError::Unavailable)?;
+        sessions
+            .remove(&self.hash(bearer))
+            .map(|_| ())
+            .ok_or(RelaySessionError::SessionUnavailable)
+    }
+}
+fn validate_id(value: &str) -> Result<(), RelaySessionError> {
+    crate::validate_id(value).map_err(|_| RelaySessionError::InvalidScope)
+}
+fn validate_request_id(value: &str) -> Result<(), RelaySessionError> {
+    if value.len() == 32
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && value.bytes().any(|b| b != b'0')
+    {
+        Ok(())
+    } else {
+        Err(RelaySessionError::InvalidScope)
+    }
+}
+fn validate_digest(value: &str) -> Result<(), RelaySessionError> {
+    if value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        Ok(())
+    } else {
+        Err(RelaySessionError::InvalidScope)
+    }
+}
+fn reserve_request(
+    session: &mut Session,
+    request_id: &str,
+    state: RequestState,
+) -> Result<(), RelaySessionError> {
+    if session.requests.contains_key(request_id) {
+        return Err(RelaySessionError::ReplayDenied);
+    }
+    if session.requests.len() >= MAX_RELAY_REQUESTS_PER_SESSION {
+        return Err(RelaySessionError::Capacity);
+    }
+    session.requests.insert(request_id.into(), state);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    const ID: &str = "11111111111111111111111111111111";
+    const OTHER: &str = "22222222222222222222222222222222";
+    fn digest() -> String {
+        "a".repeat(64)
+    }
+    fn ttl() -> Duration {
+        Duration::from_secs(30)
+    }
+
+    #[test]
+    fn exact_server_approval_is_required_and_cannot_cross_project_or_scope() {
+        let r = RelaySessionRegistry::new().unwrap();
+        let text = r.issue("project", RelayScope::TextApproval, ttl()).unwrap();
+        let catalog = r.issue("project", RelayScope::CatalogRead, ttl()).unwrap();
+        let d = digest();
+        assert!(
+            r.validate_scope(&text, "project", RelayScope::TextApproval)
+                .is_ok()
+        );
+        assert_eq!(
+            r.validate_scope(&catalog, "project", RelayScope::TextApproval)
+                .err(),
+            Some(RelaySessionError::ScopeDenied)
+        );
+        assert_eq!(
+            r.validate_scope(&text, "other", RelayScope::TextApproval)
+                .err(),
+            Some(RelaySessionError::ScopeDenied)
+        );
+        assert_eq!(
+            r.consume_text(&text, "project", ID, &d).err(),
+            Some(RelaySessionError::ApprovalRequired)
+        );
+        assert_eq!(
+            r.approve_text(&catalog, "project", ID, &d).err(),
+            Some(RelaySessionError::ScopeDenied)
+        );
+        assert_eq!(
+            r.approve_text(&text, "other", ID, &d).err(),
+            Some(RelaySessionError::ScopeDenied)
+        );
+        assert_eq!(
+            r.consume_catalog(&text, "project", ID).err(),
+            Some(RelaySessionError::ScopeDenied)
+        );
+        let read = r.consume_catalog(&catalog, "project", ID).unwrap();
+        assert_eq!(read.scope(), RelayScope::CatalogRead);
+        assert_eq!(read.review_digest(), None);
+        assert_eq!(
+            r.consume_catalog(&catalog, "project", ID).err(),
+            Some(RelaySessionError::ReplayDenied)
+        );
+        r.approve_text(&text, "project", ID, &d).unwrap();
+        assert_eq!(
+            r.consume_text(&text, "project", ID, &"b".repeat(64)).err(),
+            Some(RelaySessionError::ApprovalRequired)
+        );
+        assert_eq!(
+            r.consume_text(&text, "project", OTHER, &d).err(),
+            Some(RelaySessionError::ApprovalRequired)
+        );
+        let grant = r.consume_text(&text, "project", ID, &d).unwrap();
+        assert_eq!(grant.project_id(), "project");
+        assert_eq!(grant.request_id(), ID);
+        assert_eq!(grant.scope(), RelayScope::TextApproval);
+        assert_eq!(grant.review_digest(), Some(d.as_str()));
+        assert_eq!(
+            r.cancel_text(&text, "project", ID).err(),
+            Some(RelaySessionError::ReplayDenied)
+        );
+        assert_eq!(
+            r.approve_text(&text, "project", ID, &d).err(),
+            Some(RelaySessionError::ReplayDenied)
+        );
+    }
+
+    #[test]
+    fn concurrent_consume_is_one_shot_and_cancelled_ids_stay_spent() {
+        let r = RelaySessionRegistry::new().unwrap();
+        let bearer = r.issue("project", RelayScope::TextApproval, ttl()).unwrap();
+        let d = digest();
+        r.approve_text(&bearer, "project", ID, &d).unwrap();
+        let barrier = Arc::new(Barrier::new(8));
+        let winners = std::thread::scope(|s| {
+            let jobs = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        r.consume_text(&bearer, "project", ID, &d).is_ok()
+                    })
+                })
+                .collect::<Vec<_>>();
+            jobs.into_iter()
+                .map(|j| j.join().unwrap())
+                .filter(|b| *b)
+                .count()
+        });
+        assert_eq!(winners, 1);
+        r.approve_text(&bearer, "project", OTHER, &d).unwrap();
+        r.cancel_text(&bearer, "project", OTHER).unwrap();
+        assert_eq!(
+            r.consume_text(&bearer, "project", OTHER, &d).err(),
+            Some(RelaySessionError::ReplayDenied)
+        );
+        assert_eq!(
+            r.approve_text(&bearer, "project", OTHER, &d).err(),
+            Some(RelaySessionError::ReplayDenied)
+        );
+    }
+
+    #[test]
+    fn cancel_and_consume_race_cannot_both_claim_success() {
+        let r = RelaySessionRegistry::new().unwrap();
+        let bearer = r.issue("project", RelayScope::TextApproval, ttl()).unwrap();
+        let digest = digest();
+        r.approve_text(&bearer, "project", ID, &digest).unwrap();
+        let barrier = Barrier::new(2);
+        let (cancelled, consumed) = std::thread::scope(|scope| {
+            let c = scope.spawn(|| {
+                barrier.wait();
+                r.cancel_text(&bearer, "project", ID).is_ok()
+            });
+            let d = scope.spawn(|| {
+                barrier.wait();
+                r.consume_text(&bearer, "project", ID, &digest).is_ok()
+            });
+            (c.join().unwrap(), d.join().unwrap())
+        });
+        assert_ne!(cancelled, consumed);
+        assert_eq!(
+            r.consume_text(&bearer, "project", ID, &digest).err(),
+            Some(RelaySessionError::ReplayDenied)
+        );
+    }
+
+    #[test]
+    fn monotonic_expiry_revocation_and_capacity_fail_closed() {
+        let now = Instant::now();
+        let clock = Arc::new(Mutex::new(now));
+        let server_clock = clock.clone();
+        let r = RelaySessionRegistry::with_clock(move || *server_clock.lock().unwrap()).unwrap();
+        let bearer = r.issue("project", RelayScope::TextApproval, ttl()).unwrap();
+        r.approve_text(&bearer, "project", ID, &digest()).unwrap();
+        *clock.lock().unwrap() = now + ttl();
+        assert_eq!(
+            r.consume_text(&bearer, "project", ID, &digest()).err(),
+            Some(RelaySessionError::SessionUnavailable)
+        );
+        let new = r.issue("project", RelayScope::CatalogRead, ttl()).unwrap();
+        for n in 1..=MAX_RELAY_REQUESTS_PER_SESSION {
+            assert!(
+                r.consume_catalog(&new, "project", &format!("{n:032x}"))
+                    .is_ok()
+            );
+        }
+        assert_eq!(
+            r.consume_catalog(
+                &new,
+                "project",
+                &format!("{:032x}", MAX_RELAY_REQUESTS_PER_SESSION + 1)
+            )
+            .err(),
+            Some(RelaySessionError::Capacity)
+        );
+        r.revoke(&new).unwrap();
+        assert_eq!(
+            r.consume_catalog(&new, "project", ID).err(),
+            Some(RelaySessionError::SessionUnavailable)
+        );
+        for _ in 0..MAX_RELAY_SESSIONS {
+            r.issue("project", RelayScope::CatalogRead, ttl()).unwrap();
+        }
+        assert_eq!(
+            r.issue("project", RelayScope::CatalogRead, ttl()).err(),
+            Some(RelaySessionError::Capacity)
+        );
+        *clock.lock().unwrap() = now + ttl() + ttl();
+        assert!(r.issue("project", RelayScope::CatalogRead, ttl()).is_ok());
+        assert_eq!(
+            r.issue("project", RelayScope::CatalogRead, Duration::ZERO)
+                .err(),
+            Some(RelaySessionError::InvalidScope)
+        );
+        assert_eq!(
+            r.issue(
+                "project",
+                RelayScope::CatalogRead,
+                MAX_RELAY_SESSION_TTL + ttl()
+            )
+            .err(),
+            Some(RelaySessionError::InvalidScope)
+        );
+    }
+
+    #[test]
+    fn explicit_header_delivery_is_not_authentication_and_registry_retains_only_hash() {
+        let r = RelaySessionRegistry::new().unwrap();
+        let issued = r.issue("project", RelayScope::CatalogRead, ttl()).unwrap();
+        let raw = *issued.0;
+        let hashed = r.hash(&issued);
+        assert_ne!(raw, hashed);
+        let header = issued.into_header();
+        assert_eq!(header.as_str().len(), 71);
+        let candidate = RelayBearer::from_header(header.as_str()).unwrap();
+        assert_eq!(r.hash(&candidate), hashed);
+        assert_eq!(
+            r.sessions
+                .lock()
+                .unwrap()
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![hashed]
+        );
+        assert!(r.consume_catalog(&candidate, "project", ID).is_ok());
+        let foreign = RelaySessionRegistry::new().unwrap();
+        assert_eq!(
+            foreign.consume_catalog(&candidate, "project", ID).err(),
+            Some(RelaySessionError::SessionUnavailable)
+        );
+        for value in [
+            "Bearer 1234",
+            "bearer aabb",
+            "Bearer trailing ",
+            "Bearer 0000000000000000000000000000000000000000000000000000000000000000",
+        ] {
+            assert_eq!(
+                RelayBearer::from_header(value).err(),
+                Some(RelaySessionError::InvalidScope)
+            );
+        }
+        for bad in [
+            "not-hex",
+            "00000000000000000000000000000000",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        ] {
+            assert_eq!(
+                r.consume_catalog(&candidate, "project", bad).err(),
+                Some(RelaySessionError::InvalidScope)
+            );
+        }
+    }
+}

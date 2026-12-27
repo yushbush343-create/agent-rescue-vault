@@ -561,3 +561,9 @@ pub mod provider_usage_receipt;
     not(target_os = "ios")
 ))]
 mod qa31_provider_boundary_tests;
+
+#[cfg(all(
+    feature = "provider-openai-host",
+    any(target_os = "linux", target_os = "windows", target_os = "macos")
+))]
+pub mod relay_session;
