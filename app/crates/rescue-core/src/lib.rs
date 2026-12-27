@@ -575,3 +575,9 @@ pub mod relay_protocol;
     any(target_os = "linux", target_os = "windows", target_os = "macos")
 ))]
 pub mod relay_attempt_journal;
+
+#[cfg(all(
+    feature = "provider-openai-host",
+    any(target_os = "linux", target_os = "windows", target_os = "macos")
+))]
+pub mod relay_mock_backend;
