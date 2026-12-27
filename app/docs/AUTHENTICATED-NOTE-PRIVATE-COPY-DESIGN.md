@@ -1,18 +1,21 @@
-# Authenticated note private-copy persistence — deferred design
+# Authenticated note private-copy persistence — QA29 boundary
 
-QA27/QA28 preview supports an explicitly granted, read-only authenticated Git
-note review and a sealed, one-shot approved artifact. It does **not** persist
-authenticated note contents. No migration, new storage path, provider credential
-retention, or export authorization is introduced by this document.
+QA27/QA28 supported a discard-only authenticated Git note review. QA29 adds
+a separate, optional keep-copy review after the complete exact source/body
+review. It consumes the sealed approved artifact and a second retained digest
+for the exact private library. No credential retention, source edit, export,
+agent share or project association is authorized. A historical authenticated
+read is not evidence of a connected account, repository privacy, a current
+branch tip or a particular permission.
 
-## Required boundary before adding import
+## Implemented boundary and required safeguards
 
 - Consume only the sealed `ApprovedAuthenticatedGitNote` after full exact
   source identity and escaped-body review, and a separate explicit confirmation
   to keep a private local copy. Do not accept arbitrary note strings as
   authenticated observations, raw Git packs, user-entered origin flags, or
   conversions to `ApprovedGitNote`.
-- Retain a distinct origin discriminator such as `AuthenticatedShallowRead`,
+- Retain the distinct origin discriminator `AuthenticatedShallowRead`,
   not `LocalSnapshot` or `PublicGitHubShallowFetch`. This means a selected
   snapshot was read via the bounded credentialed adapter, not that the repo
   was private, the token belonged to a particular person, the server checked
@@ -53,3 +56,25 @@ credentials or raw provider data in disk/log/receipts; cancellation and stale
 UI selection; explicit later export/share guards. Physical Android credential
 and storage lifecycle testing remains separate. No live authenticated write
 or automatic sync is needed for these acceptance tests.
+
+## QA29 implementation evidence and limits
+
+- The app-private snapshot retains a separate restricted marker and v3
+  keyed authenticated evidence, mutually exclusive with manual, provider and
+  public/local Git provenance. Unknown/invalid evidence, missing key,
+  partial marker removal and linked restricted notes fail closed. A complete
+  trusted key-and-store copy remains restricted; this is not encryption,
+  protection against deletion/rollback, or a defense against a malicious
+  attacker removing both origin fields from the legacy unsigned store.
+- Sealed mock retrieval tests cover exact bytes, second confirmation,
+  concurrent deduplication, quota, root substitution, permission failure,
+  corrupt metadata and atomic save failure. Actual egress tests reject
+  private export, project linking, context receipts and sync association.
+- The feature-on native controller now offers discard or separate keep;
+  retained origin remains visible as credentialed historical in both build
+  variants. Restricted notes cannot be exported, compared or linked from
+  that reader. A one-time synthetic sealed-import fixture reopened in each
+  feature configuration without saving the fixture or key to Git.
+- Physical Android view/keyboard/lifecycle, secure screen and private storage
+  behavior, and a real disposable authorized read remain unverified. Do not
+  use real private notes or credentials in the preview until that acceptance.
