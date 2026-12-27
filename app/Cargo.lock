@@ -1229,6 +1229,7 @@ dependencies = [
  "libc",
  "log",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",

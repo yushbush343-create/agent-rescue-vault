@@ -581,3 +581,6 @@ pub mod relay_attempt_journal;
     any(target_os = "linux", target_os = "windows", target_os = "macos")
 ))]
 pub mod relay_mock_backend;
+
+#[cfg(feature = "relay-https-client")]
+pub mod relay_https_client;

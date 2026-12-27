@@ -28,8 +28,11 @@ zeroize = { version = "=1.9.2", optional = true }
 # disable Rust log macros; the adapter also checks the invariant.
 log = { version = "=0.4.35", default-features = false, features = ["max_level_off"], optional = true }
 
+rustls = { version = "=0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
+
 [features]
 remote-https = ["dep:ureq"]
+relay-https-client = ["dep:rustls", "dep:zeroize", "dep:log"]
 authenticated-git = ["remote-https", "dep:base64", "dep:zeroize", "dep:log"]
 provider-openai-host = ["remote-https", "dep:zeroize", "dep:log"]
 
