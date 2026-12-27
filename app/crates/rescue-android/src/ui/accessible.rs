@@ -25,6 +25,9 @@ enum Screen {
     #[cfg_attr(not(feature = "authenticated-git"), allow(dead_code))]
     AuthNoteReviewed,
     AuthNoteKeepReview,
+    // Only the opt-in credentialed consent command creates this result;
+    // default builds can read existing restricted notes, never keep a new one.
+    #[cfg_attr(not(feature = "authenticated-git"), allow(dead_code))]
     AuthNoteKept,
     Notes,
     GitSnapshot,
