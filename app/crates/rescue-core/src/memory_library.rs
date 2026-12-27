@@ -55,12 +55,39 @@ pub struct NoteSummary {
     pub provider_verified: bool,
     git_source: Option<GitSnapshotSource>,
     authenticated_git_source: Option<AuthenticatedGitSnapshotSource>,
+    authenticated_summary_binding: Option<blake3::Hash>,
 }
 impl NoteSummary {
     /// Private authenticated historical read evidence; never public/local Git
     /// origin, live remote state or permission to export/share this copy.
     pub fn authenticated_git_source(&self) -> Option<&AuthenticatedGitSnapshotSource> {
-        self.authenticated_git_source.as_ref()
+        if self.project_ids.is_empty()
+            && !self.provider_verified
+            && self
+                .authenticated_summary_binding
+                .is_some_and(|h| h == self.authenticated_summary_digest())
+        {
+            self.authenticated_git_source.as_ref()
+        } else {
+            None
+        }
+    }
+    fn authenticated_summary_digest(&self) -> blake3::Hash {
+        // In-memory freshness marker only, not a persisted evidence MAC.
+        // Public summary fields can be edited by callers, but must then lose
+        // the verified authenticated source getter.
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"agent-rescue/authenticated-note-summary/v1\0");
+        for field in [
+            self.id.to_le_bytes().as_slice(),
+            (self.byte_count as u64).to_le_bytes().as_slice(),
+            self.title.as_bytes(),
+            self.source_path.as_deref().unwrap_or("").as_bytes(),
+        ] {
+            hash.update(&(field.len() as u64).to_le_bytes());
+            hash.update(field);
+        }
+        hash.finalize()
     }
     /// Local Git object snapshot evidence; source labels are user-selected,
     /// not an independently authenticated remote repository identity.
@@ -97,6 +124,9 @@ impl LibraryNote {
     /// Standalone deserialization never confers verified origin.
     pub fn authenticated_git_source(&self) -> Option<&AuthenticatedGitSnapshotSource> {
         if self.authenticated_restricted
+            && self.project_ids.is_empty()
+            && self.provider_evidence.is_none()
+            && self.git_evidence.is_none()
             && self.verified_copy.is_some_and(|h| h == self.copy_digest())
         {
             self.authenticated_git_evidence
@@ -140,7 +170,7 @@ impl LibraryNote {
             .chars()
             .take(160)
             .collect();
-        NoteSummary {
+        let mut summary = NoteSummary {
             id: self.id,
             title,
             byte_count: self.body.len(),
@@ -149,7 +179,12 @@ impl LibraryNote {
             provider_verified: self.provider_verified(),
             git_source: self.git_source().cloned(),
             authenticated_git_source: self.authenticated_git_source().cloned(),
+            authenticated_summary_binding: None,
+        };
+        if summary.authenticated_git_source.is_some() {
+            summary.authenticated_summary_binding = Some(summary.authenticated_summary_digest());
         }
+        summary
     }
 }
 #[derive(Serialize, Deserialize)]
@@ -415,7 +450,7 @@ impl MemoryLibrary {
         Ok(file)
     }
     fn load(&self, root: &Path) -> Result<Snapshot> {
-        let file = match open_regular(fs::OpenOptions::new().read(true), &root.join(SNAPSHOT)) {
+        let mut file = match open_regular(fs::OpenOptions::new().read(true), &root.join(SNAPSHOT)) {
             Ok(f) => f,
             Err(RescueError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
                 return Ok(Snapshot::default());
@@ -430,17 +465,44 @@ impl MemoryLibrary {
             }
         }
         let mut bytes = Vec::new();
-        file.take(MAX_STORE_BYTES as u64 + 1)
+        Read::by_ref(&mut file)
+            .take(MAX_STORE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
         if bytes.len() > MAX_STORE_BYTES {
             return Err(RescueError::Invalid("memory storage byte quota"));
         }
         let mut s: Snapshot = serde_json::from_slice(&bytes)?;
         s.validate()?;
+        #[cfg(unix)]
+        if s.notes.iter().any(|note| note.authenticated_restricted) {
+            use std::os::unix::fs::MetadataExt;
+            // Private authenticated copies must not be read from a permissive
+            // snapshot. Legacy/manual snapshots remain compatible; writes
+            // always use the private 0600 temporary-file publication.
+            if file.metadata()?.mode() & 0o077 != 0 {
+                return Err(RescueError::Invalid(
+                    "authenticated copy snapshot file must be private",
+                ));
+            }
+        }
         s.verify_evidence(root)?;
         Ok(s)
     }
     fn save(&self, root: &Path, s: &Snapshot) -> Result<()> {
+        let identity = ContextLibraryIdentity::capture(root)?;
+        self.save_for_identity(root, s, &identity)
+    }
+    fn save_for_identity(
+        &self,
+        root: &Path,
+        s: &Snapshot,
+        identity: &ContextLibraryIdentity,
+    ) -> Result<()> {
+        if ContextLibraryIdentity::capture(root)? != *identity {
+            return Err(RescueError::Invalid(
+                "private memory root changed before save",
+            ));
+        }
         s.validate()?;
         // Validate evidence before any persisted mutation; project tags and
         // removal are orthogonal to the immutable reviewed path and bytes.
@@ -490,9 +552,22 @@ impl MemoryLibrary {
         if bytes.len() > MAX_STORE_BYTES {
             return Err(RescueError::Invalid("memory storage byte quota"));
         }
+        // Keep the same root through staging and the final identity check.
+        // This protects ordinary root replacement/stale reviews, not a
+        // malicious actor racing path renames inside the trusted private root.
+        if ContextLibraryIdentity::capture(root)? != *identity {
+            return Err(RescueError::Invalid(
+                "private memory root changed before staging",
+            ));
+        }
         let mut t = tempfile::NamedTempFile::new_in(root)?;
         t.write_all(&bytes)?;
         t.as_file().sync_all()?;
+        if ContextLibraryIdentity::capture(root)? != *identity {
+            return Err(RescueError::Invalid(
+                "private memory root changed before publication",
+            ));
+        }
         t.persist(root.join(SNAPSHOT)).map_err(|e| e.error)?;
         #[cfg(unix)]
         fs::File::open(root)?.sync_all()?;
@@ -756,7 +831,7 @@ impl MemoryLibrary {
             authenticated_restricted: true,
             verified_copy: None,
         });
-        self.save(&root, &snapshot)?;
+        self.save_for_identity(&root, &snapshot, &identity)?;
         Ok((id, true))
     }
 
@@ -1754,5 +1829,180 @@ mod authenticated_copy_tests {
         assert!(lib.get(auth).unwrap().git_source().is_none());
         assert!(!lib.get(auth).unwrap().provider_verified());
         assert_eq!(import(&lib), auth);
+    }
+
+    #[test]
+    fn concurrent_exact_approved_imports_deduplicate_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = MemoryLibrary::new(dir.path());
+        let reviews: Vec<_> = (0..8)
+            .map(|_| {
+                lib.prepare_authenticated_git_import(fixture_approved_authenticated_note())
+                    .unwrap()
+            })
+            .collect();
+        let barrier = std::sync::Barrier::new(reviews.len());
+        let results = std::thread::scope(|threads| {
+            let handles: Vec<_> = reviews
+                .into_iter()
+                .map(|review| {
+                    let lib = &lib;
+                    let barrier = &barrier;
+                    threads.spawn(move || {
+                        let digest = review.digest().to_owned();
+                        barrier.wait();
+                        lib.import_approved_authenticated_git_note(review, &digest)
+                            .unwrap()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(results.iter().filter(|(_, created)| *created).count(), 1);
+        assert!(results.iter().all(|(id, _)| *id == results[0].0));
+        let reopened = MemoryLibrary::new(dir.path());
+        assert_eq!(reopened.list().unwrap().len(), 1);
+        assert!(
+            reopened
+                .get(results[0].0)
+                .unwrap()
+                .authenticated_git_source()
+                .is_some()
+        );
+    }
+    #[test]
+    fn concurrent_manual_and_auth_import_at_cap_never_overfill_or_downgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = MemoryLibrary::new(dir.path());
+        for i in 0..MAX_NOTES - 1 {
+            lib.import(format!("manual note {i}").as_bytes()).unwrap();
+        }
+        let review = lib
+            .prepare_authenticated_git_import(fixture_approved_authenticated_note())
+            .unwrap();
+        let digest = review.digest().to_owned();
+        let barrier = std::sync::Barrier::new(2);
+        let (auth, manual) = std::thread::scope(|threads| {
+            let a = threads.spawn(|| {
+                barrier.wait();
+                lib.import_approved_authenticated_git_note(review, &digest)
+            });
+            let b = threads.spawn(|| {
+                barrier.wait();
+                lib.import(b"last distinct manual")
+            });
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_ne!(auth.is_ok(), manual.is_ok());
+        assert_eq!(lib.list().unwrap().len(), MAX_NOTES);
+        if let Ok((id, created)) = auth {
+            assert!(created);
+            assert!(lib.get(id).unwrap().authenticated_git_source().is_some());
+        } else {
+            assert!(!dir.path().join(".memory-git-key").exists());
+        }
+    }
+
+    #[test]
+    fn mutated_summary_or_forbidden_project_link_never_claims_verified_auth_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = MemoryLibrary::new(dir.path());
+        let id = import(&lib);
+        let note = lib.get(id).unwrap();
+        let mut modified = note.clone();
+        modified.project_ids.push("other".into());
+        assert!(modified.authenticated_git_source().is_none());
+        let summary = note.summary();
+        let mut wrong_id = summary.clone();
+        wrong_id.id += 1;
+        assert!(wrong_id.authenticated_git_source().is_none());
+        let mut wrong_path = summary.clone();
+        wrong_path.source_path = Some("Other.md".into());
+        assert!(wrong_path.authenticated_git_source().is_none());
+        let mut wrong_title = summary.clone();
+        wrong_title.title = "Changed".into();
+        assert!(wrong_title.authenticated_git_source().is_none());
+        let mut wrong_link = summary.clone();
+        wrong_link.project_ids.push("other".into());
+        assert!(wrong_link.authenticated_git_source().is_none());
+        let mut wrong_size = summary.clone();
+        wrong_size.byte_count += 1;
+        assert!(wrong_size.authenticated_git_source().is_none());
+        assert!(summary.authenticated_git_source().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn authenticated_snapshot_refuses_permissive_file_mode_but_legacy_manual_reads() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let lib = MemoryLibrary::new(dir.path());
+        lib.import(b"manual").unwrap();
+        let path = dir.path().join(SNAPSHOT);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(lib.list().unwrap().len(), 1);
+        let id = import(&lib); // Atomic replacement returns to private 0600.
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(lib.get(id).is_err());
+        assert!(lib.import(b"another").is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(lib.get(id).unwrap().authenticated_git_source().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exact_review_cannot_follow_replaced_root_even_with_same_snapshot_and_key() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("library");
+        let previous = parent.path().join("previous");
+        fs::create_dir(&root).unwrap();
+        let lib = MemoryLibrary::new(&root);
+        let id = import(&lib);
+        let review = lib
+            .prepare_authenticated_git_import(fixture_approved_authenticated_note())
+            .unwrap();
+        let digest = review.digest().to_owned();
+        fs::rename(&root, &previous).unwrap();
+        fs::create_dir(&root).unwrap();
+        for name in [SNAPSHOT, ".memory-git-key"] {
+            fs::copy(previous.join(name), root.join(name)).unwrap();
+        }
+        // A clone of a complete trusted private store may preserve note evidence,
+        // but it must not inherit an ephemeral approval from its old root inode.
+        assert!(lib.get(id).unwrap().authenticated_git_source().is_some());
+        assert!(
+            lib.import_approved_authenticated_git_note(review, &digest)
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_read_only_directory_save_failure_preserves_existing_note_and_no_orphan_auth_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let lib = MemoryLibrary::new(dir.path());
+        lib.import(b"prior private manual").unwrap();
+        // Use existing key from a verified auth copy then remove it, so failure
+        // occurs during snapshot save, not key creation.
+        let prior = import(&lib);
+        lib.remove(prior).unwrap();
+        let initial = fs::read(dir.path().join(SNAPSHOT)).unwrap();
+        let review = lib
+            .prepare_authenticated_git_import(fixture_approved_authenticated_note())
+            .unwrap();
+        let digest = review.digest().to_owned();
+        let old_mode = fs::metadata(dir.path()).unwrap().permissions().mode();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        let result = lib.import_approved_authenticated_git_note(review, &digest);
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(old_mode)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(fs::read(dir.path().join(SNAPSHOT)).unwrap(), initial);
+        assert_eq!(lib.list().unwrap().len(), 1);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3); // snapshot, lock, key
     }
 }
