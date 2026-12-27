@@ -4,6 +4,15 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/auth-build-policy.sh"
 count=0
+# Preview packages are intentionally side-by-side; the displayed QA
+# release must agree with manifest version so users can distinguish them.
+python3 - "$HERE/AndroidManifest.xml" <<'PYTHON'
+import sys, xml.etree.ElementTree as ET
+ns = "{http://schemas.android.com/apk/res/android}"
+m = ET.parse(sys.argv[1]).getroot()
+assert m.find("application").get(ns+"label") == "Agent Rescue QA" + m.get(ns+"versionCode")
+PYTHON
+count=$((count+1))
 off_tree=$'rescue-android v0.1.0\n└── rescue-core feature "remote-https"'
 on_tree="$off_tree"$'\n└── rescue-core feature "authenticated-git"'
 apk_provider_host_verify_feature_tree "$off_tree"; count=$((count+1))
