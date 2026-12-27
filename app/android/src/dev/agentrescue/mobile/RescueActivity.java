@@ -430,6 +430,7 @@ public final class RescueActivity extends Activity {
     private LinearLayout credentialPanel;
     private long lastCredentialRequest;
     private boolean authForeground;
+    private long authLifecycleEpoch;
     private static final int MAX_TREE_JSON_BYTES=512*1024;
     private final PublicTreeGate publicTree=new PublicTreeGate();
     private final PublicTreeGate publicNote=new PublicTreeGate();
@@ -851,14 +852,26 @@ public final class RescueActivity extends Activity {
     // invoked while the native controller is borrowed. Rust also clears any
     // completed credentialed result even when no Java worker is active.
     private void clearAuthenticatedLifecycleState(){
-        cancelAuthenticatedForLifecycle();
+        // OS lifecycle invalidates even an immediate failure queued before the
+        // pause. Rust is synchronously informed, so no delayed cancel callback.
+        ++authLifecycleEpoch;
+        CredentialWorkerPolicy.Review review=credentialReview;
+        if(review!=null)cancelCredentialReview(review,0,false);
+        // Paused activities may still be visible in split-screen. Remove the
+        // old transient body/consent hierarchy now; retain FLAG_SECURE until
+        // the actual native replacement has been drawn.
+        if(root!=null&&LayoutPolicy.transientCredentialedScreen(displayedTitle))
+            root.removeAllViews();
         if(AuthGitBuildConfig.ENABLED&&session!=0&&!isDestroyed())
             nativeDiscardAuthenticatedGitState(session);
     }
 
     private void postAuthenticatedStatus(long owner,long requestId,int status){
+        final long postedEpoch=authLifecycleEpoch;
         new Handler(Looper.getMainLooper()).post(new Runnable(){@Override public void run(){
-            if(lastCredentialRequest==requestId)reportAuthenticatedStatus(owner,requestId,status);
+            if(LayoutPolicy.canDeliverAuthenticatedStatus(authForeground,!isDestroyed(),owner,session,
+                    requestId,lastCredentialRequest,postedEpoch,authLifecycleEpoch))
+                reportAuthenticatedStatus(owner,requestId,status);
         }});
     }
     private void reportAuthenticatedStatus(long owner,long requestId,int status){
@@ -935,6 +948,7 @@ public final class RescueActivity extends Activity {
     }
     @Override public void onDestroy() {
         authForeground=false;
+        ++authLifecycleEpoch;
         clearPrivateMetadataInput();
         discardAuthenticatedGit();
         markdownExport.destroy();
@@ -1219,8 +1233,9 @@ public final class RescueActivity extends Activity {
     }
     private View.OnClickListener click(final int action){return click(action,false);}
     private View.OnClickListener click(final int action,final boolean reviewPageControl) {
+        final SecureScreenRoot actionRoot=root;
         return new View.OnClickListener(){@Override public void onClick(View view){
-            if(session!=0){
+            if(LayoutPolicy.canDispatchMountedAction(authForeground,actionRoot==root,view.isAttachedToWindow(),session)){
                 animateNext=true;pageNavigationRequested=reviewPageControl;
                 try{nativeAction(session,action,ordinaryActionValue());}
                 finally{animateNext=false;pageNavigationRequested=false;}

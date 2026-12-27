@@ -40,9 +40,25 @@ final class LayoutPolicy {
             case "Authenticated Git read": case "Review credentialed Git target":
             case "Review one-time Git read": case "One-time Git credential entry": case "Credentialed Git refs result":
             case "Credentialed Git note review": case "Credentialed Git note reviewed":
+            case "Confirm keep private Git note": case "Credentialed Git note kept":
             case "Credentialed Git tree result": case "Replacement commit details":
             case "Review offline replacement": case "Local replacement planned": case "Sync attempt journal":
             case "Review cancel planned attempt":
+                return true;
+            default:return false;
+        }
+    }
+    /** Transient credentialed review/consent surfaces must disappear on OS
+     * lifecycle invalidation, independently of Rust's later replacement render.
+     * Durable imported-note readers are not transient credentialed receipts. */
+    static boolean transientCredentialedScreen(String title){
+        if(title==null)return false;
+        switch(title){
+            case "Review credentialed Git target": case "Review one-time Git read":
+            case "One-time Git credential entry": case "Credentialed Git refs result":
+            case "Credentialed Git tree result": case "Credentialed Git note review":
+            case "Credentialed Git note reviewed": case "Confirm keep private Git note":
+            case "Credentialed Git note kept":
                 return true;
             default:return false;
         }
@@ -58,6 +74,13 @@ final class LayoutPolicy {
     static boolean canDeliverAuthenticatedStatus(boolean foreground,boolean alive,long owner,long session,
             long request,long latestRequest){
         return foreground&&alive&&owner!=0&&owner==session&&request>0&&request==latestRequest;
+    }
+    static boolean canDeliverAuthenticatedStatus(boolean foreground,boolean alive,long owner,long session,
+            long request,long latestRequest,long postedEpoch,long currentEpoch) {
+        return postedEpoch==currentEpoch&&canDeliverAuthenticatedStatus(foreground,alive,owner,session,request,latestRequest);
+    }
+    static boolean canDispatchMountedAction(boolean foreground,boolean sameRoot,boolean attached,long session) {
+        return foreground&&sameRoot&&attached&&session!=0;
     }
     static boolean exactPrivateInput(String title) {
         return "Vault source path".equals(title)||"Import with path label".equals(title)||"Reconciliation label".equals(title)

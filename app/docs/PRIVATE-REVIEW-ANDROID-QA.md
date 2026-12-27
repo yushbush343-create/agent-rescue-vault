@@ -215,3 +215,45 @@ Android API references:
 - [Activity.setRecentsScreenshotEnabled](https://developer.android.com/reference/android/app/Activity#setRecentsScreenshotEnabled(boolean))
 - [View.dispatchProvideAutofillStructure](https://developer.android.com/reference/android/view/View#dispatchProvideAutofillStructure(android.view.ViewStructure,int))
 - [ViewGroup.dispatchProvideStructure](https://developer.android.com/reference/android/view/ViewGroup#dispatchProvideStructure(android.view.ViewStructure))
+
+## QA29 wave 2: authenticated private-copy consent
+
+The metadata-only Confirm keep private Git note and Credentialed Git note
+kept screens are explicitly secure regardless of whether their widgets
+include an exact body page. Imported notes and Read note remain protected
+in both APK feature variants. This Java change introduces no storage API,
+export route, network operation, or inference that a local copy is live
+synchronization.
+
+OS lifecycle invalidation now increments an Activity-local credential
+callback epoch and cancels any Java entry/worker without queuing another
+cancel status. Native receives the synchronous discard; an already queued
+failure from before pause/configuration is not delivered if the Activity
+resumes with the same session/request. A running worker still owns its
+reservation until it returns. The transient credentialed view hierarchy
+is detached immediately on OS pause/configuration, including both new
+consent/result screens, since a paused split-screen Activity can remain
+visible. FLAG_SECURE remains active until an actual safe replacement is
+drawn. This detaches the view; it does not guarantee zeroization of every
+Java/OS allocation. Durable private note screens are not classified as
+transient credential state. Generic buttons also bind the mounted root
+that created them, and require an attached, current, foreground view
+before passing a numeric native action index. An old queued click cannot
+apply an action to a new confirmation page.
+
+Physical acceptance (pending):
+- Use a synthetic authorized fixture; review every exact private note page
+  and inspect the separate keep consent with normal/200% font and TalkBack.
+  Try screen capture, system assist/autofill, Recents and rotation on the
+  metadata-only consent and kept result. No path, repository label, digest
+  or content should appear in capture/assist/saved view state. Body remains
+  inert and readable by authorized accessibility services.
+- In split-screen, pause/confocus the app while on each transient review,
+  credential form or consent. Old hierarchy should disappear immediately.
+  Resume/recreate must require fresh review where relevant; no old submit,
+  late failure or old consent button can trigger a replacement action.
+- After explicit local keep, open Imported notes and Read note again, also
+  with credential feature disabled after an appropriate app upgrade test.
+  A previously saved private copy is distinct from transient credentials;
+  do not auto-export, share, write or link it. Test persistence and egress
+  restrictions separately in the Rust controller/store suites.

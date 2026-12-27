@@ -42,7 +42,7 @@ public class LayoutPolicyTest {
                 "Review authenticated access","Authenticated Git credential entry","Authenticated Git read",
                 "Review credentialed Git target","Review one-time Git read","One-time Git credential entry","Credentialed Git refs result",
                 "Credentialed Git tree result","Replacement commit details","Review offline replacement",
-                "Local replacement planned","Sync attempt journal","Review cancel planned attempt","Credentialed Git note review","Credentialed Git note reviewed","Sync readiness","Memory","Git conflict snapshot"};
+                "Local replacement planned","Sync attempt journal","Review cancel planned attempt","Credentialed Git note review","Credentialed Git note reviewed","Sync readiness","Memory","Git conflict snapshot","Confirm keep private Git note","Credentialed Git note kept"};
         for(String title:privateScreens){
             if(!LayoutPolicy.secureWindow(title))throw new AssertionError("private screen unprotected: "+title);
             checked++;
@@ -72,6 +72,35 @@ public class LayoutPolicyTest {
                 ||LayoutPolicy.canDeliverAuthenticatedStatus(true,true,7,7,10,11)
                 ||LayoutPolicy.canDeliverAuthenticatedStatus(true,true,0,0,10,10))
             throw new AssertionError("foreground exact auth callback");
+        checked++;
+        // An old queued callback can otherwise pass the foreground/session/
+        // request test after onPause followed by onResume with the same token.
+        if(!LayoutPolicy.canDeliverAuthenticatedStatus(true,true,7,7,10,10,4,4)
+                ||LayoutPolicy.canDeliverAuthenticatedStatus(true,true,7,7,10,10,4,5)
+                ||LayoutPolicy.canDeliverAuthenticatedStatus(true,true,7,7,10,10,5,4))
+            throw new AssertionError("auth lifecycle epoch");
+        checked++;
+        // A delayed click from the old confirmation view must not execute a
+        // numeric action index against a newly mounted native controller page.
+        if(!LayoutPolicy.canDispatchMountedAction(true,true,true,7)
+                ||LayoutPolicy.canDispatchMountedAction(false,true,true,7)
+                ||LayoutPolicy.canDispatchMountedAction(true,false,true,7)
+                ||LayoutPolicy.canDispatchMountedAction(true,true,false,7)
+                ||LayoutPolicy.canDispatchMountedAction(true,true,true,0))
+            throw new AssertionError("stale mounted action");
+        checked++;
+        for(String title:new String[]{"Review credentialed Git target","Review one-time Git read",
+                "One-time Git credential entry","Credentialed Git refs result","Credentialed Git tree result",
+                "Credentialed Git note review","Credentialed Git note reviewed","Confirm keep private Git note",
+                "Credentialed Git note kept"}){
+            if(!LayoutPolicy.transientCredentialedScreen(title)||!LayoutPolicy.secureWindow(title))
+                throw new AssertionError("transient credentialed screen lifecycle");
+            checked++;
+        }
+        if(LayoutPolicy.transientCredentialedScreen("Imported notes")
+                ||LayoutPolicy.transientCredentialedScreen("Read note")
+                ||LayoutPolicy.transientCredentialedScreen(null))
+            throw new AssertionError("durable private reader is not transient credential state");
         checked++;
         if(!LayoutPolicy.exactPrivateInput("Vault source path")||!LayoutPolicy.exactPrivateInput("Import with path label")
                 ||!LayoutPolicy.exactPrivateInput("Reconciliation label")||LayoutPolicy.exactPrivateInput("New task")||LayoutPolicy.exactPrivateInput(null))
