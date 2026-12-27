@@ -33,7 +33,7 @@ require(set(ANDROID["features"]) in ({"authenticated-git"}, {"authenticated-git"
                                           {"authenticated-git", "relay-catalog-client", "relay-pairing-client"}),
         "explicit Android feature allowlist")
 if "relay-pairing-client" in ANDROID["features"]:
-    require(ANDROID["features"]["relay-pairing-client"] == ["relay-catalog-client", "rescue-core/relay-pairing-client"],
+    require(ANDROID["features"]["relay-pairing-client"] == ["relay-catalog-client", "rescue-core/relay-pairing-client", "dep:zeroize"],
             "optional pairing client contains only catalog and typed pairing dependencies")
 if "relay-catalog-client" in ANDROID["features"]:
     require(ANDROID["features"]["relay-catalog-client"] == ["rescue-core/relay-https-client"],
@@ -143,10 +143,39 @@ common = {
     "nativePublicTreeResult", "nativeFetchPublicNote", "nativePublicNoteResult", "nativeRunPrivateCheckout",
     "nativePrivateCheckoutResult", "nativeFetchAuthenticatedGit", "nativeFetchAuthenticatedGitNote",
     "nativeAuthenticatedGitResult", "nativeDiscardAuthenticatedGitState",
+    "nativeImportedRelayEnrollment", "nativeSubmitRelayFingerprint", "nativeSubmitRelayCode",
 }
 native_methods = set(re.findall(r"\bprivate\s+native\s+[\w\[\]]+\s+(\w+)\s*\(", JAVA))
 require(native_methods == common, "exact Java bridge inventory; no provider JNI")
+for signature in (
+    r"private\s+native\s+void\s+nativeImportedRelayEnrollment\s*\(\s*long\s+\w+\s*,\s*long\s+\w+\s*,\s*byte\s*\[\]\s*\w+\s*,\s*int\s+\w+\s*\)",
+    r"private\s+native\s+void\s+nativeSubmitRelayFingerprint\s*\(\s*long\s+\w+\s*,\s*long\s+\w+\s*,\s*byte\s*\[\]\s*\w+\s*\)",
+    r"private\s+native\s+void\s+nativeSubmitRelayCode\s*\(\s*long\s+\w+\s*,\s*long\s+\w+\s*,\s*byte\s*\[\]\s*\w+\s*\)",
+):
+    require(re.search(signature, JAVA), "exact bounded enrollment JNI byte-array ABI")
 require("provider_openai_host" not in JAVA and "OPENAI_API_KEY" not in JAVA, "no host module or key env in Activity")
+pairing_field = (HERE / "src/dev/agentrescue/mobile/SecurePairingField.java").read_text()
+field = compact(pairing_field)
+require(all(marker in field for marker in ("FLAG_SECURE", "TYPE_TEXT_VARIATION_PASSWORD",
+            "TYPE_TEXT_FLAG_NO_SUGGESTIONS", "IME_FLAG_NO_PERSONALIZED_LEARNING",
+            "setFreezesText(false)", "setSaveEnabled(false)", "setSaveFromParentEnabled(false)",
+            "IMPORTANT_FOR_AUTOFILL_NO", "IMPORTANT_FOR_CONTENT_CAPTURE_NO", "setLongClickable(false)")),
+        "pairing input is masked and does not participate in persisted UI state/autofill/capture")
+require("exactHex(current.getText(),size)" in field and "RelayEnrollmentPolicy.wipe(result)" in field
+        and "e.clear()" in field and ".toString(" not in field and "getClipboard" not in field,
+        "pairing input consumes bounded bytes and clears without generic String/clipboard")
+submit_pairing = compact(between(JAVA, "private void submitRelayField(", "private void clearRelayField("))
+require("RelayPairingBuildConfig.ENABLED" in submit_pairing and "consumeField(ticket,session)" in submit_pairing
+        and "field.consume()" in submit_pairing and "finally{RelayEnrollmentPolicy.wipe(bytes);}" in submit_pairing
+        and "nativeAction(" not in submit_pairing,
+        "pairing secrets only through dedicated one-shot byte-array callbacks")
+for callback in ("nativeSubmitRelayFingerprint", "nativeSubmitRelayCode"):
+    require(JAVA.count(callback + "(") == 2 and callback + "(" in submit_pairing,
+            "dedicated pairing callback only declared and invoked from masked field")
+require("staticfinalbooleanENABLED=false;" in compact(
+    (HERE / "src/dev/agentrescue/mobile/RelayPairingBuildConfig.java").read_text()),
+        "checked-in Java pairing build flag defaults off")
+
 input_method = compact(between(JAVA, "private void addInput(", "private void addContextInput("))
 require(input_method.index("ordinaryInputAllowed(") < input_method.index("newEditText("),
         "provider fields fail closed before widget creation")
@@ -167,6 +196,9 @@ require("providerProfileInput(displayedTitle)" in compact(between(JAVA, "private
         "profile metadata cleared on lifecycle/navigation")
 
 accessible = (APP / "crates/rescue-android/src/ui/accessible.rs").read_text()
+for callback in ("nativeImportedRelayEnrollment", "nativeSubmitRelayFingerprint", "nativeSubmitRelayCode"):
+    declaration = '#[cfg(feature="relay-pairing-client")]#[unsafe(no_mangle)]pubextern"system"fnJava_dev_agentrescue_mobile_RescueActivity_' + callback
+    require(declaration in compact(accessible), "enrollment JNI export only in explicit pairing feature")
 for native in ("nativeResume", "nativeConfiguration"):
     start = accessible.index("fn Java_dev_agentrescue_mobile_RescueActivity_" + native)
     end = accessible.index("#[unsafe(no_mangle)]", start)
@@ -174,7 +206,7 @@ for native in ("nativeResume", "nativeConfiguration"):
     require(all(screen in body for screen in
                 ("Screen::ProviderRegistration", "Screen::ProviderProfileKind",
                  "Screen::ProviderProfileRegistration", "Screen::ProviderProfileRemoval"))
-            and body.index("s.controller.close_profile_edit()") < body.index("render(env,&activity,s)"),
+            and body.index("s.controller.close_profile_edit()") < body.rindex("render(env,&activity,s)"),
             native + " retires profile draft before redraw")
 close = compact(between(accessible, "fn close_profile_edit(", "fn apply("))
 require(close.index("choose_screen(Screen::ProviderReadiness)") < close.index("refresh_provider_profiles()"),
@@ -200,10 +232,17 @@ require(build.index("apk_android_verify_jni_inventory")
         < build.index("check-provider-apk-payload.py")
         < build.index('apksigner"sign'),
         "actual DEX/native provider marker check before signing")
-require(build.index('check-provider-apk-payload.py"--apk"$STAGE/unsigned.apk"')
+require(build.index('check-provider-apk-payload.py""${APK_PAYLOAD_ARGS[@]}"--apk"$STAGE/unsigned.apk"')
         < build.index('apksigner"sign'),
         "all unsigned APK members checked before signing")
-require("relay-catalog-client" not in BUILD and "relay-https-client" not in BUILD
-        and "relay-pairing-client" not in BUILD and "relay-pairing" not in BUILD,
-        "optional client is not an APK build mode")
+require('apk_relay_pair_configure"$APK_RELAY_PAIR"' in build
+        and 'apk_relay_pair_write_java"$STAGE/RelayPairingBuildConfig.java"' in build
+        and 'if[["$APK_AUTH_GIT:$APK_RELAY_PAIR"==1:1]]' in build
+        and 'if[["$APK_RELAY_PAIR"==1]];thenAPK_PAYLOAD_ARGS=(--allow-relay-client);fi' in build,
+        "explicit independent pairing APK option only")
+require('apk_provider_host_verify_feature_tree"$FEATURE_TREE"' in build and '"$CORE_FEATURE_TREE""$APK_RELAY_PAIR"' in build
+        and 'apk_android_verify_jni_inventory"$APK_AUTH_GIT""$SYMBOLS""$APK_RELAY_PAIR"' in build,
+        "paired artifact feature and JNI inventory checked with mode")
+require('check-provider-apk-payload.py""${APK_PAYLOAD_ARGS[@]}""$STAGE/dex/classes.dex"' in build,
+        "actual DEX/native marker scan receives exact mode")
 print(f"Provider Android source contract: {checked} cases passed")

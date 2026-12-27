@@ -7,15 +7,28 @@ WORKSPACE="$(cd "$HERE/.." && pwd)"
 source "$HERE/auth-build-policy.sh"
 : "${APK_AUTH_GIT:=0}"
 apk_auth_git_configure "$APK_AUTH_GIT"
+: "${APK_RELAY_PAIR:=0}"
+apk_relay_pair_configure "$APK_RELAY_PAIR"
+if [[ "$APK_AUTH_GIT:$APK_RELAY_PAIR" == 1:1 ]]; then
+    echo "Authenticated Git and relay pairing APK modes must remain separate." >&2
+    exit 64
+fi
+APK_FEATURE_ARGS=("${APK_AUTH_GIT_CARGO_ARGS[@]}" "${APK_RELAY_PAIR_CARGO_ARGS[@]}")
+APK_PAYLOAD_ARGS=()
+if [[ "$APK_RELAY_PAIR" == 1 ]]; then APK_PAYLOAD_ARGS=(--allow-relay-client); fi
 : "${ANDROID_NDK_HOME:?Set ANDROID_NDK_HOME to the r27d NDK directory}"
 : "${ANDROID_PLATFORM:?Set ANDROID_PLATFORM to the API 35 directory containing android.jar}"
 : "${ANDROID_BUILD_TOOLS:?Set ANDROID_BUILD_TOOLS to SDK build-tools 35.0.0}"
 : "${SIGNING_KEYSTORE:?Set SIGNING_KEYSTORE to a private keystore outside this repo}"
 : "${SIGNING_ALIAS:?Set SIGNING_ALIAS}"
 : "${APK_SIGN_PASSWORD:?Set APK_SIGN_PASSWORD in the environment without printing it}"
-: "${APK_VERSION_CODE:=34}"
-: "${APK_VERSION_NAME:=0.1.34}"
-: "${APK_PACKAGE:=dev.agentrescue.mobile.preview}"
+: "${APK_VERSION_CODE:=35}"
+: "${APK_VERSION_NAME:=0.1.35}"
+if [[ "$APK_RELAY_PAIR" == 1 ]]; then
+    : "${APK_PACKAGE:=dev.agentrescue.mobile.qa35pair}"
+else
+    : "${APK_PACKAGE:=dev.agentrescue.mobile.preview}"
+fi
 : "${APK_SIGN_KEY_PASSWORD:=$APK_SIGN_PASSWORD}"
 export APK_SIGN_PASSWORD APK_SIGN_KEY_PASSWORD
 if [[ $# != 1 ]]; then echo "Usage: $0 /absolute/path/to/output.apk" >&2; exit 64; fi
@@ -47,16 +60,21 @@ cd "$WORKSPACE"
 : "${CARGO_TARGET_DIR:=$WORKSPACE/target}"
 export CARGO_TARGET_DIR="$(realpath -m "$CARGO_TARGET_DIR")"
 FEATURE_TREE="$(cargo tree --locked -p rescue-android --target aarch64-linux-android \
-    --no-default-features -e normal,build,features "${APK_AUTH_GIT_CARGO_ARGS[@]}")"
-apk_provider_host_verify_feature_tree "$FEATURE_TREE"
-cargo build --locked -p rescue-android --target aarch64-linux-android --no-default-features "${APK_AUTH_GIT_CARGO_ARGS[@]}"
+    --no-default-features -e normal,build,features "${APK_FEATURE_ARGS[@]}")"
+# The inverse graph proves exact feature activation; the forward normal/build
+# graph excludes host-only packages. Neither includes host test dev edges.
+CORE_FEATURE_TREE="$(cargo tree --locked -p rescue-android --target aarch64-linux-android \
+    --no-default-features -e normal,build,features -i rescue-core "${APK_FEATURE_ARGS[@]}")"
+apk_provider_host_verify_feature_tree "$FEATURE_TREE"$'\n'"$CORE_FEATURE_TREE" "$APK_RELAY_PAIR"
+cargo build --locked -p rescue-android --target aarch64-linux-android --no-default-features "${APK_FEATURE_ARGS[@]}"
 NATIVE="$CARGO_TARGET_DIR/aarch64-linux-android/debug/librescue_android.so"
 test -f "$NATIVE"
 "$BIN/llvm-readelf" -h "$NATIVE" | grep -q AArch64
-mapfile -d '' JAVA_SOURCES < <(find "$HERE/src" -type f -name '*.java' ! -name AuthGitBuildConfig.java -print0)
+mapfile -d '' JAVA_SOURCES < <(find "$HERE/src" -type f -name '*.java' ! -name AuthGitBuildConfig.java ! -name RelayPairingBuildConfig.java -print0)
 (("${#JAVA_SOURCES[@]}" > 0))
 apk_auth_git_write_java "$STAGE/AuthGitBuildConfig.java"
-JAVA_SOURCES+=("$STAGE/AuthGitBuildConfig.java")
+apk_relay_pair_write_java "$STAGE/RelayPairingBuildConfig.java"
+JAVA_SOURCES+=("$STAGE/AuthGitBuildConfig.java" "$STAGE/RelayPairingBuildConfig.java")
 # Java is only Android platform lifecycle/widget glue; application logic is Rust.
 if command -v javac >/dev/null; then
     JAVAC=(javac)
@@ -73,8 +91,8 @@ PACKAGED_NATIVE="$STAGE/payload/lib/arm64-v8a/librescue_android.so"
 cp "$NATIVE" "$PACKAGED_NATIVE"
 "$BIN/llvm-strip" --strip-debug "$PACKAGED_NATIVE"
 SYMBOLS="$("$BIN/llvm-nm" -D --defined-only "$PACKAGED_NATIVE")"
-apk_android_verify_jni_inventory "$APK_AUTH_GIT" "$SYMBOLS"
-python3 "$HERE/check-provider-apk-payload.py" "$STAGE/dex/classes.dex" "$PACKAGED_NATIVE"
+apk_android_verify_jni_inventory "$APK_AUTH_GIT" "$SYMBOLS" "$APK_RELAY_PAIR"
+python3 "$HERE/check-provider-apk-payload.py" "${APK_PAYLOAD_ARGS[@]}" "$STAGE/dex/classes.dex" "$PACKAGED_NATIVE"
 # Every load segment must have at least 16 KiB p_align and be congruent.
 "$BIN/llvm-readelf" -lW "$PACKAGED_NATIVE" | python3 -c 'import sys
 loads=[l.split() for l in sys.stdin if l.strip().startswith("LOAD ")]
@@ -87,7 +105,7 @@ assert loads and all(int(l[-1],16)>=16384 and (int(l[1],16)-int(l[2],16))%16384=
     cd "$STAGE/payload"
     zip -q -9 "$STAGE/unsigned.apk" classes.dex lib/arm64-v8a/librescue_android.so
 )
-python3 "$HERE/check-provider-apk-payload.py" --apk "$STAGE/unsigned.apk"
+python3 "$HERE/check-provider-apk-payload.py" "${APK_PAYLOAD_ARGS[@]}" --apk "$STAGE/unsigned.apk"
 "$TOOLS/zipalign" -P 16 -f 4 "$STAGE/unsigned.apk" "$STAGE/aligned.apk"
 "$TOOLS/apksigner" sign --ks "$SIGNING_KEYSTORE" --ks-key-alias "$SIGNING_ALIAS" \
     --ks-pass env:APK_SIGN_PASSWORD --key-pass env:APK_SIGN_KEY_PASSWORD \

@@ -37,6 +37,8 @@ HOST_MARKERS = (
     b"exercise_operator_tls_fixture", b"OperatorMockSummary", b"demo-pairing-tls",
     b"operator_run", b"OperatorRunReview", b"AuthorizedOperatorRun",
     b"OperatorRunCancellation", b"OperatorRunSummary",
+    b"operator_provisioning", b"OperatorProvisioningReview", b"ApprovedOperatorProvisioning",
+    b"ProvisioningExportError", b"OperatorProvisioningSummary", b"exercise_operator_provisioning_fixture", b"demo-provisioning-tls",
     b"ProviderDispatchBridge", b"ProviderDispatchReview", b"PreparedProviderDispatch",
     b"ApprovedProviderDispatch", b"ProviderBudgetPolicy",
     b"Agent Rescue Loopback Test", b"Agent Rescue Test Root",
@@ -113,7 +115,7 @@ def check_file(path, allow_client=False):
         raise SystemExit("Provider APK payload check failed: " + reason)
 
 
-def check_apk(path):
+def check_apk(path, allow_client=False):
     # Inspect all actual uncompressed ZIP members, including resources and
     # future assets; never extract or print entry names. This is invoked on
     # the unsigned package, so the user's signing certificate is not scanned.
@@ -132,7 +134,7 @@ def check_apk(path):
                     payload = stream.read(MAX_PAYLOAD + 1)
                 if len(payload) != entry.file_size:
                     raise ValueError
-                reason = violation(payload)
+                reason = violation(payload, allow_client)
                 if reason:
                     raise SystemExit("Provider APK payload check failed: " + reason)
     except (OSError, ValueError, RuntimeError, zipfile.BadZipFile):
@@ -220,6 +222,20 @@ def self_test():
                 checked += 1
             else:
                 raise SystemExit("Provider APK fixture asset accepted")
+        with zipfile.ZipFile(archive, "w") as apk:
+            apk.writestr("classes.dex", CLIENT_MARKERS[0])
+        check_apk(archive, True)
+        checked += 1
+        for sample in HOST_MARKERS + FIXTURE_SIGNATURES:
+            with zipfile.ZipFile(archive, "w") as apk:
+                apk.writestr("classes.dex", CLIENT_MARKERS[0])
+                apk.writestr("assets/synthetic-fixture", sample)
+            try:
+                check_apk(archive, True)
+            except SystemExit:
+                checked += 1
+            else:
+                raise SystemExit("Provider APK optional client accepted host or fixture content")
         path.unlink()
         try:
             check_file(path)
@@ -231,14 +247,18 @@ def self_test():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--self-test"]:
+    args = sys.argv[1:]
+    allow_client = bool(args and args[0] == "--allow-relay-client")
+    if allow_client:
+        args = args[1:]
+    if args == ["--self-test"] and not allow_client:
         self_test()
-    elif len(sys.argv) == 3 and sys.argv[1] == "--apk":
-        check_apk(Path(sys.argv[2]))
+    elif len(args) == 2 and args[0] == "--apk":
+        check_apk(Path(args[1]), allow_client)
         print("Provider APK all-member known-marker/key-shape check passed.")
-    elif len(sys.argv) == 3:
-        for argument in sys.argv[1:]:
-            check_file(Path(argument))
+    elif len(args) == 2 and not any(arg.startswith("--") for arg in args):
+        for argument in args:
+            check_file(Path(argument), allow_client)
         print("Provider APK known-marker/key-shape check passed for DEX and native library.")
     else:
-        raise SystemExit("Usage: check-provider-apk-payload.py CLASSES_DEX NATIVE_SO | --apk UNSIGNED_APK | --self-test")
+        raise SystemExit("Usage: check-provider-apk-payload.py [--allow-relay-client] CLASSES_DEX NATIVE_SO | [--allow-relay-client] --apk UNSIGNED_APK | --self-test")

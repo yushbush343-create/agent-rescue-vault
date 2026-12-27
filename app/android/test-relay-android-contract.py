@@ -57,7 +57,7 @@ require(set(ANDROID["features"]) in ({"authenticated-git"}, {"authenticated-git"
                                           {"authenticated-git", "relay-catalog-client", "relay-pairing-client"}),
         "explicit optional client feature allowlist")
 if "relay-pairing-client" in ANDROID["features"]:
-    require(ANDROID["features"]["relay-pairing-client"] == ["relay-catalog-client", "rescue-core/relay-pairing-client"],
+    require(ANDROID["features"]["relay-pairing-client"] == ["relay-catalog-client", "rescue-core/relay-pairing-client", "dep:zeroize"],
             "optional pairing client contains only catalog and typed pairing dependencies")
 if "relay-catalog-client" in ANDROID["features"]:
     require(ANDROID["features"]["relay-catalog-client"] == ["rescue-core/relay-https-client"],
@@ -214,6 +214,15 @@ if operator_run.is_file():
             "runner transfers code only through explicit consuming private sink")
     require(not any(x in runner for x in ("println!", "eprintln!", "std::env::", "File::create", "fs::write")),
             "runner has no console/env or persistence route for secrets")
+provisioning = server_manifest.parent / "src/operator_provisioning.rs"
+if provisioning.is_file():
+    require(demo_cfg + "modoperator_provisioning;" in server_lib
+            and demo_cfg + "pubuseoperator_provisioning::{" in server_lib,
+            "operator provisioning desktop-only opt-in")
+    require('value=="demo-tls"||value=="demo-pairing-tls"||value=="demo-provisioning-tls"' in demo_main
+            and 'ifargs[0]=="demo-provisioning-tls"{tls_demo_cli::DemoKind::Provisioning}' in demo_main
+            and demo_cfg + "{usestd::path::Path;returnmatchtls_demo_cli::run(" in demo_main,
+            "new provisioning CLI uses same explicit gated fixture entry point")
 transport = compact((server_manifest.parent / "src/transport.rs").read_text())
 require("TcpListener::bind((Ipv4Addr::LOCALHOST,0))" in transport
         and '#[cfg(feature="provider-openai-host")]pubfnserve_mock_once(' in transport,
@@ -249,7 +258,9 @@ for marker in ("relay_session", "relay_attempt_journal", "relay_mock_backend", "
                "RelaySessionRevocationHandle", "agent-rescue/relay-pairing-code/v1",
                "PairingSessionRevocation", "OperatorServeOutcome", "operator_demo",
                "exercise_operator_tls_fixture", "OperatorMockSummary", "demo-pairing-tls",
-               "operator_run", "OperatorRunReview", "AuthorizedOperatorRun", "OperatorRunCancellation", "OperatorRunSummary"):
+               "operator_run", "OperatorRunReview", "AuthorizedOperatorRun", "OperatorRunCancellation", "OperatorRunSummary",
+               "operator_provisioning", "OperatorProvisioningReview", "ApprovedOperatorProvisioning", "ProvisioningExportError",
+               "OperatorProvisioningSummary", "exercise_operator_provisioning_fixture", "demo-provisioning-tls"):
     require(marker not in android_source and marker not in JAVA,
             "Android has no host relay module/authority/filename route")
 require("nativeBeginRelay" not in JAVA and "nativeRelayResult" not in JAVA,
@@ -289,7 +300,7 @@ if '"Backend relay readiness"' in ACCESSIBLE:
         end = ACCESSIBLE.index("#[unsafe(no_mangle)]", start)
         body = compact(ACCESSIBLE[start:end])
         require(body.index("Screen::BackendRelayReadiness") < body.index("s.controller.close_profile_edit()", body.index("Screen::BackendRelayReadiness"))
-                < body.index("render(env,&activity,s)"),
+                < body.rindex("render(env,&activity,s)"),
                 native + " discards detached readiness before provider redraw")
         if "relay-catalog-client" in ANDROID["features"]:
             require('#[cfg(feature="relay-catalog-client")]ifs.controller.screen==Screen::RelayCatalogObservation{s.controller.close_profile_edit();}' in body,
@@ -309,7 +320,7 @@ if '"Local relay scope rehearsal"' in ACCESSIBLE:
         end = ACCESSIBLE.index("#[unsafe(no_mangle)]", start)
         body = compact(ACCESSIBLE[start:end])
         require(body.index("Screen::RelayScopeRehearsal") < body.index("s.controller.close_profile_edit()", body.index("Screen::RelayScopeRehearsal"))
-                < body.index("render(env,&activity,s)"),
+                < body.rindex("render(env,&activity,s)"),
                 native + " discards local rehearsal before provider redraw")
 else:
     require("RelayScopeRehearsal" not in ACCESSIBLE, "standalone controller lacks partial rehearsal title")
@@ -333,7 +344,7 @@ if '"Backend pairing observation"' in ACCESSIBLE:
         screen = "Screen::RelayPairingObservation|Screen::RelayPairedCatalogReview"
         require(screen in body
                 and body.index(screen) < body.index("s.controller.close_profile_edit()", body.index(screen))
-                < body.index("render(env,&activity,s)"),
+                < body.rindex("render(env,&activity,s)"),
                 native + " discards paired capability before redraw")
 require("apk_provider_host_verify_feature_tree" in BUILD and "apk_android_verify_jni_inventory" in BUILD
         and "check-provider-apk-payload.py" in BUILD, "packaging invokes graph, symbol and payload exclusion")

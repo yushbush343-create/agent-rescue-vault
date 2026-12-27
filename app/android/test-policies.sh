@@ -46,19 +46,19 @@ credential_entry_code() {
         capture && /^[[:space:]]+[0-9]+:/ { sub(/^[[:space:]]+/,""); print }
     '
 }
-for method in addCredentialFields addNoteCredentialFields mountCredentialFields; do
+for method in addCredentialFields addNoteCredentialFields mountCredentialFields beginRelayEnrollmentImport addPairingFingerprintField addPairingCodeField mountRelayField; do
     off_code="$(credential_entry_code "$STAGE/bridge" "$method")"
     if [[ "$off_code" != "0: return" ]]; then
         echo "Default Java artifact unexpectedly exposes credential-entry code: $method" >&2
         exit 65
     fi
 done
-echo "Default refs/tree/note credential-entry methods and common mount bytecode are no-ops."
+echo "Default credential and relay enrollment entry/mount bytecode are no-ops."
 
 # Explicit inventory keeps omitted or renamed tests from silently disappearing.
 # Minimum case counts are an additional regression guard; adding cases is fine.
-HARNESS=(LayoutPolicyTest MotionPolicyTest PublicTreeGateTest VaultImportGateTest VaultTreePolicyTest MarkdownExportPolicyTest CredentialEntryPolicyTest VaultAssociationPolicyTest CredentialWorkerPolicyTest PrivateDraftInputPolicyTest CheckoutWorkerPolicyTest)
-MINIMUM=(174 59 46 39 44 47 47 67 142 160 102)
+HARNESS=(LayoutPolicyTest MotionPolicyTest PublicTreeGateTest VaultImportGateTest VaultTreePolicyTest MarkdownExportPolicyTest CredentialEntryPolicyTest VaultAssociationPolicyTest CredentialWorkerPolicyTest PrivateDraftInputPolicyTest CheckoutWorkerPolicyTest RelayEnrollmentPolicyTest)
+MINIMUM=(174 59 46 39 44 47 47 67 142 160 102 64)
 SOURCES=()
 for name in "${HARNESS[@]}"; do
     test -f "$HERE/tests/$name.java"
@@ -118,6 +118,43 @@ java -Dagentrescue.auth.expected=true -cp "$STAGE/tests:$STAGE/auth-bridge:$ANDR
     dev.agentrescue.mobile.CredentialWorkerPolicyTest
 java -cp "$STAGE/tests:$STAGE/auth-bridge:$ANDROID_JAR" \
     dev.agentrescue.mobile.CheckoutWorkerPolicyTest
+for method in beginRelayEnrollmentImport addPairingFingerprintField addPairingCodeField mountRelayField; do
+    [[ "$(credential_entry_code "$STAGE/auth-bridge" "$method")" == "0: return" ]] || exit 65
+done
+
+# Pairing-only variant compiles generated true relay config and false auth
+# config, independently from default and authenticated Git variants.
+mkdir -p "$STAGE/pair-bridge"
+apk_auth_git_configure 0
+apk_auth_git_write_java "$STAGE/AuthGitBuildConfig.java"
+apk_relay_pair_configure 1
+apk_relay_pair_write_java "$STAGE/RelayPairingBuildConfig.java"
+mapfile -d '' PAIR_SOURCES < <(find "$HERE/src" -type f -name '*.java' ! -name AuthGitBuildConfig.java ! -name RelayPairingBuildConfig.java -print0 | sort -z)
+PAIR_SOURCES+=("$STAGE/AuthGitBuildConfig.java" "$STAGE/RelayPairingBuildConfig.java")
+"${JAVAC[@]}" -encoding UTF-8 -source 8 -target 8 -bootclasspath "$ANDROID_JAR" -d "$STAGE/pair-bridge" "${PAIR_SOURCES[@]}"
+for method in addCredentialFields addNoteCredentialFields mountCredentialFields; do
+    [[ "$(credential_entry_code "$STAGE/pair-bridge" "$method")" == "0: return" ]] || exit 65
+done
+begin="$(credential_entry_code "$STAGE/pair-bridge" beginRelayEnrollmentImport)"
+fingerprint="$(credential_entry_code "$STAGE/pair-bridge" addPairingFingerprintField)"
+code="$(credential_entry_code "$STAGE/pair-bridge" addPairingCodeField)"
+mount="$(credential_entry_code "$STAGE/pair-bridge" mountRelayField)"
+submit="$(credential_entry_code "$STAGE/pair-bridge" submitRelayField)"
+delivery="$(credential_entry_code "$STAGE/pair-bridge" deliverPendingRelayResult)"
+if ! grep -Fq 'RelayEnrollmentPolicy.begin' <<<"$begin" \
+        || ! grep -Fq 'mountRelayField' <<<"$fingerprint" \
+        || ! grep -Fq 'mountRelayField' <<<"$code" \
+        || ! grep -Fq 'SecurePairingField' <<<"$mount" \
+        || ! grep -Fq 'RelayEnrollmentPolicy.mountField' <<<"$mount" \
+        || ! grep -Fq 'nativeSubmitRelayFingerprint' <<<"$submit" \
+        || ! grep -Fq 'nativeSubmitRelayCode' <<<"$submit" \
+        || ! grep -Fq 'nativeImportedRelayEnrollment' <<<"$delivery"; then
+    echo "Pairing-only Java artifact lacks exact guarded enrollment ABI." >&2
+    exit 65
+fi
+echo "Pairing-only Java bridge compiled; Git credential entry remains off."
+java -cp "$STAGE/tests:$STAGE/pair-bridge:$ANDROID_JAR" dev.agentrescue.mobile.RelayEnrollmentPolicyTest
+
 bash "$HERE/test-auth-build-policy.sh"
 
 python3 "$HERE/test-checkout-bridge-contract.py"
