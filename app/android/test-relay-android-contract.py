@@ -275,7 +275,8 @@ for marker in ("relay_session", "relay_attempt_journal", "relay_mock_backend", "
                "exercise_operator_tls_fixture", "OperatorMockSummary", "demo-pairing-tls",
                "operator_run", "OperatorRunReview", "AuthorizedOperatorRun", "OperatorRunCancellation", "OperatorRunSummary",
                "private_deployment", "PrivateDeploymentPlan", "PrivateRelayNetwork", "PrivateOperatorRunReview",
-               "AuthorizedPrivateOperatorRun", "private_preflight_cli", "review-private",
+               "AuthorizedPrivateOperatorRun", "private_preflight_cli", "review-private", "ApprovedPrivateDeployment",
+               "write_private_invitation", "export-private",
                "operator_provisioning", "OperatorProvisioningReview", "ApprovedOperatorProvisioning", "ProvisioningExportError",
                "OperatorProvisioningSummary", "exercise_operator_provisioning_fixture", "demo-provisioning-tls"):
     require(marker not in android_source and marker not in JAVA,

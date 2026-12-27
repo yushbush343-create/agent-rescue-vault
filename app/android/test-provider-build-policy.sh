@@ -39,7 +39,7 @@ apk_android_verify_jni_inventory 1 "$on"$'\n0004 T ANativeActivity_onCreate'; co
 for extra in "${prefix}nativeProviderTransport" "${prefix}nativeOpenAI" "${prefix}nativeActionExtra"     "Java_other_Provider_nativeSend" "_ZNfoo_provider_openai_host_bar" "_ZNfoo_provider_usage_receipt_bar" \
     "${prefix}nativeBeginRelay" "${prefix}nativeRelayResult" \
     "_ZNfoo_relay_session_bar" "_ZNfoo_relay_attempt_journal_bar" "_ZNfoo_rescue_relay_bar" \
-    "_ZNfoo_relay_mock_backend_bar" "_ZNfoo_relay_provider_bridge_bar" "_ZNfoo_relay_https_client_bar" "${prefix}nativeRelayScopePreview" "${prefix}nativeRelayAuth" "_ZNfoo_relay_pairing_bar" "_ZNfoo_operator_tls_bar" "_ZNfoo_operator_run_bar" "_ZNfoo_operator_provisioning_bar" "_ZNfoo_relay_enrollment_journal_bar" "_ZNfoo_private_deployment_bar" "_ZNfoo_PrivateOperatorRunReview_bar" "_ZNfoo_PrivateRelayNetwork_bar" "${prefix}nativeRedeemPairing"; do
+    "_ZNfoo_relay_mock_backend_bar" "_ZNfoo_relay_provider_bridge_bar" "_ZNfoo_relay_https_client_bar" "${prefix}nativeRelayScopePreview" "${prefix}nativeRelayAuth" "_ZNfoo_relay_pairing_bar" "_ZNfoo_operator_tls_bar" "_ZNfoo_operator_run_bar" "_ZNfoo_operator_provisioning_bar" "_ZNfoo_relay_enrollment_journal_bar" "_ZNfoo_private_deployment_bar" "_ZNfoo_PrivateOperatorRunReview_bar" "_ZNfoo_PrivateRelayNetwork_bar" "_ZNfoo_ApprovedPrivateDeployment_bar" "_ZNfoo_write_private_invitation_bar" "${prefix}nativeRedeemPairing"; do
     if apk_android_verify_jni_inventory 0 "$off"$'\n'"0004 T $extra" 2>/dev/null; then exit 1; fi
     if apk_android_verify_jni_inventory 1 "$on"$'\n'"0004 T $extra" 2>/dev/null; then exit 1; fi
     count=$((count+2))
