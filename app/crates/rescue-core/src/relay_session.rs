@@ -278,7 +278,20 @@ impl RelaySessionRegistry {
         project_id: &str,
         scope: RelayScope,
     ) -> Result<RelaySessionBinding, RelaySessionError> {
-        self.with_session(bearer, project_id, scope, |_| {
+        self.binding_for_with_deadline(bearer, project_id, scope)
+            .map(|(binding, _)| binding)
+    }
+
+    /// Atomic live binding and server-owned monotonic deadline for bounded
+    /// retained preview cleanup. The deadline is never a client timestamp.
+    /// Explicit revocation must also discard matching retained previews.
+    pub fn binding_for_with_deadline(
+        &self,
+        bearer: &RelayBearer,
+        project_id: &str,
+        scope: RelayScope,
+    ) -> Result<(RelaySessionBinding, Instant), RelaySessionError> {
+        self.with_session(bearer, project_id, scope, |session| {
             let mut hash = blake3::Hasher::new_keyed(&self.key);
             hash.update(b"agent-rescue/relay-retained-preview-binding/v1\0");
             hash.update(bearer.0.as_ref());
@@ -288,7 +301,10 @@ impl RelaySessionRegistry {
                 RelayScope::CatalogRead => 0,
                 RelayScope::TextApproval => 1,
             }]);
-            Ok(RelaySessionBinding(*hash.finalize().as_bytes()))
+            Ok((
+                RelaySessionBinding(*hash.finalize().as_bytes()),
+                session.expires,
+            ))
         })
     }
 
@@ -395,7 +411,12 @@ impl RelaySessionRegistry {
     }
 }
 fn validate_id(value: &str) -> Result<(), RelaySessionError> {
-    crate::validate_id(value).map_err(|_| RelaySessionError::InvalidScope)
+    // Reuse the wire scope validation so the backend never issues a
+    // session for a label that its request boundary would refuse. The fixed
+    // synthetic request ID is only for validation; no grant is created.
+    crate::relay_protocol::catalog_review_digest(value, "00000000000000000000000000000001")
+        .map(|_| ())
+        .map_err(|_| RelaySessionError::InvalidScope)
 }
 fn validate_request_id(value: &str) -> Result<(), RelaySessionError> {
     if value.len() == 32
@@ -411,6 +432,7 @@ fn validate_request_id(value: &str) -> Result<(), RelaySessionError> {
 }
 fn validate_digest(value: &str) -> Result<(), RelaySessionError> {
     if value.len() == 64
+        && value.bytes().any(|b| b != b'0')
         && value
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -695,7 +717,16 @@ mod binding_tests {
     fn retained_preview_binding_requires_exact_live_bearer_registry_and_scope() {
         let r = RelaySessionRegistry::new().unwrap();
         let ttl = Duration::from_secs(30);
+        assert_eq!(
+            r.issue("sk-fixture", RelayScope::TextApproval, ttl).err(),
+            Some(RelaySessionError::InvalidScope)
+        );
         let first = r.issue("project", RelayScope::TextApproval, ttl).unwrap();
+        assert_eq!(
+            r.approve_text(&first, "project", REQUEST, &"0".repeat(64))
+                .err(),
+            Some(RelaySessionError::InvalidScope)
+        );
         let second = r.issue("project", RelayScope::TextApproval, ttl).unwrap();
         let catalog = r.issue("project", RelayScope::CatalogRead, ttl).unwrap();
         let binding = r
@@ -772,9 +803,10 @@ mod binding_tests {
         let r = RelaySessionRegistry::with_clock(move || *server_clock.lock().unwrap()).unwrap();
         let ttl = Duration::from_secs(30);
         let bearer = r.issue("project", RelayScope::TextApproval, ttl).unwrap();
-        let expected = r
-            .binding_for(&bearer, "project", RelayScope::TextApproval)
+        let (expected, deadline) = r
+            .binding_for_with_deadline(&bearer, "project", RelayScope::TextApproval)
             .unwrap();
+        assert_eq!(deadline, start + ttl);
         let barrier = Barrier::new(8);
         std::thread::scope(|scope| {
             let handles = (0..8)
