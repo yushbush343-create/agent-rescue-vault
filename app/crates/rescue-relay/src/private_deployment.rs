@@ -113,6 +113,14 @@ fn canonical_manifest(
     Ok(data)
 }
 fn validate_public_tls(network: PrivateRelayNetwork, ca: &[u8], leaf: &[u8]) -> Result<String> {
+    validate_public_tls_at(network, ca, leaf, UnixTime::now())
+}
+fn validate_public_tls_at(
+    network: PrivateRelayNetwork,
+    ca: &[u8],
+    leaf: &[u8],
+    verification_time: UnixTime,
+) -> Result<String> {
     if ca.is_empty()
         || leaf.is_empty()
         || ca.len() > MAX_CERT_BYTES
@@ -140,7 +148,7 @@ fn validate_public_tls(network: PrivateRelayNetwork, ca: &[u8], leaf: &[u8]) -> 
             &[],
             &name,
             &[],
-            UnixTime::now(),
+            verification_time,
         )
         .map_err(|_| PrivateDeploymentError::CertificateRejected)?;
     // Client invitation trust remains separate from the deployment approval:
@@ -162,7 +170,10 @@ fn scoped_digest(bytes: &[u8]) -> Result<String> {
 
 /// Immutable scoped preflight, using only explicit public configuration.
 /// Successful verification means this DER leaf chains to the supplied CA,
-/// matches the numeric IPv4 SAN and is currently valid. It proves neither
+/// matches the numeric IPv4 SAN and has valid leaf dates at review time.
+/// The explicit CA is a WebPKI trust anchor: its certificate date is not
+/// independently validated, and an operator must manage CA rotation/trust.
+/// It proves neither
 /// private-key possession nor that an interface, peer or firewall is managed.
 pub struct PrivateDeploymentPlan {
     network: PrivateRelayNetwork,
@@ -267,9 +278,19 @@ impl PrivateDeploymentPlan {
     /// acquired here. The run-only binder must still verify key possession,
     /// approved configuration and actual interface readiness.
     pub fn confirm(self, approved_digest: &str) -> Result<ApprovedPrivateDeployment> {
+        self.confirm_at(approved_digest, UnixTime::now())
+    }
+    fn confirm_at(
+        self,
+        approved_digest: &str,
+        verification_time: UnixTime,
+    ) -> Result<ApprovedPrivateDeployment> {
         if self.digest != approved_digest {
             return Err(PrivateDeploymentError::ReviewMismatch);
         }
+        // A retained plan may outlive the leaf certificate. Exact digest
+        // equality is necessary but not sufficient for current validity.
+        validate_public_tls_at(self.network, &self.ca, &self.leaf, verification_time)?;
         Ok(ApprovedPrivateDeployment(self))
     }
 }
@@ -457,6 +478,260 @@ mod tests {
             ));
         }
         assert!(PrivateDeploymentPlan::prepare(n, "fixture-project-123", limits, CA, LEAF).is_ok());
+    }
+    #[test]
+    fn actual_controller_generated_project_ids_and_exact_limit_edges() {
+        // Android accessible.rs Command::CreateProject allocates project-{n},
+        // n=1..=10000, independently of the user-visible title.
+        let n = network("192.168.77.10:8443", "192.168.77.11");
+        for project in ["project-1", "project-10000"] {
+            for (seconds, requests) in [(1, 1), (120, 16)] {
+                let p = PrivateDeploymentPlan::prepare(
+                    n,
+                    project,
+                    OperatorRunLimits::new(seconds, requests).unwrap(),
+                    CA,
+                    LEAF,
+                )
+                .unwrap();
+                let parsed = PrivateDeploymentPlan::parse(&p.encode().unwrap()).unwrap();
+                assert_eq!(parsed.project_id(), project);
+                assert_eq!(parsed.limits().seconds(), seconds);
+                assert_eq!(parsed.limits().requests(), requests);
+            }
+        }
+    }
+    #[test]
+    fn malformed_duplicate_missing_and_unknown_authority_never_echo_input() {
+        let base = plan(
+            "192.168.77.10:8443",
+            "192.168.77.11",
+            "project-1",
+            60,
+            8,
+            LEAF,
+        );
+        let raw = base.encode().unwrap();
+        let object: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        // Reordered keys and whitespace preserve exact semantic approval.
+        let pretty = serde_json::to_vec_pretty(&object).unwrap();
+        let round = PrivateDeploymentPlan::parse(&pretty).unwrap();
+        assert_eq!(round.digest(), base.digest());
+        assert_eq!(round.encode().unwrap(), raw);
+        let raw_text = std::str::from_utf8(&raw).unwrap();
+        for (field, value) in object.as_object().unwrap() {
+            let duplicate = format!(
+                "{{\"{field}\":{},{}",
+                serde_json::to_string(value).unwrap(),
+                &raw_text[1..]
+            );
+            assert!(matches!(
+                PrivateDeploymentPlan::parse(duplicate.as_bytes()),
+                Err(PrivateDeploymentError::InvalidManifest)
+            ));
+            let mut absent = object.clone();
+            absent.as_object_mut().unwrap().remove(field);
+            assert!(matches!(
+                PrivateDeploymentPlan::parse(&serde_json::to_vec(&absent).unwrap()),
+                Err(PrivateDeploymentError::InvalidManifest)
+            ));
+        }
+        let marker = "synthetic-private-marker-never-echo";
+        for field in [
+            "approved",
+            "deploy",
+            "provider_key",
+            "private_key",
+            "key_path",
+            "pairing_code",
+            "bearer",
+            "public_bind",
+            "authorization",
+            "endpoint_digest",
+            "review_digest",
+        ] {
+            let mut payload = object.clone();
+            payload[field] = serde_json::json!(marker);
+            let error = PrivateDeploymentPlan::parse(&serde_json::to_vec(&payload).unwrap())
+                .err()
+                .unwrap();
+            assert_eq!(error, PrivateDeploymentError::InvalidManifest);
+            let rendered = format!("{error:?} {error}");
+            assert!(!rendered.contains(marker));
+            assert_eq!(
+                rendered,
+                "InvalidManifest invalid bounded private deployment manifest"
+            );
+        }
+        let malformed = format!("{{\"{marker}\":");
+        let e = PrivateDeploymentPlan::parse(malformed.as_bytes())
+            .err()
+            .unwrap();
+        assert!(!format!("{e:?} {e}").contains(marker));
+    }
+    #[test]
+    fn ipv4_aliases_and_numeric_noninteger_limits_fail_closed() {
+        let raw = plan(
+            "192.168.77.10:8443",
+            "192.168.77.11",
+            "project-1",
+            60,
+            8,
+            LEAF,
+        )
+        .encode()
+        .unwrap();
+        let object: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        for (field, replacement, expected) in [
+            (
+                "local_addr",
+                serde_json::json!("192.168.077.10:8443"),
+                PrivateDeploymentError::InvalidNetwork,
+            ),
+            (
+                "local_addr",
+                serde_json::json!(" 192.168.77.10:8443"),
+                PrivateDeploymentError::InvalidNetwork,
+            ),
+            (
+                "local_addr",
+                serde_json::json!("192.168.77.10:8443 "),
+                PrivateDeploymentError::InvalidNetwork,
+            ),
+            (
+                "local_addr",
+                serde_json::json!("[::ffff:192.168.77.10]:8443"),
+                PrivateDeploymentError::InvalidNetwork,
+            ),
+            (
+                "local_addr",
+                serde_json::json!("192.168.77.0:8443"),
+                PrivateDeploymentError::InvalidNetwork,
+            ),
+            (
+                "peer_addr",
+                serde_json::json!("192.168.77.255"),
+                PrivateDeploymentError::InvalidNetwork,
+            ),
+            (
+                "peer_addr",
+                serde_json::json!("169.254.9.1"),
+                PrivateDeploymentError::InvalidNetwork,
+            ),
+            (
+                "peer_addr",
+                serde_json::json!("100.64.1.2"),
+                PrivateDeploymentError::InvalidNetwork,
+            ),
+            (
+                "peer_addr",
+                serde_json::json!("192.168.077.11"),
+                PrivateDeploymentError::InvalidNetwork,
+            ),
+            (
+                "seconds",
+                serde_json::json!(1.5),
+                PrivateDeploymentError::InvalidManifest,
+            ),
+            (
+                "seconds",
+                serde_json::json!(-1),
+                PrivateDeploymentError::InvalidManifest,
+            ),
+            (
+                "max_requests",
+                serde_json::json!("8"),
+                PrivateDeploymentError::InvalidManifest,
+            ),
+            (
+                "max_requests",
+                serde_json::json!(0),
+                PrivateDeploymentError::InvalidLimits,
+            ),
+            (
+                "seconds",
+                serde_json::json!(u64::MAX),
+                PrivateDeploymentError::InvalidLimits,
+            ),
+        ] {
+            let mut payload = object.clone();
+            payload[field] = replacement;
+            assert_eq!(
+                PrivateDeploymentPlan::parse(&serde_json::to_vec(&payload).unwrap())
+                    .err()
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+    #[test]
+    fn real_synthetic_pkcs8_and_certificate_chain_bytes_are_not_public_certs() {
+        const TEST_KEY: &[u8] = include_bytes!("../tests/fixtures/tls/fixture-server-key.der");
+        let n = network("192.168.77.10:8443", "192.168.77.11");
+        let limits = OperatorRunLimits::new(30, 2).unwrap();
+        for (ca, leaf) in [(TEST_KEY, LEAF), (CA, TEST_KEY), (CA, CA), (LEAF, CA)] {
+            assert!(matches!(
+                PrivateDeploymentPlan::prepare(n, "project-1", limits, ca, leaf),
+                Err(PrivateDeploymentError::CertificateRejected)
+            ));
+        }
+        let base = plan(
+            "192.168.77.10:8443",
+            "192.168.77.11",
+            "project-1",
+            60,
+            8,
+            LEAF,
+        );
+        let key_hex = encode_hex(TEST_KEY).unwrap();
+        for field in ["ca_der_hex", "leaf_der_hex"] {
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&base.encode().unwrap()).unwrap();
+            value[field] = serde_json::json!(key_hex);
+            let err = PrivateDeploymentPlan::parse(&serde_json::to_vec(&value).unwrap())
+                .err()
+                .unwrap();
+            assert_eq!(err, PrivateDeploymentError::CertificateRejected);
+            assert!(!format!("{err:?} {err}").contains(&key_hex));
+        }
+        let mut joined = CA.to_vec();
+        joined.extend_from_slice(TEST_KEY);
+        assert!(PrivateDeploymentPlan::prepare(n, "project-1", limits, &joined, LEAF).is_err());
+        let mut joined = LEAF.to_vec();
+        joined.extend_from_slice(TEST_KEY);
+        assert!(PrivateDeploymentPlan::prepare(n, "project-1", limits, CA, &joined).is_err());
+    }
+    #[test]
+    fn exact_leaf_validity_and_expired_confirm_fail_closed_without_socket() {
+        // Fixture leaf validity: 2026-12-27 14:19:17 UTC through
+        // 2046-12-27 14:19:17 UTC. Supplied CA expires one second earlier.
+        let n = network("192.168.77.10:8443", "192.168.77.11");
+        let at = |seconds| UnixTime::since_unix_epoch(std::time::Duration::from_secs(seconds));
+        assert_eq!(
+            validate_public_tls_at(n, CA, LEAF, at(1798381156)),
+            Err(PrivateDeploymentError::CertificateRejected)
+        );
+        assert!(validate_public_tls_at(n, CA, LEAF, at(1893456000)).is_ok());
+        assert_eq!(
+            validate_public_tls_at(n, CA, LEAF, at(2429533158)),
+            Err(PrivateDeploymentError::CertificateRejected)
+        );
+        // Standard WebPKI root trust-anchor semantics: CA expiry itself is
+        // not a leaf/path validity check. The supplied CA is directly trusted.
+        assert!(validate_public_tls_at(n, CA, LEAF, at(2429533157)).is_ok());
+        let p = plan(
+            "192.168.77.10:8443",
+            "192.168.77.11",
+            "project-1",
+            60,
+            8,
+            LEAF,
+        );
+        let digest = p.digest().to_owned();
+        assert!(matches!(
+            p.confirm_at(&digest, at(2429533158)),
+            Err(PrivateDeploymentError::CertificateRejected)
+        ));
     }
     #[test]
     fn exact_ca_and_numeric_san_validated_without_binding() {
