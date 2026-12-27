@@ -84,7 +84,8 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [x] Native offline single-note replacement review, Planned local attempt and explicit cancel; credentialed selected exact Markdown read/review (QA28 opt-in mock/host/ARM64, read approval discarded; no native push or authenticated private-copy persistence)
 - [x] QA29 separate exact keep-private-copy consent, distinct historical authenticated v3 provenance, restricted private local reader and egress denial (mock/host/ARM64; device/account unverified)
 - [x] QA29 count-only exact checkout readback, bounded descendant race checks, one-note native historical plan review (real Git host fixtures, no native publication)
-- [ ] Native checkout, authenticated synchronization/commit/push, live local status and actual shared agent memory; Android runtime verification
+- [x] QA30 explicit bounded multi-note historical selection/review, separate native isolated publication consent, descriptor-bound private worker and durable metadata-only history (real temporary Git host/controller tests; physical Android unverified)
+- [ ] Native isolated checkout physical Android acceptance, full Git checkout, authenticated synchronization/commit/push, live local status and actual shared agent memory
 - [ ] UI accessibility/large-text and lifecycle acceptance on Android
 
 See [[Master Development Prompt]], [[Project Status]], [[Architecture]].

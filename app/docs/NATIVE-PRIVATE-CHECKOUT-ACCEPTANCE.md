@@ -1,15 +1,15 @@
-# Native private Markdown checkout subset — QA29 preview and acceptance contract
+# Native private Markdown checkout subset — QA30 native preview and acceptance contract
 
-**QA29 implements a read-only one-note native plan preview, not native
-checkout publication.** The current Rust core and
-desktop CLI can prepare, publish, and read back explicitly selected historical
-Markdown subsets. They do not create a Git worktree, open a live vault, execute
-hooks, synchronize, commit, merge, push, or establish remote authority. The
-Android tree screen now exposes a protected preview for one explicitly
-selected exact eligible path/blob from its retained typed historical snapshot.
-It does not fetch again, select or create a destination, save any note, approve
-publication or imply a full Git checkout. Multi-note selection and a separately
-approved isolated publication worker remain future work.
+**QA30 implements the bounded native isolated historical Markdown subset
+workflow in software, with physical Android acceptance still open.** The
+Rust core and desktop CLI can prepare, publish and read back explicitly
+selected historical Markdown subsets. The Android tree permits explicit
+selection of up to 16 eligible path/blob pairs (1 MiB total), exact inert
+paginated review, separate publication consent and a one-shot worker using a
+generated destination ID in fixed app-private storage. Durable local history
+reports publication/durability and exact readback separately. It does not
+create a full Git worktree, open a live vault, execute hooks, synchronize,
+commit, merge, push, prove remote authority or deliver content to agents.
 
 ## User journey and data boundaries
 
@@ -37,22 +37,21 @@ approved isolated publication worker remain future work.
    (`CheckoutManifest::owner/repo/branch`). Out-of-range returns none; no
    filesystem access, network call or approval is triggered. The native
    integration now implements bounded inert paging and protected presentation
-   for one exact path/blob; never substitute an unrelated network fetch or mutable disk
+   for exact selected path/blob pairs; never substitute an unrelated network fetch or mutable disk
    note. Escape directional/control characters; preserve raw
-   UTF-8 bytes for digest/materialization. Show pages opened, with no confirmation or approval offered in QA29.
-   Future native publication must require the user to visit all pages
-   and explicitly confirm. Show a private generated destination leaf ID,
+   UTF-8 bytes for digest/materialization. QA30 requires all exact review pages, followed by a separate
+   explicit consent before any worker publication. Show a private generated destination leaf ID,
    selected note count, and bytes; source metadata/digest and page visits
    belong solely to the exact current review. A changed selection, destination
    ID, project, retained snapshot, review generation or cancellation invalidates
    approval. Do not automatically re-approve by comparing a newly calculated
    digest to itself.
 4. **Publish isolated subset.** Java's existing nativeCreate uses
-   getFilesDir() for internal state. A future worker may use an independently
+   getFilesDir() for internal state. The QA30 worker uses an independently
    approved dedicated application-private rehearsal parent under that trusted
    internal root, not a SAF URI, synced vault, source checkout, Downloads,
    externally granted tree, or arbitrary typed filesystem path. Prepare the
-   root owner-only and no-follow only after authorized action; if initialization
+   fixed private child mode 0700 and no-follow only after authorized action; if initialization
    fails, show the error and do not fall back to shared storage. Use the
    consuming ApprovedPrivateCheckout and existing atomic no-replace publisher
    on a single bounded background worker. No paths or body bytes should
@@ -80,7 +79,7 @@ approved isolated publication worker remain future work.
    publication into another screen or project. After process death, a lost
    reviewed snapshot cannot be reconstituted from the stored manifest alone.
    Show historical outcome only if a prior durable metadata receipt actually
-   exists (not currently implemented); otherwise report unknown. Independent
+   exists (QA30 implements bounded keyed history); otherwise report unknown. Independent
    re-verification requires the original reviewed inputs/digest, or fresh
    explicit review of the same historical contents, never a silent branch
    refresh. No auto retry after uncertain publication.
@@ -124,3 +123,24 @@ synchronization, real authenticated push and agent delivery are out of scope.
   physical Android acceptance. The plan may remain transient in Rust memory
   while paused; the protected hierarchy detaches and plan invalidates before
   resume/configuration redraw or session destruction. No native publication.
+
+## QA30 software evidence and limits
+
+- Native controller review, separate consent, one-shot exact session/request
+  ownership and temporary real Git publication/readback passed host tests.
+  The Java bridge transfers IDs only and cannot fabricate success. The fixed
+  private parent is descriptor-bound; no arbitrary destination or SAF URI.
+- A durable keyed journal records uncertainty before publication, and only
+  sealed exact matching results can record publication/durability/readback.
+  Read-only history creates no parent, lock, key or snapshot; malformed or
+  partial state fails closed. Missing lock with existing journal is refused,
+  not automatically repaired. Unknown outcomes are not automatically retried.
+- Atomic no-replace publication, owned staging cleanup, nested inode/namespace
+  interference, prepublication exact verification and postpublication readback
+  were tested in disposable host directories. Hostile same-UID rollback/deletion
+  or permanent filesystem integrity is not guaranteed.
+- The Android 13 root mode compatibility exception requires the exact app
+  owner/group identity and fixed child mode 0700. Physical device root modes,
+  SELinux, kernel renameat2, lifecycle, storage pressure, TalkBack and performance
+  still require the Tecno acceptance run. No actual user's source vault, remote
+  branch, credential, live sync or native device publication was used in QA.

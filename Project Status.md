@@ -598,3 +598,15 @@ publication, full synchronization, real provider/agent connections and
 physical Android acceptance are not complete. See the Phase 4 device
 acceptance and native checkout acceptance protocols. No real credentials or
 remote writes were used in QA29 testing.
+
+### QA30 — three waves, isolated checkout and durable history
+Six specialists per wave (18 assignments); QA29 published at e0a567a.
+QA30 locally verified: 565 all-feature Rust tests, 479 default, 795 Android
+host checks, source-contract/policy checks and both signed non-debug ARM64
+previews. Explicit exact multi-note review (16 notes/1 MiB) now leads to
+separate consent, sealed one-shot fixed private publication and historical
+metadata-only receipt. Actual temporary Git/host controller fixtures
+verified exact bytes and readback; no live source vault or remote changes.
+Physical Tecno acceptance remains open, as do native full Git worktree,
+authenticated synchronization/push and real agent connectivity. QA30
+publication is pending owner approval.

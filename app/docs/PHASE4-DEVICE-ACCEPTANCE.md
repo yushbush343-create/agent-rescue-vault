@@ -129,3 +129,15 @@ access to a private repository or that write permission exists.
 - The two QA29 variants share one separate preview package and signing key.
   They may replace one another in an install-over test; keep earlier QA28
   installed separately to preserve its data. Use only disposable test data.
+
+## QA30 isolated checkout device acceptance (pending)
+
+Use a disposable public repository with nested Unicode/CRLF Markdown notes.
+Select two exact eligible path/blob pairs, remove/reselect, inspect every
+page and explicitly confirm the fixed private destination. Verify publication
+status, durability and exact readback separately. Never select a live source
+vault or expect a Git worktree. Leave during work and reopen history; uncertain
+entries must not be interpreted as a safe retry. Test no-clobber, cancellation,
+rotation/background, process death and history refresh, 200% text/TalkBack,
+secure screen and Recents. Use disposable data only. Physical device, original
+vault synchronization and live authenticated writes are still unverified.

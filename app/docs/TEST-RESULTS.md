@@ -426,3 +426,53 @@ Signed non-debug ARM64 previews (separate package
 The mobile sync at `2c39e37` changed only the executable mode of
 `app/android/test-auth-build-policy.sh` to 0644. Preserve it; invoke via bash
 from the existing runner. Rebase onto the observed mobile head without force.
+
+## QA30 — three six-specialist waves (18 assignments)
+
+QA29 public main `e0a567a` was independently fetched: all 23 approved
+commits published by fast-forward, exact tested tree and mobile sync preserved;
+525 fresh all-feature Rust tests and 679 Android policy cases.
+
+| Wave | Rust all features | Rust default | Android JVM policy |
+| --- | ---: | ---: | ---: |
+| 1 | 538 | 454 | 761 |
+| 2 | 552 | 468 | 790 |
+| 3 | 565 | 479 | 795 |
+
+Final integrated suites: zero failed/ignored, formatting, strict host
+all-target Clippy and ARM64 Clippy in both feature configurations, both
+API35 Java variants, 142 repeated opt-in credential and 102 checkout cases,
+24 shell feature/symbol checks and 30 cross-language source-contract checks.
+Initial ARM64 lint found a collapsible JNI branch; fixed and both final ARM64
+lint/build gates passed. A host all-target test-module ordering warning was
+also fixed and retested. Independent specialist counts are not added.
+
+Actual disposable Git checkout fixtures and controller tests exercised up
+to 16 notes/1 MiB, exact UTF-8/BOM/CRLF bytes, explicit complete review and
+separate consent, stale project/session denial, fixed app-private root,
+durable write-ahead uncertainty, atomic no-clobber, prepublication exact
+namespace/inode verification, sealed immediate readback, history reopen,
+and tamper/removed-lock/race refusal. Before actual worker claim,
+cancellation drops the plan; after claim it suppresses delivery and does
+not undo or promise absence of publication. A generated destination is not
+an arbitrary path, Git working tree, source vault, remote authority or
+sync. History does not create storage or reread output bodies. No raw
+credentials, bodies via the worker JNI boundary, or production test keys
+were committed. No user-vault changes, real remote writes, or physical
+Android runtime occurred. Hostile same-UID storage rollback/deletion and
+permanent filesystem integrity remain outside the demonstrated guarantees.
+
+Signed non-debug ARM64 previews, package `dev.agentrescue.mobile.qa30`,
+versionCode 30/versionName 0.1.30:
+- Opt-in authenticated read: 6,091,349 bytes, SHA256
+  `c802378e1529902ef23570eee9d91526d5a1d649760bf3d6539c791e82d45f0a`.
+- Default: 5,984,853 bytes, SHA256
+  `9a8c7fdff059a927912231f74e230aa98610c8459b1c90858b6a378259687216`.
+- Signing cert SHA256
+  `e460d02e9da3ba6156631d792bcf7cb342c7d07d829d502bf424da862b3e87b9`.
+- Exact packaged bytes, CRC, v2/v3 signatures, ELF/ZIP 16KiB alignment,
+  non-debug badging, package and required checkout/feature JNI symbol
+  inventory verified. Actual Tecno installation, Android root permissions
+  and SELinux, kernel renameat2, lifecycle, accessibility, performance and
+  real account acceptance remain open. No native full Git worktree/live
+  synchronization or agent-provider delivery claimed.
