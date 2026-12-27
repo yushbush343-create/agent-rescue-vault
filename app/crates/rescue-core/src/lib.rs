@@ -584,3 +584,8 @@ pub mod relay_mock_backend;
 
 #[cfg(feature = "relay-https-client")]
 pub mod relay_https_client;
+#[cfg(all(
+    feature = "provider-openai-host",
+    any(target_os = "linux", target_os = "windows", target_os = "macos")
+))]
+pub mod relay_provider_bridge;
