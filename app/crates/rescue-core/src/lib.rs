@@ -530,10 +530,6 @@ fn encode_project(p: &Project) -> Result<Vec<u8>> {
 ))]
 pub mod provider_openai_host;
 
-#[cfg(all(
-    feature = "provider-openai-host",
-    any(target_os = "linux", target_os = "windows", target_os = "macos")
-))]
 /// Host metadata receipts cannot be fabricated from external JSON, and
 /// sealed outcomes cannot be serialized into a reusable authority.
 ///
@@ -551,6 +547,10 @@ pub mod provider_openai_host;
 /// use rescue_core::provider_openai_host::OpenAiTextOutcome;
 /// let _: OpenAiTextOutcome = serde_json::from_str("{}").unwrap();
 /// ```
+#[cfg(all(
+    feature = "provider-openai-host",
+    any(target_os = "linux", target_os = "windows", target_os = "macos")
+))]
 pub mod provider_usage_receipt;
 
 #[cfg(all(

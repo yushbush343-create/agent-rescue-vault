@@ -33,6 +33,11 @@ fn sealed_host_outcomes_are_historical_receipts_not_provider_execution_authority
         .unwrap();
     let receipt_dir = dir.path().join("receipts");
     fs::create_dir(&receipt_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&receipt_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let store = ProviderUsageReceiptStore::new(&receipt_dir);
     let mut digest = None;
     for (index, (status, expected, supplied_usage)) in [
@@ -115,6 +120,11 @@ fn sealed_host_outcomes_are_historical_receipts_not_provider_execution_authority
 #[test]
 fn persisted_receipt_status_tamper_cannot_restore_usage_or_make_a_new_receipt() {
     let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let store = ProviderUsageReceiptStore::new(dir.path());
     store
         .record(fixture_text_outcome(OpenAiTextStatus::Rejected, false))
