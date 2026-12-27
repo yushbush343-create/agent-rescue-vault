@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/rescue-core", "crates/rescue-cli", "crates/rescue-android"]
+members = ["crates/rescue-core", "crates/rescue-cli", "crates/rescue-android", "crates/rescue-relay"]
 resolver = "2"
 
 [workspace.package]
