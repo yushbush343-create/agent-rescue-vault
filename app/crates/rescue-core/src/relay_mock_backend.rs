@@ -16,7 +16,7 @@ use crate::{
     },
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::Mutex,
     time::{Duration, Instant},
@@ -24,6 +24,10 @@ use std::{
 use thiserror::Error;
 
 pub const MAX_RETAINED_RELAY_PREVIEWS: usize = 64;
+/// Bounded process-lifetime replay IDs, without prompts. No preview IDs
+/// are reused after expiry/revocation. Restart loses never-dispatched
+/// preview IDs; durable attempts remain journal-protected.
+pub const MAX_SEEN_RELAY_PREVIEW_IDS: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum MockRelayError {
@@ -79,10 +83,14 @@ pub(crate) fn fixture_mock_completion(
     }
 }
 
+struct RetentionState {
+    entries: HashMap<String, Retained>,
+    seen_preview_ids: HashSet<String>,
+}
 struct Retained {
     binding: RelaySessionBinding,
     expires: Instant,
-    // None is a spent in-memory tombstone. Never retain prompt after consume.
+    // Never retain prompt after consume; seen_preview_ids keeps the ID.
     preview: Option<RelayTextPreview>,
 }
 
@@ -91,16 +99,19 @@ struct Retained {
 pub struct MockRelayBackend {
     sessions: RelaySessionRegistry,
     journal: RelayAttemptJournal,
-    retained: Mutex<HashMap<String, Retained>>,
+    retained: Mutex<RetentionState>,
 }
 impl MockRelayBackend {
     pub fn new(root: impl AsRef<Path>) -> Result<Self, MockRelayError> {
-        let journal = RelayAttemptJournal::new(root);
+        let journal = RelayAttemptJournal::open_bound(root).map_err(|_| MockRelayError::Journal)?;
         journal.list().map_err(|_| MockRelayError::Journal)?;
         Ok(Self {
             sessions: RelaySessionRegistry::new()?,
             journal,
-            retained: Mutex::new(HashMap::new()),
+            retained: Mutex::new(RetentionState {
+                entries: HashMap::new(),
+                seen_preview_ids: HashSet::new(),
+            }),
         })
     }
 
@@ -122,6 +133,7 @@ impl MockRelayBackend {
         self.retained
             .lock()
             .map_err(|_| MockRelayError::Unavailable)?
+            .entries
             .retain(|_, entry| now < entry.expires);
         Ok(())
     }
@@ -141,7 +153,7 @@ impl MockRelayBackend {
             .map_err(|_| MockRelayError::Unavailable)?;
         let binding = self.sessions.binding_for(bearer, project_id, scope)?;
         self.sessions.revoke(bearer)?;
-        entries.retain(|_, entry| entry.binding != binding);
+        entries.entries.retain(|_, entry| entry.binding != binding);
         Ok(())
     }
 
@@ -162,6 +174,7 @@ impl MockRelayBackend {
             .lock()
             .map_err(|_| MockRelayError::Unavailable)?;
         let preview = entries
+            .entries
             .get(request_id)
             .filter(|entry| entry.binding == binding && Instant::now() < entry.expires)
             .and_then(|entry| entry.preview.as_ref())
@@ -194,6 +207,7 @@ impl MockRelayBackend {
             .lock()
             .map_err(|_| MockRelayError::Unavailable)?;
         let preview = entries
+            .entries
             .get(request_id)
             .filter(|entry| entry.binding == binding && Instant::now() < entry.expires)
             .and_then(|entry| entry.preview.as_ref())
@@ -223,6 +237,21 @@ impl MockRelayBackend {
         request: RelayRequest,
     ) -> Result<RelayResponse, MockRelayError> {
         self.prune()?;
+        let echoes_bearer = match &request {
+            RelayRequest::Catalog(request) => bearer.contains_presented_value(request.project_id()),
+            RelayRequest::TextPreview(preview) => {
+                [preview.project_id(), preview.model(), preview.prompt()]
+                    .iter()
+                    .any(|value| bearer.contains_presented_value(value))
+            }
+            RelayRequest::TextConfirm(confirmation) => {
+                bearer.contains_presented_value(confirmation.project_id())
+                    || bearer.contains_presented_value(confirmation.review_digest())
+            }
+        };
+        if echoes_bearer {
+            return Err(MockRelayError::Protocol(RelayProtocolError::CredentialLike));
+        }
         match request {
             RelayRequest::Catalog(request) => {
                 let auth = {
@@ -235,7 +264,7 @@ impl MockRelayBackend {
                         request.project_id(),
                         RelayScope::CatalogRead,
                     )?;
-                    if entries.contains_key(request.request_id()) {
+                    if entries.seen_preview_ids.contains(request.request_id()) {
                         return Err(MockRelayError::ReplayDenied);
                     }
                     let grant = self.sessions.consume_catalog(
@@ -282,17 +311,20 @@ impl MockRelayBackend {
                 {
                     return Err(MockRelayError::ReplayDenied);
                 }
-                if entries.contains_key(preview.request_id()) {
+                if entries.seen_preview_ids.contains(preview.request_id()) {
                     return Err(MockRelayError::ReplayDenied);
                 }
-                if entries.len() >= MAX_RETAINED_RELAY_PREVIEWS {
+                if entries.entries.len() >= MAX_RETAINED_RELAY_PREVIEWS
+                    || entries.seen_preview_ids.len() >= MAX_SEEN_RELAY_PREVIEW_IDS
+                {
                     return Err(MockRelayError::Capacity);
                 }
                 if Instant::now() >= expires {
                     return Err(MockRelayError::ApprovalRequired);
                 }
                 let result = RelayResponse::text_preview(&preview);
-                entries.insert(
+                entries.seen_preview_ids.insert(preview.request_id().into());
+                entries.entries.insert(
                     preview.request_id().into(),
                     Retained {
                         binding,
@@ -314,6 +346,7 @@ impl MockRelayBackend {
                         .lock()
                         .map_err(|_| MockRelayError::Unavailable)?;
                     let entry = entries
+                        .entries
                         .get_mut(confirmation.request_id())
                         .filter(|entry| entry.binding == binding && Instant::now() < entry.expires)
                         .ok_or(MockRelayError::ApprovalRequired)?;
@@ -334,6 +367,7 @@ impl MockRelayBackend {
                         .preview
                         .take()
                         .ok_or(MockRelayError::ApprovalRequired)?;
+                    entries.entries.remove(confirmation.request_id());
                     (grant, preview)
                 };
                 let auth = self
@@ -494,13 +528,19 @@ mod tests {
         backend
             .revoke_session(&text_bearer, PROJECT, RelayScope::TextApproval)
             .unwrap();
-        assert!(backend.retained.lock().unwrap().is_empty());
-        let response = backend.handle(&catalog, request()).unwrap();
+        assert!(backend.retained.lock().unwrap().entries.is_empty());
+        assert!(backend.handle(&catalog, request()).is_err());
+        let fresh_request = || {
+            RelayRequest::Catalog(
+                RelayCatalogRequest::new(PROJECT, "2234567890abcdef1234567890abcdef").unwrap(),
+            )
+        };
+        let response = backend.handle(&catalog, fresh_request()).unwrap();
         assert_eq!(
             response.catalog_status(),
             Some(RelayCatalogStatus::MockOnly)
         );
-        assert!(backend.handle(&catalog, request()).is_err());
+        assert!(backend.handle(&catalog, fresh_request()).is_err());
         assert_eq!(
             backend.attempts().unwrap()[0].state(),
             RelayAttemptState::MockCompleted
@@ -508,7 +548,7 @@ mod tests {
         drop(backend);
         let reopened = MockRelayBackend::new(dir.path()).unwrap();
         let new = issue(&reopened, RelayScope::CatalogRead);
-        assert!(reopened.handle(&new, request()).is_err());
+        assert!(reopened.handle(&new, fresh_request()).is_err());
         assert_eq!(reopened.attempts().unwrap().len(), 1);
     }
     #[test]
@@ -543,6 +583,199 @@ mod tests {
     }
 
     #[test]
+    fn expired_and_revoked_preview_ids_never_reenter_process_scope() {
+        let dir = root();
+        let backend = MockRelayBackend::new(dir.path()).unwrap();
+        let first = issue(&backend, RelayScope::TextApproval);
+        backend
+            .handle(&first, RelayRequest::TextPreview(text(ID)))
+            .unwrap();
+        backend
+            .revoke_session(&first, PROJECT, RelayScope::TextApproval)
+            .unwrap();
+        let next = issue(&backend, RelayScope::TextApproval);
+        assert!(
+            backend
+                .handle(&next, RelayRequest::TextPreview(text(ID)))
+                .is_err()
+        );
+        let catalog = issue(&backend, RelayScope::CatalogRead);
+        assert!(
+            backend
+                .handle(
+                    &catalog,
+                    RelayRequest::Catalog(RelayCatalogRequest::new(PROJECT, ID).unwrap())
+                )
+                .is_err()
+        );
+        assert!(backend.attempts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn replacing_live_journal_root_after_consent_never_dispatches_mock() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = root();
+        let path = parent.path().join("current");
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let backend = MockRelayBackend::new(&path).unwrap();
+        let bearer = issue(&backend, RelayScope::TextApproval);
+        let preview = text(ID);
+        let digest = preview.digest().to_owned();
+        backend
+            .handle(&bearer, RelayRequest::TextPreview(preview))
+            .unwrap();
+        backend
+            .approve_retained_text(&bearer, PROJECT, ID, &digest)
+            .unwrap();
+        fs::rename(&path, parent.path().join("original")).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            backend.handle(&bearer, confirmation(ID, &digest)).err(),
+            Some(MockRelayError::Journal)
+        );
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+        assert_eq!(
+            fs::read_dir(parent.path().join("original"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert!(backend.handle(&bearer, confirmation(ID, &digest)).is_err());
+    }
+    #[test]
+    fn presented_bearer_echo_is_rejected_before_retaining_or_journaling() {
+        let dir = root();
+        let backend = MockRelayBackend::new(dir.path()).unwrap();
+        let header = issue(&backend, RelayScope::TextApproval).into_header();
+        let bearer = RelayBearer::from_header(header.as_str()).unwrap();
+        let encoded = header.as_str().strip_prefix("Bearer ").unwrap();
+        for value in [encoded.to_owned(), encoded.to_ascii_uppercase()] {
+            let preview = RelayTextPreview::new(
+                PROJECT,
+                ID,
+                "mock-model",
+                &format!("prefix {value} suffix"),
+                32,
+            )
+            .unwrap();
+            assert_eq!(
+                backend
+                    .handle(&bearer, RelayRequest::TextPreview(preview))
+                    .err(),
+                Some(MockRelayError::Protocol(RelayProtocolError::CredentialLike))
+            );
+        }
+        let model = RelayTextPreview::new(PROJECT, ID, encoded, PROMPT, 32).unwrap();
+        assert!(
+            backend
+                .handle(&bearer, RelayRequest::TextPreview(model))
+                .is_err()
+        );
+        assert!(backend.retained.lock().unwrap().entries.is_empty());
+        assert!(backend.retained.lock().unwrap().seen_preview_ids.is_empty());
+        assert!(backend.attempts().unwrap().is_empty());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn concurrent_catalog_and_text_preview_share_one_global_request_id() {
+        let dir = root();
+        let backend = MockRelayBackend::new(dir.path()).unwrap();
+        let catalog = issue(&backend, RelayScope::CatalogRead);
+        let text_bearer = issue(&backend, RelayScope::TextApproval);
+        let gate = std::sync::Barrier::new(2);
+        let (catalog_result, preview_result) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                gate.wait();
+                backend
+                    .handle(
+                        &catalog,
+                        RelayRequest::Catalog(RelayCatalogRequest::new(PROJECT, ID).unwrap()),
+                    )
+                    .is_ok()
+            });
+            let b = scope.spawn(|| {
+                gate.wait();
+                backend
+                    .handle(&text_bearer, RelayRequest::TextPreview(text(ID)))
+                    .is_ok()
+            });
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_ne!(catalog_result, preview_result);
+        assert_eq!(
+            backend.attempts().unwrap().len(),
+            usize::from(catalog_result)
+        );
+    }
+    #[test]
+    fn revoke_and_confirm_race_respects_consuming_grant_boundary() {
+        let dir = root();
+        let backend = MockRelayBackend::new(dir.path()).unwrap();
+        let bearer = issue(&backend, RelayScope::TextApproval);
+        let preview = text(ID);
+        let digest = preview.digest().to_owned();
+        backend
+            .handle(&bearer, RelayRequest::TextPreview(preview))
+            .unwrap();
+        backend
+            .approve_retained_text(&bearer, PROJECT, ID, &digest)
+            .unwrap();
+        let gate = std::sync::Barrier::new(2);
+        let (confirmed, revoked) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                gate.wait();
+                backend.handle(&bearer, confirmation(ID, &digest)).is_ok()
+            });
+            let b = scope.spawn(|| {
+                gate.wait();
+                backend
+                    .revoke_session(&bearer, PROJECT, RelayScope::TextApproval)
+                    .is_ok()
+            });
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert!(revoked);
+        assert_eq!(backend.attempts().unwrap().len(), usize::from(confirmed));
+        assert!(backend.handle(&bearer, confirmation(ID, &digest)).is_err());
+        assert!(backend.retained.lock().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn journal_tamper_after_preview_and_consent_never_returns_mock_success() {
+        let dir = root();
+        let backend = MockRelayBackend::new(dir.path()).unwrap();
+        let bearer = issue(&backend, RelayScope::TextApproval);
+        let catalog = issue(&backend, RelayScope::CatalogRead);
+        let catalog_id = "2234567890abcdef1234567890abcdef";
+        backend
+            .handle(
+                &catalog,
+                RelayRequest::Catalog(RelayCatalogRequest::new(PROJECT, catalog_id).unwrap()),
+            )
+            .unwrap();
+        let preview = text(ID);
+        let digest = preview.digest().to_owned();
+        backend
+            .handle(&bearer, RelayRequest::TextPreview(preview))
+            .unwrap();
+        backend
+            .approve_retained_text(&bearer, PROJECT, ID, &digest)
+            .unwrap();
+        let file = dir.path().join(".relay-attempts.json");
+        fs::write(&file, b"invalid synthetic journal").unwrap();
+        assert_eq!(
+            backend.handle(&bearer, confirmation(ID, &digest)).err(),
+            Some(MockRelayError::Journal)
+        );
+        assert!(backend.handle(&bearer, confirmation(ID, &digest)).is_err());
+        assert!(backend.retained_text(&bearer, PROJECT, ID).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"invalid synthetic journal");
+    }
+
+    #[test]
     fn bounded_retention_expires_or_clears_on_revocation() {
         let dir = root();
         let backend = MockRelayBackend::new(dir.path()).unwrap();
@@ -570,7 +803,7 @@ mod tests {
         backend
             .revoke_session(&bearer, PROJECT, RelayScope::TextApproval)
             .unwrap();
-        assert!(backend.retained.lock().unwrap().is_empty());
+        assert!(backend.retained.lock().unwrap().entries.is_empty());
         let short = backend
             .issue_session(
                 PROJECT,
@@ -583,7 +816,26 @@ mod tests {
             .unwrap();
         std::thread::sleep(Duration::from_millis(300));
         assert!(backend.retained_text(&short, PROJECT, ID).is_err());
-        assert!(backend.retained.lock().unwrap().is_empty());
+        assert!(backend.retained.lock().unwrap().entries.is_empty());
+        let fresh = issue(&backend, RelayScope::TextApproval);
+        assert!(
+            backend
+                .handle(&fresh, RelayRequest::TextPreview(text(ID)))
+                .is_err()
+        );
+        {
+            let mut state = backend.retained.lock().unwrap();
+            state.seen_preview_ids.clear();
+            state
+                .seen_preview_ids
+                .extend((1..=MAX_SEEN_RELAY_PREVIEW_IDS).map(|i| format!("{i:032x}")));
+        }
+        assert_eq!(
+            backend
+                .handle(&fresh, RelayRequest::TextPreview(text(ID)))
+                .err(),
+            Some(MockRelayError::Capacity)
+        );
         assert!(backend.attempts().unwrap().is_empty());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
