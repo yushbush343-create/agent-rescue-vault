@@ -533,3 +533,6 @@ mod tests {
         assert!(observe_with_transport(grant(), &mut encoded).is_err());
     }
 }
+
+mod text;
+pub use text::*;
