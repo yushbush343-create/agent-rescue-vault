@@ -534,4 +534,30 @@ pub mod provider_openai_host;
     feature = "provider-openai-host",
     any(target_os = "linux", target_os = "windows", target_os = "macos")
 ))]
+/// Host metadata receipts cannot be fabricated from external JSON, and
+/// sealed outcomes cannot be serialized into a reusable authority.
+///
+/// ```compile_fail
+/// use rescue_core::provider_usage_receipt::ProviderUsageReceipt;
+/// let _: ProviderUsageReceipt = serde_json::from_str("{}").unwrap();
+/// ```
+/// ```compile_fail
+/// use rescue_core::provider_openai_host::OpenAiTextOutcome;
+/// fn serialize_result(outcome: &OpenAiTextOutcome) {
+///     let _ = serde_json::to_string(outcome);
+/// }
+/// ```
+/// ```compile_fail
+/// use rescue_core::provider_openai_host::OpenAiTextOutcome;
+/// let _: OpenAiTextOutcome = serde_json::from_str("{}").unwrap();
+/// ```
 pub mod provider_usage_receipt;
+
+#[cfg(all(
+    test,
+    feature = "provider-openai-host",
+    unix,
+    not(target_os = "android"),
+    not(target_os = "ios")
+))]
+mod qa31_provider_boundary_tests;
