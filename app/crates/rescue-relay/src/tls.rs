@@ -1,0 +1,167 @@
+//! Explicit certificate-configured HTTPS fixture. Never plaintext fallback,
+//! public listen, provider connection, certificate discovery, or deployment.
+use crate::transport::{
+    BoundedStream, HttpRelayResponse, IO_DEADLINE, RelayTransportError, ServeOutcome,
+    accept_loopback, io_error, mock_response, read_request, remaining,
+};
+use rescue_core::relay_mock_backend::MockRelayBackend;
+use rustls::{
+    ServerConfig, ServerConnection, StreamOwned,
+    pki_types::{CertificateDer, PrivateKeyDer},
+};
+use std::{
+    io::{self, Read, Write},
+    net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
+    sync::Arc,
+    time::Instant,
+};
+
+const MAX_CERTIFICATES: usize = 8;
+const MAX_CERT_BYTES: usize = 16 * 1024;
+const MAX_KEY_BYTES: usize = 16 * 1024;
+
+/// Numeric IPv4 loopback only, with an explicit DER leaf/chain and private
+/// key. The client must validate the expected certificate identity and CA;
+/// the server does not assert a production trust or deployment decision.
+pub struct TlsLoopbackRelay {
+    listener: TcpListener,
+    config: Arc<ServerConfig>,
+}
+impl TlsLoopbackRelay {
+    pub fn bind(
+        certificates: Vec<CertificateDer<'static>>,
+        private_key: PrivateKeyDer<'static>,
+    ) -> Result<Self, RelayTransportError> {
+        if certificates.is_empty()
+            || certificates.len() > MAX_CERTIFICATES
+            || certificates
+                .iter()
+                .any(|cert| cert.is_empty() || cert.len() > MAX_CERT_BYTES)
+            || private_key.secret_der().is_empty()
+            || private_key.secret_der().len() > MAX_KEY_BYTES
+        {
+            return Err(RelayTransportError::Transport);
+        }
+        let mut config = ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .map_err(|_| RelayTransportError::Transport)?
+        .with_no_client_auth()
+        .with_single_cert(certificates, private_key)
+        .map_err(|_| RelayTransportError::Transport)?;
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        config.max_early_data_size = 0;
+        // Disable TLS resumption so every fixture connection performs the
+        // reviewed certificate handshake; no 0-RTT request replay.
+        config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        config.send_tls13_tickets = 0;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(io_error)?;
+        listener.set_nonblocking(true).map_err(io_error)?;
+        Ok(Self {
+            listener,
+            config: Arc::new(config),
+        })
+    }
+    pub fn local_addr(&self) -> Result<SocketAddr, RelayTransportError> {
+        self.listener.local_addr().map_err(io_error)
+    }
+
+    /// One accepted TLS connection and one strict authenticated mock request.
+    /// Handshake failure (including plaintext) never reaches the HTTP parser.
+    pub fn serve_mock_once(
+        &self,
+        backend: &MockRelayBackend,
+    ) -> Result<ServeOutcome, RelayTransportError> {
+        let local = self.local_addr()?;
+        let Some(stream) = accept_loopback(&self.listener, local)? else {
+            return Ok(ServeOutcome::Rejected);
+        };
+        let conn = ServerConnection::new(Arc::clone(&self.config))
+            .map_err(|_| RelayTransportError::Transport)?;
+        let mut tls = TlsStream(StreamOwned::new(
+            conn,
+            DeadlineSocket {
+                stream,
+                deadline: Instant::now() + IO_DEADLINE,
+            },
+        ));
+        while tls.0.conn.is_handshaking() {
+            if remaining(tls.0.sock.deadline).is_err() {
+                return Ok(ServeOutcome::Rejected);
+            }
+            match tls.0.conn.complete_io(&mut tls.0.sock) {
+                Ok((read, written)) if read > 0 || written > 0 || !tls.0.conn.is_handshaking() => {}
+                _ => return Ok(ServeOutcome::Rejected),
+            }
+        }
+        let Some(request) = read_request(&mut tls, local, true) else {
+            let _ = HttpRelayResponse::bad_request().write(&mut tls);
+            tls.close();
+            return Ok(ServeOutcome::Rejected);
+        };
+        let (response, outcome) = mock_response(backend, request);
+        let result = response.write(&mut tls);
+        tls.close();
+        result?;
+        Ok(outcome)
+    }
+}
+
+// rustls can perform multiple TLS record-level socket operations within a
+// single application read/write. Enforce absolute deadlines at the syscall
+// boundary, not only around calls to the TLS stream.
+struct DeadlineSocket {
+    stream: TcpStream,
+    deadline: Instant,
+}
+impl DeadlineSocket {
+    fn timeout(&self) -> io::Result<std::time::Duration> {
+        remaining(self.deadline)
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "loopback deadline exceeded"))
+    }
+}
+impl Read for DeadlineSocket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.timeout()?))?;
+        self.stream.read(buf)
+    }
+}
+impl Write for DeadlineSocket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.timeout()?))?;
+        self.stream.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.timeout()?;
+        self.stream.flush()
+    }
+}
+struct TlsStream(StreamOwned<ServerConnection, DeadlineSocket>);
+impl Read for TlsStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+impl Write for TlsStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+impl BoundedStream for TlsStream {
+    fn set_io_deadline(&mut self, deadline: Instant) -> Result<(), RelayTransportError> {
+        remaining(deadline)?;
+        self.0.sock.deadline = deadline;
+        Ok(())
+    }
+}
+impl TlsStream {
+    fn close(&mut self) {
+        self.0.conn.send_close_notify();
+        let _ = self.0.flush();
+        let _ = self.0.sock.stream.shutdown(Shutdown::Both);
+    }
+}

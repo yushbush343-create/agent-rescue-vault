@@ -32,7 +32,7 @@ fn private_bytes(bytes: Vec<u8>) -> RequestBytes {
 pub const MAX_HEADER_BYTES: usize = 8192;
 pub const MAX_BODY_BYTES: usize = 16 * 1024;
 const MAX_HEADER_COUNT: usize = 16;
-const IO_DEADLINE: Duration = Duration::from_secs(2);
+pub(crate) const IO_DEADLINE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayTransportError {
@@ -53,7 +53,7 @@ impl fmt::Display for RelayTransportError {
 
 impl std::error::Error for RelayTransportError {}
 
-fn io_error(e: io::Error) -> RelayTransportError {
+pub(crate) fn io_error(e: io::Error) -> RelayTransportError {
     if matches!(
         e.kind(),
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
@@ -64,7 +64,7 @@ fn io_error(e: io::Error) -> RelayTransportError {
     }
 }
 
-fn remaining(deadline: Instant) -> Result<Duration, RelayTransportError> {
+pub(crate) fn remaining(deadline: Instant) -> Result<Duration, RelayTransportError> {
     deadline
         .checked_duration_since(Instant::now())
         .filter(|duration| !duration.is_zero())
@@ -121,7 +121,7 @@ impl HttpRelayResponse {
         Ok(Self { status, body })
     }
 
-    fn bad_request() -> Self {
+    pub(crate) fn bad_request() -> Self {
         Self {
             status: RelayHttpStatus::BadRequest,
             body: br#"{"error":"invalid relay request"}"#.to_vec(),
@@ -136,7 +136,7 @@ impl HttpRelayResponse {
         }
     }
 
-    fn write(self, stream: &mut TcpStream) -> Result<(), RelayTransportError> {
+    pub(crate) fn write(self, stream: &mut impl BoundedStream) -> Result<(), RelayTransportError> {
         let header = format!(
             "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
             self.status.wire(),
@@ -144,19 +144,31 @@ impl HttpRelayResponse {
         );
         let deadline = Instant::now() + IO_DEADLINE;
         write_until(stream, header.as_bytes(), deadline)?;
-        write_until(stream, &self.body, deadline)
+        write_until(stream, &self.body, deadline)?;
+        stream.set_io_deadline(deadline)?;
+        stream.flush().map_err(io_error)
     }
 }
 
+/// The TLS wrapper applies the same absolute deadline to every underlying
+/// socket syscall, including internal rustls handshake/read/write work.
+pub(crate) trait BoundedStream: Read + Write {
+    fn set_io_deadline(&mut self, deadline: Instant) -> Result<(), RelayTransportError>;
+}
+impl BoundedStream for TcpStream {
+    fn set_io_deadline(&mut self, deadline: Instant) -> Result<(), RelayTransportError> {
+        let timeout = remaining(deadline)?;
+        self.set_read_timeout(Some(timeout)).map_err(io_error)?;
+        self.set_write_timeout(Some(timeout)).map_err(io_error)
+    }
+}
 fn write_until(
-    stream: &mut TcpStream,
+    stream: &mut impl BoundedStream,
     mut bytes: &[u8],
     deadline: Instant,
 ) -> Result<(), RelayTransportError> {
     while !bytes.is_empty() {
-        stream
-            .set_write_timeout(Some(remaining(deadline)?))
-            .map_err(io_error)?;
+        stream.set_io_deadline(deadline)?;
         match stream.write(bytes) {
             Ok(0) => return Err(RelayTransportError::Transport),
             Ok(n) => bytes = &bytes[n..],
@@ -168,14 +180,12 @@ fn write_until(
 }
 
 fn read_until(
-    stream: &mut TcpStream,
+    stream: &mut impl BoundedStream,
     mut bytes: &mut [u8],
     deadline: Instant,
 ) -> Result<(), RelayTransportError> {
     while !bytes.is_empty() {
-        stream
-            .set_read_timeout(Some(remaining(deadline)?))
-            .map_err(io_error)?;
+        stream.set_io_deadline(deadline)?;
         match stream.read(bytes) {
             Ok(0) => return Err(RelayTransportError::Transport),
             Ok(n) => bytes = &mut bytes[n..],
@@ -275,8 +285,8 @@ fn parse_headers(header: &[u8], local: SocketAddr, require_auth: bool) -> Option
     }
 }
 
-fn read_request(
-    stream: &mut TcpStream,
+pub(crate) fn read_request(
+    stream: &mut impl BoundedStream,
     local: SocketAddr,
     require_auth: bool,
 ) -> Option<HttpRelayRequest> {
@@ -311,6 +321,56 @@ pub enum ServeOutcome {
     Rejected,
 }
 
+#[cfg(feature = "provider-openai-host")]
+pub(crate) fn mock_response(
+    backend: &MockRelayBackend,
+    request: HttpRelayRequest,
+) -> (HttpRelayResponse, ServeOutcome) {
+    let Some(bearer) = request.bearer.as_ref() else {
+        return (HttpRelayResponse::mock_denied(), ServeOutcome::Rejected);
+    };
+    let Ok(typed) = RelayRequest::parse(request.body()) else {
+        return (HttpRelayResponse::bad_request(), ServeOutcome::Rejected);
+    };
+    let response = backend
+        .handle(bearer, typed)
+        .ok()
+        .and_then(|r| r.encode().ok())
+        .and_then(|body| HttpRelayResponse::new(RelayHttpStatus::Ok, body).ok());
+    match response {
+        Some(response) => (response, ServeOutcome::Handled),
+        None => (HttpRelayResponse::mock_denied(), ServeOutcome::Rejected),
+    }
+}
+
+pub(crate) fn accept_loopback(
+    listener: &TcpListener,
+    local: SocketAddr,
+) -> Result<Option<TcpStream>, RelayTransportError> {
+    let deadline = Instant::now() + IO_DEADLINE;
+    let (stream, peer) = loop {
+        remaining(deadline)?;
+        match listener.accept() {
+            Ok(pair) => break pair,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                thread::sleep(remaining(deadline)?.min(Duration::from_millis(5)));
+            }
+            Err(e) => return Err(io_error(e)),
+        }
+    };
+    stream.set_nonblocking(false).map_err(io_error)?;
+    if peer.ip() != std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
+        || stream.local_addr().map_err(io_error)? != local
+    {
+        return Ok(None);
+    }
+    Ok(Some(stream))
+}
 /// Local-only fixture. Binding is fixed and cannot be configured to a
 /// wildcard, DNS hostname, external address or a caller-selected port.
 pub struct LoopbackRelay {
@@ -347,23 +407,7 @@ impl LoopbackRelay {
         &self,
         backend: &MockRelayBackend,
     ) -> Result<ServeOutcome, RelayTransportError> {
-        self.serve_one(true, |request| {
-            let Some(bearer) = request.bearer.as_ref() else {
-                return (HttpRelayResponse::mock_denied(), ServeOutcome::Rejected);
-            };
-            let Ok(typed) = RelayRequest::parse(request.body()) else {
-                return (HttpRelayResponse::bad_request(), ServeOutcome::Rejected);
-            };
-            let response = backend
-                .handle(bearer, typed)
-                .ok()
-                .and_then(|r| r.encode().ok())
-                .and_then(|body| HttpRelayResponse::new(RelayHttpStatus::Ok, body).ok());
-            match response {
-                Some(response) => (response, ServeOutcome::Handled),
-                None => (HttpRelayResponse::mock_denied(), ServeOutcome::Rejected),
-            }
-        })
+        self.serve_one(true, |request| mock_response(backend, request))
     }
 
     fn serve_one(
@@ -371,29 +415,10 @@ impl LoopbackRelay {
         require_auth: bool,
         handler: impl FnOnce(HttpRelayRequest) -> (HttpRelayResponse, ServeOutcome),
     ) -> Result<ServeOutcome, RelayTransportError> {
-        let deadline = Instant::now() + IO_DEADLINE;
-        let (mut stream, peer) = loop {
-            remaining(deadline)?;
-            match self.listener.accept() {
-                Ok(pair) => break pair,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    thread::sleep(remaining(deadline)?.min(Duration::from_millis(5)));
-                }
-                Err(e) => return Err(io_error(e)),
-            }
-        };
-        stream.set_nonblocking(false).map_err(io_error)?;
         let local = self.local_addr()?;
-        if peer.ip() != std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
-            || stream.local_addr().map_err(io_error)? != local
-        {
+        let Some(mut stream) = accept_loopback(&self.listener, local)? else {
             return Ok(ServeOutcome::Rejected);
-        }
+        };
         let Some(request) = read_request(&mut stream, local, require_auth) else {
             // Static, non-sensitive rejection; if the client already closed,
             // no result can be delivered, but no handler was called.

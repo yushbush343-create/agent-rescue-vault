@@ -1,4 +1,4 @@
-//! Host-only TCP loopback relay transport fixture. No public listener, TLS,
+//! Host-only TCP loopback relay fixture, with optional explicit TLS. No public listener,
 //! deployment, live provider adapter, provider credentials or automatic retry. A caller
 //! explicitly services one accepted connection; each connection dispatches
 //! at most one bounded request. HTTP framing alone does not authenticate a caller.
@@ -11,3 +11,14 @@
 mod transport;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub use transport::*;
+
+#[cfg(all(
+    feature = "provider-openai-host",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+mod tls;
+#[cfg(all(
+    feature = "provider-openai-host",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub use tls::*;
