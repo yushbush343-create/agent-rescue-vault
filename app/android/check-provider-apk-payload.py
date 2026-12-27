@@ -39,6 +39,8 @@ HOST_MARKERS = (
     b"OperatorRunCancellation", b"OperatorRunSummary",
     b"operator_provisioning", b"OperatorProvisioningReview", b"ApprovedOperatorProvisioning",
     b"ProvisioningExportError", b"OperatorProvisioningSummary", b"exercise_operator_provisioning_fixture", b"demo-provisioning-tls",
+    b"private_deployment", b"PrivateDeploymentPlan", b"PrivateRelayNetwork",
+    b"PrivateOperatorRunReview", b"AuthorizedPrivateOperatorRun", b"review-private", b"private_preflight_cli",
     b"ProviderDispatchBridge", b"ProviderDispatchReview", b"PreparedProviderDispatch",
     b"ApprovedProviderDispatch", b"ProviderBudgetPolicy",
     b"Agent Rescue Loopback Test", b"Agent Rescue Test Root",
@@ -160,6 +162,11 @@ def check_apk(path, allow_client=False):
 
 def self_test():
     cases = [
+        (b"PrivateDeploymentPlan", True),
+        (b"private_deployment", True),
+        (b"PrivateRelayNetwork", True),
+        (b"PrivateOperatorRunReview", True),
+        (b"review-private", True),
         (b"dex\x00OpenAI profile disconnected\x00", False),
         (b"task-revision-metadata-only-status", False),
         (b"GitHub Basic authorization", False),

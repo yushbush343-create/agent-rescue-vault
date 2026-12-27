@@ -22,10 +22,10 @@ if [[ "$APK_RELAY_PAIR" == 1 ]]; then APK_PAYLOAD_ARGS=(--allow-relay-client); f
 : "${SIGNING_KEYSTORE:?Set SIGNING_KEYSTORE to a private keystore outside this repo}"
 : "${SIGNING_ALIAS:?Set SIGNING_ALIAS}"
 : "${APK_SIGN_PASSWORD:?Set APK_SIGN_PASSWORD in the environment without printing it}"
-: "${APK_VERSION_CODE:=35}"
-: "${APK_VERSION_NAME:=0.1.35}"
+: "${APK_VERSION_CODE:=36}"
+: "${APK_VERSION_NAME:=0.1.36}"
 if [[ "$APK_RELAY_PAIR" == 1 ]]; then
-    : "${APK_PACKAGE:=dev.agentrescue.mobile.qa35pair}"
+    : "${APK_PACKAGE:=dev.agentrescue.mobile.qa36pair}"
 else
     : "${APK_PACKAGE:=dev.agentrescue.mobile.preview}"
 fi
