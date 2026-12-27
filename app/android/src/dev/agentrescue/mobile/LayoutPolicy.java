@@ -25,6 +25,7 @@ final class LayoutPolicy {
     static boolean secureWindow(String title) {
         if(title==null)return false;
         switch(title){
+            case "Sync readiness": case "Memory": case "Git conflict snapshot":
             case "Select context notes": case "Review exact context": case "Local review approved":
             case "Context preparation history": case "Vault source path": case "Vault source selection":
             case "Review vault source": case "Review Git note request": case "Public Git note retrieval":
@@ -47,7 +48,16 @@ final class LayoutPolicy {
         }
     }
     static boolean canClearSecureWindow(boolean sameMountedRoot,boolean attached,boolean drawn,String title) {
-        return sameMountedRoot&&attached&&drawn&&!secureWindow(title);
+        return canClearSecureWindow(sameMountedRoot,attached,drawn,title,false);
+    }
+    static boolean canClearSecureWindow(boolean sameMountedRoot,boolean attached,boolean drawn,String title,
+            boolean protectedRoot) {
+        return sameMountedRoot&&attached&&drawn&&!protectedRoot&&!secureWindow(title);
+    }
+    static boolean requiresPrivateBody(int role){return role==6;}
+    static boolean canDeliverAuthenticatedStatus(boolean foreground,boolean alive,long owner,long session,
+            long request,long latestRequest){
+        return foreground&&alive&&owner!=0&&owner==session&&request>0&&request==latestRequest;
     }
     static boolean exactPrivateInput(String title) {
         return "Vault source path".equals(title)||"Import with path label".equals(title)||"Reconciliation label".equals(title)

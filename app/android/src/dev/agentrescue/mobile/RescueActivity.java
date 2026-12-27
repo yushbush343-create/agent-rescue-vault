@@ -429,6 +429,7 @@ public final class RescueActivity extends Activity {
     private SecureCredentialFields credentialFields;
     private LinearLayout credentialPanel;
     private long lastCredentialRequest;
+    private boolean authForeground;
     private static final int MAX_TREE_JSON_BYTES=512*1024;
     private final PublicTreeGate publicTree=new PublicTreeGate();
     private final PublicTreeGate publicNote=new PublicTreeGate();
@@ -673,7 +674,7 @@ public final class RescueActivity extends Activity {
     }
 
     private void mountCredentialFields(long owner,long requestId,CredentialWorkerPolicy.Review review){
-        if(!AuthGitBuildConfig.ENABLED||owner==0||session!=owner||isDestroyed()||requestId<=lastCredentialRequest)return;
+        if(!AuthGitBuildConfig.ENABLED||!authForeground||owner==0||session!=owner||isDestroyed()||requestId<=lastCredentialRequest)return;
         if(credentialReview!=null)cancelCredentialReview(credentialReview,0,false);
         // New reviewed requests can only supersede a cleared or idle previous
         // request. Even immediate failures are delivered asynchronously.
@@ -688,11 +689,7 @@ public final class RescueActivity extends Activity {
         credentialReview=review;
         try{
             // Defend even if a future renderer changes the secure screen title.
-            getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
-            root.setSaveFromParentEnabled(false);
-            root.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
-            if(Build.VERSION.SDK_INT>=29)
-                root.setImportantForContentCapture(View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS);
+            protectRoot();
             LinearLayout panel=vertical();
             credentialPanel=panel;
             panel.addView(label("One-time GitHub read · "+review.owner+"/"+review.repo,16,foreground,true));
@@ -751,7 +748,7 @@ public final class RescueActivity extends Activity {
     }
 
     private void submitCredentialFields(CredentialWorkerPolicy.Review review){
-        if(review!=credentialReview||credentialFields==null||session!=review.session||isDestroyed())return;
+        if(!authForeground||review!=credentialReview||credentialFields==null||session!=review.session||isDestroyed())return;
         SecureCredentialFields fields=credentialFields;
         credentialFields=null;
         CredentialWorkerPolicy.Task task=fields.submit(credentialWorker);
@@ -865,7 +862,7 @@ public final class RescueActivity extends Activity {
         }});
     }
     private void reportAuthenticatedStatus(long owner,long requestId,int status){
-        if(AuthGitBuildConfig.ENABLED&&owner!=0&&session==owner&&!isDestroyed()&&lastCredentialRequest==requestId)
+        if(AuthGitBuildConfig.ENABLED&&LayoutPolicy.canDeliverAuthenticatedStatus(authForeground,!isDestroyed(),owner,session,requestId,lastCredentialRequest))
             nativeAuthenticatedGitResult(owner,requestId,status==1?1:status==0?0:2);
     }
     private long session;
@@ -881,6 +878,8 @@ public final class RescueActivity extends Activity {
     }
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        // Task-switcher snapshots can also reveal workspace metadata.
+        if(Build.VERSION.SDK_INT>=33)setRecentsScreenshotEnabled(false);
         if(Build.VERSION.SDK_INT>=30)getWindow().setDecorFitsSystemWindows(false);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         if(state!=null){
@@ -907,6 +906,7 @@ public final class RescueActivity extends Activity {
     }
     @Override public void onResume() {
         super.onResume();
+        authForeground=true;
         if(session!=0){
             lifecycleRefresh=true;
             try{nativeResume(session);}finally{lifecycleRefresh=false;}
@@ -920,7 +920,7 @@ public final class RescueActivity extends Activity {
         animateNext=false;
     }
     private void resetMotion(View view){if(view!=null){view.animate().cancel();view.setAlpha(1);view.setTranslationY(0);}}
-    @Override public void onPause(){clearPrivateMetadataInput();clearAuthenticatedLifecycleState();resetMotion(content);resetMotion(feedbackTarget);super.onPause();}
+    @Override public void onPause(){authForeground=false;clearPrivateMetadataInput();clearAuthenticatedLifecycleState();resetMotion(content);resetMotion(feedbackTarget);super.onPause();}
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putBoolean("markdown_export_pending",markdownExport.busy());
@@ -934,6 +934,7 @@ public final class RescueActivity extends Activity {
         state.putInt("vault_next_request",vaultImport.nextRequest());
     }
     @Override public void onDestroy() {
+        authForeground=false;
         clearPrivateMetadataInput();
         discardAuthenticatedGit();
         markdownExport.destroy();
@@ -956,7 +957,8 @@ public final class RescueActivity extends Activity {
         return Math.round(val * getResources().getDisplayMetrics().density);
     }
     private int bg, border, onAccent, mutedPanel;
-    private LinearLayout root, nav, metricRow, toolbar, shell;
+    private SecureScreenRoot root;
+    private LinearLayout nav, metricRow, toolbar, shell;
     private ScrollView scroll;
     private final ArrayList<Button> navItems=new ArrayList<>();
     private String pendingTitle="", displayedTitle="", pendingKey="", displayedKey="";
@@ -1037,13 +1039,8 @@ public final class RescueActivity extends Activity {
         onAccent=dark?0xff152725:0xffffffff;
         getWindow().setStatusBarColor(Build.VERSION.SDK_INT>=30?Color.TRANSPARENT:bg);getWindow().setNavigationBarColor(Build.VERSION.SDK_INT>=30?Color.TRANSPARENT:bg);
         getWindow().getDecorView().setSystemUiVisibility(dark?0:View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
-        root=vertical();root.setBackgroundColor(bg);
-        if(secure){
-            root.setSaveFromParentEnabled(false);
-            root.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
-            if(Build.VERSION.SDK_INT>=29)
-                root.setImportantForContentCapture(View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS);
-        }
+        root=new SecureScreenRoot(this);root.setBackgroundColor(bg);
+        if(secure)protectRoot();
         // API 30+: explicit edge-to-edge, with a single inset owner, including IME.
         if(Build.VERSION.SDK_INT>=30)root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener(){
             @Override public WindowInsets onApplyWindowInsets(View view, WindowInsets insets){
@@ -1118,7 +1115,7 @@ public final class RescueActivity extends Activity {
             if(ime!=null)ime.hideSoftInputFromWindow(getCurrentFocus().getWindowToken(),0);
         }
         setContentView(root);root.requestApplyInsets();
-        if(!LayoutPolicy.secureWindow(pendingTitle)&&credentialReview==null)clearSecureAfterDraw(root);
+        if(!root.isProtected()&&!LayoutPolicy.secureWindow(pendingTitle)&&credentialReview==null)clearSecureAfterDraw(root);
         retainedInputDraft=null;
         if(restoreInputFocus&&input!=null){
             input.requestFocus();
@@ -1157,7 +1154,11 @@ public final class RescueActivity extends Activity {
             target.animate().translationY(0).alpha(1).setDuration(plan.durationMs).setInterpolator(SETTLE).start();
         }
     }
-    private void clearSecureAfterDraw(final View mountedRoot){
+    private void protectRoot(){
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        root.protect();
+    }
+    private void clearSecureAfterDraw(final SecureScreenRoot mountedRoot){
         if((getWindow().getAttributes().flags&WindowManager.LayoutParams.FLAG_SECURE)==0)return;
         // Wait for the replacement view's draw and the following frame rather
         // than exposing a previously submitted private frame during navigation.
@@ -1170,7 +1171,7 @@ public final class RescueActivity extends Activity {
                 mountedRoot.postOnAnimation(new Runnable(){@Override public void run(){
                     android.view.ViewTreeObserver observer=mountedRoot.getViewTreeObserver();
                     if(observer.isAlive())observer.removeOnDrawListener(listener);
-                    if(credentialReview==null&&LayoutPolicy.canClearSecureWindow(root==mountedRoot,mountedRoot.isAttachedToWindow(),true,pendingTitle))
+                    if(credentialReview==null&&LayoutPolicy.canClearSecureWindow(root==mountedRoot,mountedRoot.isAttachedToWindow(),true,pendingTitle,mountedRoot.isProtected()))
                         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
                 }});
             }
@@ -1186,7 +1187,9 @@ public final class RescueActivity extends Activity {
             content.addView(error,new LinearLayout.LayoutParams(-1,-2));space(content,8);
             return;
         }
-        if(role==6){
+        if(LayoutPolicy.requiresPrivateBody(role)){
+            // Fail closed even if the native renderer introduces a new title.
+            protectRoot();
             TextView exact=label(value,15,foreground,false);
             exact.setTypeface(Typeface.MONOSPACE);
             exact.setTextDirection(View.TEXT_DIRECTION_LTR);
@@ -1309,12 +1312,13 @@ public final class RescueActivity extends Activity {
             }
         }});
         boolean exactPrivate=LayoutPolicy.exactPrivateInput(pendingTitle);
-        if(exactPrivate)configurePrivateMetadataInput(input);
+        boolean privateInput=exactPrivate||root.isProtected();
+        if(privateInput)configurePrivateMetadataInput(input);
         input.setInputType(numeric?InputType.TYPE_CLASS_NUMBER:InputType.TYPE_CLASS_TEXT
-                |(exactPrivate?InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                |(privateInput?InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
                 :"GitHub owner/repository".equals(title)?InputType.TYPE_TEXT_VARIATION_URI:InputType.TYPE_TEXT_FLAG_CAP_SENTENCES));
         input.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE
-                |(exactPrivate?(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING|EditorInfo.IME_FLAG_NO_EXTRACT_UI):0));
+                |(privateInput?(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING|EditorInfo.IME_FLAG_NO_EXTRACT_UI):0));
         input.setTextColor(foreground);input.setHintTextColor(secondary);input.setBackground(interactive(panel,border,6));
         input.setTextSize(17);input.setText(exactPrivate&&retainedInputDraft!=null?retainedInputDraft:value);
         retainedInputDraft=null;input.setHint(numeric&&!privateDraft?"0–100":title);
@@ -1327,10 +1331,11 @@ public final class RescueActivity extends Activity {
         TextView field=label(title,15,foreground,true);space(content,12);content.addView(field);space(content,8);
         input=new EditText(this);input.setId(View.generateViewId());field.setLabelFor(input.getId());
         boolean privateDraft=LayoutPolicy.privateDraftInput(pendingTitle);
-        if(privateDraft)configurePrivateMetadataInput(input);
+        boolean privateInput=privateDraft||root.isProtected();
+        if(privateInput)configurePrivateMetadataInput(input);
         input.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE
-                |(privateDraft?InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS:InputType.TYPE_TEXT_FLAG_CAP_SENTENCES));
-        if(privateDraft)input.setImeOptions(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING|EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+                |(privateInput?InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS:InputType.TYPE_TEXT_FLAG_CAP_SENTENCES));
+        if(privateInput)input.setImeOptions(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING|EditorInfo.IME_FLAG_NO_EXTRACT_UI);
         input.setSingleLine(false);input.setMinLines(4);input.setMaxLines(8);input.setGravity(Gravity.TOP|Gravity.START);
         if(privateDraft){
             input.setHorizontallyScrolling(false);

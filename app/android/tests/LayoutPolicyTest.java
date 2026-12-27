@@ -42,7 +42,7 @@ public class LayoutPolicyTest {
                 "Review authenticated access","Authenticated Git credential entry","Authenticated Git read",
                 "Review credentialed Git target","Review one-time Git read","One-time Git credential entry","Credentialed Git refs result",
                 "Credentialed Git tree result","Replacement commit details","Review offline replacement",
-                "Local replacement planned","Sync attempt journal","Review cancel planned attempt","Credentialed Git note review","Credentialed Git note reviewed"};
+                "Local replacement planned","Sync attempt journal","Review cancel planned attempt","Credentialed Git note review","Credentialed Git note reviewed","Sync readiness","Memory","Git conflict snapshot"};
         for(String title:privateScreens){
             if(!LayoutPolicy.secureWindow(title))throw new AssertionError("private screen unprotected: "+title);
             checked++;
@@ -57,6 +57,21 @@ public class LayoutPolicyTest {
                 ||LayoutPolicy.canClearSecureWindow(true,true,false,"Overview")
                 ||LayoutPolicy.canClearSecureWindow(true,true,true,"Read note"))
             throw new AssertionError("private frame clearing guard");
+        checked++;
+        // Even a renamed/unclassified screen with literal private body or a
+        // credential widget must latch protection; a delayed old draw cannot clear it.
+        if(!LayoutPolicy.requiresPrivateBody(6)||LayoutPolicy.requiresPrivateBody(1)
+                ||LayoutPolicy.canClearSecureWindow(true,true,true,"Overview",true)
+                ||!LayoutPolicy.canClearSecureWindow(true,true,true,"Overview",false))
+            throw new AssertionError("private body latch");
+        checked++;
+        if(!LayoutPolicy.canDeliverAuthenticatedStatus(true,true,7,7,10,10)
+                ||LayoutPolicy.canDeliverAuthenticatedStatus(false,true,7,7,10,10)
+                ||LayoutPolicy.canDeliverAuthenticatedStatus(true,false,7,7,10,10)
+                ||LayoutPolicy.canDeliverAuthenticatedStatus(true,true,7,8,10,10)
+                ||LayoutPolicy.canDeliverAuthenticatedStatus(true,true,7,7,10,11)
+                ||LayoutPolicy.canDeliverAuthenticatedStatus(true,true,0,0,10,10))
+            throw new AssertionError("foreground exact auth callback");
         checked++;
         if(!LayoutPolicy.exactPrivateInput("Vault source path")||!LayoutPolicy.exactPrivateInput("Import with path label")
                 ||!LayoutPolicy.exactPrivateInput("Reconciliation label")||LayoutPolicy.exactPrivateInput("New task")||LayoutPolicy.exactPrivateInput(null))

@@ -166,3 +166,52 @@ needed for host tests and no write or push is authorized.
    synchronization, commit or remote write. Leave/reopen and confirm
    transient private note content never restores automatically. Record
    actual behavior and failures; SDK compile/JVM checks are not this test.
+
+## QA29 wave 1: screen capture and lifecycle regression
+
+A host policy test reproduced a missing privacy classification: Sync readiness
+displays a saved association's repository, branch and commit, but QA28 did
+not classify that screen as secure. Memory (local history) and Git conflict
+snapshot (selected local metadata) are also private. This change classifies
+all three and latches a mounted root as private whenever any role-6 exact
+body or dedicated credential widget is presented, so a changed screen title
+alone cannot lower its protection. A new root may remove FLAG_SECURE only
+after its own replacement frame and only if it has never been marked private.
+The private root excludes child hierarchy data from assist/autofill structure
+dispatch (including requests for unimportant autofill views), excludes
+content capture, and skips saved/restored view state. Secure screen inputs
+disable IME learning, extraction and suggestions; credential fields still use
+their dedicated masked route. Recents screenshots are turned off starting
+with API 33. Authentication status callbacks and entry submissions require
+a live foreground session and exact current request, in addition to the
+existing cancel/ownership gate.
+
+This is defense-in-depth, not full protection from privileged OS access,
+malicious keyboards, rooted devices, debugging, or user-authorized
+accessibility services. Inert Markdown remains readable by TalkBack; no
+accessibility tree suppression was introduced. No new import, export,
+storage, credential retention, or Git operation is authorized here.
+
+Physical acceptance (pending):
+- On Android 13 and any supported older test device, inspect Sync readiness
+  with a dummy saved association. Attempt screenshot, Recents/task switch,
+  screen sharing, and system assist/autofill on private note review, existing
+  Imported notes, Memory, Git conflict snapshot, and subsequent safe
+  navigation. Private body and source labels should not appear in capture,
+  assist hierarchy or autofill. On API 33+ Recents should show no activity
+  screenshot, even on nonprivate routes.
+- Enter dummy text in credential fields, private search metadata and any
+  future persisted private copy review. Rotate, background and return before
+  submit; verify no restored masked credentials, no inadvertent retry, no
+  latest-result replacement by an old callback, and no native result
+  rendered while backgrounded. Check navigation and paging at 200% font
+  and TalkBack; a private root must remain fully accessible to the user.
+- Confirm old ordinary input state is not restored into a private screen
+  and no exported/logged content occurs. The host JVM/SDK check verifies
+  policy and the actual Java bridge's method signatures, not these device
+  services.
+
+Android API references:
+- [Activity.setRecentsScreenshotEnabled](https://developer.android.com/reference/android/app/Activity#setRecentsScreenshotEnabled(boolean))
+- [View.dispatchProvideAutofillStructure](https://developer.android.com/reference/android/view/View#dispatchProvideAutofillStructure(android.view.ViewStructure,int))
+- [ViewGroup.dispatchProvideStructure](https://developer.android.com/reference/android/view/ViewGroup#dispatchProvideStructure(android.view.ViewStructure))
