@@ -148,26 +148,6 @@ mod platform {
         }
     }
 
-    #[cfg(test)]
-    mod permission_tests {
-        use super::root_permissions_ok;
-
-        #[test]
-        fn only_exact_android_owned_uid_group_allows_platform_0771() {
-            const APP: u32 = 10123;
-            assert!(root_permissions_ok(0o040700, APP, APP, APP, APP, false));
-            assert!(!root_permissions_ok(0o040771, APP, APP, APP, APP, false));
-            assert!(root_permissions_ok(0o040771, APP, APP, APP, APP, true));
-            for mode in [0o040770, 0o040777, 0o040773, 0o042771, 0o040772] {
-                assert!(!root_permissions_ok(mode, APP, APP, APP, APP, true));
-            }
-            assert!(!root_permissions_ok(0o040771, APP, APP + 1, APP, APP, true));
-            assert!(!root_permissions_ok(0o040771, APP, APP, APP, APP + 1, true));
-            assert!(!root_permissions_ok(0o040771, APP + 1, APP, APP, APP, true));
-            assert!(!root_permissions_ok(0o040700, APP + 1, APP, APP, APP, true));
-        }
-    }
-
     /// Process-owned authority. No Clone, serialization, alternate child
     /// name, or arbitrary destination-path constructor.
     pub struct PrivateCheckoutRoot {
@@ -258,6 +238,26 @@ mod platform {
                 return Err(invalid("private checkout parent replaced"));
             }
             Ok((path, self.child.try_clone()?))
+        }
+    }
+
+    #[cfg(test)]
+    mod permission_tests {
+        use super::root_permissions_ok;
+
+        #[test]
+        fn only_exact_android_owned_uid_group_allows_platform_0771() {
+            const APP: u32 = 10123;
+            assert!(root_permissions_ok(0o040700, APP, APP, APP, APP, false));
+            assert!(!root_permissions_ok(0o040771, APP, APP, APP, APP, false));
+            assert!(root_permissions_ok(0o040771, APP, APP, APP, APP, true));
+            for mode in [0o040770, 0o040777, 0o040773, 0o042771, 0o040772] {
+                assert!(!root_permissions_ok(mode, APP, APP, APP, APP, true));
+            }
+            assert!(!root_permissions_ok(0o040771, APP, APP + 1, APP, APP, true));
+            assert!(!root_permissions_ok(0o040771, APP, APP, APP, APP + 1, true));
+            assert!(!root_permissions_ok(0o040771, APP + 1, APP, APP, APP, true));
+            assert!(!root_permissions_ok(0o040700, APP + 1, APP, APP, APP, true));
         }
     }
 }
