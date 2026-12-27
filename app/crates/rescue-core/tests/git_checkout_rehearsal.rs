@@ -463,3 +463,73 @@ fn real_git_subset_readback_rejects_continuously_unexpected_namespace_during_chu
     fs::remove_file(first).unwrap();
     assert!(expected.verify_published(&parent, &digest).is_ok());
 }
+
+#[test]
+fn native_checkout_review_reads_exact_immutable_selected_body_in_manifest_order() {
+    let root = tempdir().unwrap();
+    let parent = private_parent(root.path());
+    let (repo, snap) = fixture(root.path());
+    let selection = [
+        selected(&snap, "Docs/Umñ.md"),
+        selected(&snap, "Docs/Note.md"),
+    ];
+    let plan =
+        prepare_private_checkout(&snap, snap.source().commit_id(), "review-only", &selection)
+            .unwrap();
+    let digest_before = plan.digest().to_owned();
+    assert_eq!(plan.manifest().owner(), "fixture-owner");
+    assert_eq!(plan.manifest().repo(), "fixture-repo");
+    assert_eq!(plan.manifest().branch(), "main");
+    assert_eq!(plan.manifest().entries()[0].path(), "Docs/Note.md");
+    assert_eq!(plan.manifest().entries()[1].path(), "Docs/Umñ.md");
+    assert_eq!(
+        plan.review_note_body(0).unwrap().as_bytes(),
+        b"exact nested note\r\n"
+    );
+    assert_eq!(plan.review_note_body(1).unwrap(), "UTF-8 private note\n");
+    assert!(plan.review_note_body(2).is_none());
+    assert!(plan.review_note_body(usize::MAX).is_none());
+    let index_before = fs::read(repo.join(".git/index")).unwrap();
+    // The reviewed plan must never read the live source checkout. Even after
+    // it changes, the exact original decoded snapshot remains the review.
+    fs::write(repo.join("Docs/Note.md"), b"changed live source only").unwrap();
+    assert_eq!(
+        plan.review_note_body(0).unwrap().as_bytes(),
+        b"exact nested note\r\n"
+    );
+    assert_eq!(plan.digest(), digest_before);
+    assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index_before);
+    assert!(plan.confirm("not-approved").is_err());
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+}
+
+#[test]
+fn native_review_preserves_unicode_bom_combining_marks_tabs_and_no_final_newline() {
+    let root = tempdir().unwrap();
+    let parent = private_parent(root.path());
+    let (repo, _) = fixture(root.path());
+    let exact = "\u{feff}Cafe\u{301} 🧪\tline\r\nlast";
+    fs::write(repo.join("Docs/Note.md"), exact.as_bytes()).unwrap();
+    git(&repo, &["add", "Docs/Note.md"], b"");
+    git(
+        &repo,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "unicode"],
+        b"",
+    );
+    let snap = snapshot(&repo);
+    let selection = [selected(&snap, "Docs/Note.md")];
+    let plan = prepare_private_checkout(
+        &snap,
+        snap.source().commit_id(),
+        "unicode-review",
+        &selection,
+    )
+    .unwrap();
+    assert_eq!(
+        plan.review_note_body(0).unwrap().as_bytes(),
+        exact.as_bytes()
+    );
+    assert_eq!(plan.manifest().entries()[0].byte_count(), exact.len());
+    assert!(!plan.review_note_body(0).unwrap().ends_with('\n'));
+    assert!(!parent.join("unicode-review").exists());
+}

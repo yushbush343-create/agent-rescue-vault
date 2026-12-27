@@ -28,10 +28,14 @@ native integration and its real-device acceptance.
 3. **Review copy.** Show exact historical source and selected note labels
    only inside the protected screen. To authorize content copying, let the
    user inspect each selected exact note in bounded inert/plain-text pages
-   (as in existing private note reviews). The current plan API exposes only
-   metadata, so this requires a future narrow core review-page accessor that
-   uses the same retained plan bytes, never an unrelated network fetch or
-   mutable disk note. Escape directional/control characters; preserve raw
+   (as in existing private note reviews). The independent Rust API now
+   provides `PrivateCheckoutPlan::review_note_body(index)` for an exact
+   immutable selected UTF-8 body in manifest order and source label getters
+   (`CheckoutManifest::owner/repo/branch`). Out-of-range returns none; no
+   filesystem access, network call or approval is triggered. The native
+   integration still must implement bounded inert paging and protected
+   presentation; never substitute an unrelated network fetch or mutable disk
+   note. Escape directional/control characters; preserve raw
    UTF-8 bytes for digest/materialization. Require the user to visit all pages
    and explicitly confirm. Show a private generated destination leaf ID,
    selected note count, and bytes; source metadata/digest and page visits

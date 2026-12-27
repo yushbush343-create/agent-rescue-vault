@@ -64,6 +64,16 @@ impl CheckoutManifest {
     pub fn origin(&self) -> GitNoteOrigin {
         self.origin
     }
+    /// Historical labels, not authenticated account or live ref evidence.
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+    pub fn repo(&self) -> &str {
+        &self.repo
+    }
+    pub fn branch(&self) -> &str {
+        &self.branch
+    }
     pub fn commit_id(&self) -> &str {
         &self.commit_id
     }
@@ -215,6 +225,14 @@ impl PrivateCheckoutPlan {
     }
     pub fn digest(&self) -> &str {
         &self.digest
+    }
+    /// Borrow the exact immutable UTF-8 bytes selected in the same sorted
+    /// order as `manifest().entries()`. This is private untrusted content:
+    /// native review callers must display it inertly with protective page
+    /// handling, never interpret it as markup, commands or external links.
+    /// No fetch, filesystem read, mutation or approval occurs.
+    pub fn review_note_body(&self, index: usize) -> Option<&str> {
+        std::str::from_utf8(self.bodies.get(index)?).ok()
     }
     /// Compare a published subset against the retained reviewed plan without
     /// creating a lock, writing, following aliases, or reading unplanned files.
