@@ -680,3 +680,26 @@ production operator/identity and mobile provisioning, phone/runtime
 acceptance, provider credentials/paid request/real handoff and actual
 Git sync remain open. No live provider calls, charges or real credentials.
 See [QA34 local operator and pairing](app/docs/QA34-LOCAL-OPERATOR-PAIRING.md).
+
+## QA35 — Native Android pairing-only preview (12 assignments, 2 waves)
+
+Native opt-in APK now includes explicit bounded SAF public enrollment
+metadata selection, independent verified fingerprint, separate masked
+one-time code, dedicated exact owner/request byte-array JNI, final
+review/consent and separate catalog review. The actual production
+controller was exercised against a local operator TLS server on host.
+Operator exports metadata through descriptor-bound private no-clobber
+file review; code transfer remains intentionally separate and ephemeral.
+Fixed credential-echo, lifecycle/stale callback, secure-view and generic
+JNI input regressions, plus operator destination/denied TLS close
+handling. Pairing-only APK separate from normal and Git-auth packages.
+
+791 Rust all-feature tests plus one explicit fresh certificate smoke,
+693 default host workspace, 1,278 Android JVM cases; strict host/ARM64
+Clippy and three signed APKs verified. Final signed pairing APK accepted
+only in the pairing payload policy. No actual device installation or
+reachable production backend has been tested or configured. The user
+must choose/authorize the server and trust identity before physical
+pairing, and separately authorize actual provider credential/billing
+acceptance. Real provider execution/handoff and Git sync remain open.
+See [QA35 Native pairing preview](app/docs/QA35-NATIVE-PAIRING-PREVIEW.md).

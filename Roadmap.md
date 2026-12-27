@@ -104,6 +104,8 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [x] QA34 one-time scoped catalog enrollment, exact independent endpoint/project review, real local TLS pairing, server-side revoke/expiry/replay protection, private metadata journal (host software)
 - [x] QA34 bounded consuming local operator lifecycle and explicit private code transfer, conservative TTL and busy-lock regressions (host fixture, no public listener)
 - [x] QA34 optional Android typed pairing/catalog controller against actual local operator server and secure transient Java view policy (host/ARM64 compile; default APK unprovisioned)
+- [x] QA35 explicit opt-in native Android public enrollment import, independently verified fingerprint, dedicated masked code byte-array JNI, exact review and separate catalog consent (host/software/ARM64 packaging; physical device pending)
+- [x] QA35 operator private no-clobber metadata export and actual staged local TLS provisioning with lifecycle/replay/expiry/credential-echo and artifact gates (no user service deployed)
 - [ ] User-authorized server backend deployment and identity, secure server-side credentials, actual provider catalog/text request acceptance, real agent health/usage and scoped execution/handoff
 - [ ] Physical Android profile/readiness/secure UI verification; authenticated relay session and explicit context-delivery authorization
 - [ ] Authorized fallback policy respecting account restrictions and rate limits, never quota circumvention

@@ -691,3 +691,58 @@ Signed non-debug ARM64 package `dev.agentrescue.mobile.qa34`, versionCode
   `e1f76177e61afc5f25fc8fd006f795a337442a6c0f4fb6a725fd8ee7e4a5fe18`.
 - APK v2/v3, CRC, ELF/ZIP 16KiB, exact payload, package/launcher and
   non-debug badging verified. New package preserves prior QA versions.
+
+## QA35 — two six-specialist waves (12 assignments)
+
+QA34 public main `ea894cc` fetched and matched. Integrated test counts:
+
+| Wave | All-feature Rust passes | Default host workspace passes |
+| --- | ---: | ---: |
+| Baseline | 768 | 673 previously verified |
+| 1 | 782 | 686 |
+| 2 | 791 | 693 |
+
+Zero failures in both final suites. One optional host OpenSSL fresh
+certificate smoke was explicitly executed separately: 1/1 passed. The
+host default suite includes a non-Android-only operator dev test dependency,
+not installed backend authority. Strict host all-target Clippy both
+configurations, formatting/diff, and strict ARM64 Clippy all three
+packaged configurations passed. The final rebuilt and stripped native
+libraries exactly match all three packaged native payloads.
+
+Android API35 Java policies: **1,278 JVM cases** across 12 harnesses,
+including 406 layout and 118 enrollment cases; authenticated-Git
+credential/checkout 142+102 repeated in its variant, pairing enrollment
+118 repeated in its variant. Auth build 24, checkout source 30, provider
+host build 105, provider Android source 89, payload 592, relay source 161.
+Actual all-member signed APK scans passed default/auth and pairing-only
+respectively; final signed pairing APK was refused by the default
+scanner as intended. Exact dedicated JNI exports, independent build
+flags, locked target feature trees, DEX/native bytes and host/server,
+provider credentials and known test fixture exclusions verified.
+
+Real loopback TLS diagnostic: exported 970 bytes of public enrollment
+metadata, one actual pairing response, one mock read-only catalog
+response, eight rejected local staged reviews, spent-code replay denied,
+server revocation audited, temporary fixture removed. Native controller
+uses production staged import/fingerprint/code APIs in the host
+OperatorTlsRelay fixture, not a test-only shortcut. Reproduced and fixed
+same-screen stale identity, generic JNI premature text decoding,
+missing secure screen titles, encoded CA hex credential echo, rejected
+TLS close handling, and reviewed destination replacement. Physical
+picker/IME/runtime, reachable production backend and actual provider
+account or paid calls remain unverified. No real credentials or requests.
+
+Signed non-debug ARM64 versionCode 35/versionName 0.1.35:
+- Default (`dev.agentrescue.mobile.qa35`): 6,115,925 bytes,
+  SHA256 `53e5b13f0f293bc1ce4d2106c7a9d5f1c98b3207c02f7de5e0bd5ba4876194a9`.
+- Auth-read (same package, Git auth only): 6,214,229 bytes,
+  SHA256 `6f415c80bc27e1b2a281a161ad949386322f5562a7e8122415eebf0d221f3ae8`.
+- Pairing-only (`dev.agentrescue.mobile.qa35pair`): 6,308,437 bytes,
+  SHA256 `373809f15712b0210e525b149b285d402427da60aa94c57cb721e9118e8d351e`.
+- Signing certificate SHA256
+  `d6b5592017536aa766446dbf78c1d8b7e7a5ad785b17057b28176c5d905a6ef3`.
+- v2/v3 signing, CRC, ZIP/ELF 16KiB alignment, exact packaged payloads,
+  package/launcher/non-debug badging verified. Distinct new packages
+  preserve prior QA installations. Pairing and Git authentication opt-in
+  cannot be combined in a packaged preview.
