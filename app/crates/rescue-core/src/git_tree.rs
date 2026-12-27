@@ -3,6 +3,7 @@
 //! signature verification, or authorization to import arbitrary remote content.
 use crate::{
     git_fetch::{DecodedPack, PackObjectKind},
+    git_remote::is_credential_shaped_git_label,
     memory_library::{MAX_NOTE_BYTES, validate_source_path},
 };
 use std::{collections::HashSet, io};
@@ -67,7 +68,7 @@ impl VerifiedTreeSnapshot {
         &self.markdown
     }
     /// Number of .md paths that cannot become bounded, valid private copies
-    /// under existing local label and body constraints (e.g. hidden labels).
+    /// under existing local label and body constraints (e.g. hidden or credential-like labels).
     pub fn skipped_markdown_count(&self) -> usize {
         self.skipped_markdown_count
     }
@@ -243,6 +244,7 @@ fn sort_key(name: &[u8], tree: bool) -> Vec<u8> {
 fn note_candidate(path: &str, body: &[u8]) -> bool {
     body.len() <= MAX_NOTE_BYTES
         && validate_source_path(path).is_ok()
+        && !is_credential_shaped_git_label(path)
         && std::str::from_utf8(body).is_ok_and(|text| {
             !text.trim_start_matches('\u{feff}').trim().is_empty()
                 && !text

@@ -218,3 +218,30 @@ git rev-parse HEAD:Note.md >"$fixture/auth-note-basic-echo-blob.txt"
 (printf '001e# service=git-upload-pack\n0000'; git upload-pack --stateless-rpc --advertise-refs .) >"$fixture/auth-note-basic-echo-ad.bin"
 printf '003awant %s shallow\n000ddeepen 1\n00000009done\n' "$oid" | git upload-pack --stateless-rpc . >"$fixture/auth-note-basic-echo-response.bin"
 ```
+
+## Public snapshot path eligibility fixture (QA29 Wave 3)
+
+An entirely synthetic local Git repo has one valid shared blob at five
+different paths. Two are ordinary Markdown candidates, three are ineligible:
+hidden and known GitHub credential-shaped basename/directory. The latter
+labels are examples only, not real secrets. Regenerate in an empty scratch
+Git directory with output captures outside it:
+```sh
+git init -q --object-format=sha1 --initial-branch=main
+git config user.name Fixture
+git config user.email fixture@example.invalid
+git config commit.gpgsign false
+mkdir Docs GITHUB_PAT_fixture_only
+printf 'same synthetic note\n' >Note.md
+cp Note.md Docs/Alias.md
+cp Note.md .Hidden.md
+cp Note.md ghp_fixture_only.md
+cp Note.md GITHUB_PAT_fixture_only/Note.md
+git add --all
+GIT_AUTHOR_DATE=2020-01-01T00:00:00Z GIT_COMMITTER_DATE=2020-01-01T00:00:00Z git commit -qm 'synthetic path labels'
+# Set fixture to the absolute output directory outside this scratch repo.
+oid=$(git rev-parse HEAD)
+printf '%s\n' "$oid" >"$fixture/public-path-eligibility-oid.txt"
+(printf '001e# service=git-upload-pack\n0000'; git upload-pack --stateless-rpc --advertise-refs .) >"$fixture/public-path-eligibility-ad.bin"
+printf '003awant %s shallow\n000ddeepen 1\n00000009done\n' "$oid" | git upload-pack --stateless-rpc . >"$fixture/public-path-eligibility-response.bin"
+```

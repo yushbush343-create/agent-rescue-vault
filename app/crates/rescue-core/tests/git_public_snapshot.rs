@@ -123,3 +123,70 @@ fn malformed_public_note_selection_is_rejected_without_network() {
     let result = fetch_public_git_note(OWNER, REPO, BRANCH, oid(), "Note.md", "not-a-blob");
     assert!(matches!(result, Err(error) if error.to_string().contains("blob")));
 }
+
+#[test]
+fn exact_public_snapshot_checkout_candidates_omit_credential_like_and_hidden_paths() {
+    let ad = include_bytes!("fixtures/upload-pack/public-path-eligibility-ad.bin");
+    let response = include_bytes!("fixtures/upload-pack/public-path-eligibility-response.bin");
+    let oid = include_str!("fixtures/upload-pack/public-path-eligibility-oid.txt").trim();
+    let snapshot = || {
+        let request = prepare_shallow_branch_fetch(ad, BRANCH).unwrap();
+        let pack = decode_fetch_pack(
+            &request,
+            &verify_fetch_envelope(&request, response).unwrap(),
+        )
+        .unwrap();
+        VerifiedPublicGitSnapshot::from_local_snapshot(pack, OWNER, REPO, BRANCH, oid).unwrap()
+    };
+    let tree = snapshot();
+    let eligible = tree.snapshot().markdown();
+    assert_eq!(
+        eligible.iter().map(|note| note.path()).collect::<Vec<_>>(),
+        ["Docs/Alias.md", "Note.md"]
+    );
+    assert_eq!(tree.snapshot().skipped_markdown_count(), 3);
+    let blob = eligible[0].object_id().to_owned();
+    assert_eq!(eligible[1].object_id(), blob);
+    for path in [
+        ".Hidden.md",
+        "ghp_fixture_only.md",
+        "GITHUB_PAT_fixture_only/Note.md",
+        "note.md",
+        "Missing.md",
+    ] {
+        assert!(snapshot().select_note(path, &blob).is_err());
+    }
+    let a = snapshot().select_note("Docs/Alias.md", &blob).unwrap();
+    let b = snapshot().select_note("Note.md", &blob).unwrap();
+    assert_eq!(a.review().body(), b.review().body());
+    assert_ne!(a.review().digest(), b.review().digest());
+    assert!(a.confirm(b.review().digest()).is_err());
+}
+
+#[test]
+fn credential_shaped_anonymous_endpoint_rejected_without_network() {
+    use rescue_core::git_remote::public_github_endpoint;
+    for label in ["ghp_fixture_only", "GITHUB_PAT_fixture_only"] {
+        assert!(public_github_endpoint(label, REPO).is_err());
+        assert!(public_github_endpoint(OWNER, label).is_err());
+    }
+    assert!(public_github_endpoint("normal-owner", "normal_repo.1").is_ok());
+}
+
+#[cfg(feature = "remote-https")]
+#[test]
+fn credential_like_selected_note_path_and_branch_are_rejected_by_preflight() {
+    use rescue_core::git_fetch_transport::prepare_public_fetch_request;
+    use rescue_core::git_public_snapshot::fetch_public_git_note;
+    use rescue_core::git_remote::RemoteRefs;
+    // This exact known-ineligible path is rejected before any transport.
+    let result = fetch_public_git_note(OWNER, REPO, BRANCH, oid(), "ghp_fixture_only.md", BLOB);
+    assert!(matches!(result, Err(error) if error.to_string().contains("credential-like")));
+    let branch = "topic/github_pat_fixture_only";
+    let refs = RemoteRefs {
+        head: None,
+        default_branch: None,
+        branches: [(branch.into(), oid().into())].into(),
+    };
+    assert!(prepare_public_fetch_request(OWNER, REPO, &refs, branch, oid()).is_err());
+}

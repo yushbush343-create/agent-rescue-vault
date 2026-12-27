@@ -8,7 +8,8 @@ use crate::{
         prepare_branch_fetch, prepare_shallow_branch_fetch, verify_fetch_envelope,
     },
     git_remote::{
-        RemoteRefs, fetch_public_advertisement, parse_advertisement, public_github_endpoint,
+        RemoteRefs, fetch_public_advertisement, is_credential_shaped_git_label,
+        parse_advertisement, public_github_endpoint,
     },
 };
 use std::io;
@@ -34,6 +35,12 @@ pub fn prepare_public_fetch_request(
     branch: &str,
     reviewed_oid: &str,
 ) -> io::Result<PublicFetchRequest> {
+    if is_credential_shaped_git_label(branch) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "credential-like Git branch label",
+        ));
+    }
     let request = prepare_branch_fetch(refs, branch)?;
     bind_public_fetch_request(owner, repo, request, reviewed_oid)
 }
@@ -47,6 +54,12 @@ pub fn prepare_public_shallow_fetch_request(
     branch: &str,
     reviewed_oid: &str,
 ) -> io::Result<PublicFetchRequest> {
+    if is_credential_shaped_git_label(branch) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "credential-like Git branch label",
+        ));
+    }
     let request = prepare_shallow_branch_fetch(advertisement, branch)?;
     bind_public_fetch_request(owner, repo, request, reviewed_oid)
 }
@@ -119,7 +132,8 @@ fn fetch_public_pack_mode(
 ) -> Result<PublicFetchResponse, Box<dyn std::error::Error>> {
     // Validate destination before initiating any request.
     public_github_endpoint(owner, repo)?;
-    if branch.is_empty()
+    if is_credential_shaped_git_label(branch)
+        || branch.is_empty()
         || branch.len() > 245
         || !branch.is_ascii()
         || branch.chars().any(char::is_control)

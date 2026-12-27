@@ -30,8 +30,9 @@ pub(crate) fn is_credential_shaped_git_label(label: &str) -> bool {
     })
 }
 
-/// Restrict network destinations upstream to explicit public GitHub repository names.
-pub fn public_github_endpoint(owner: &str, repo: &str) -> io::Result<String> {
+/// Syntax-only validation for explicitly local, non-attested source labels.
+/// Never use this helper alone to authorize a network destination.
+pub(crate) fn validate_github_repository_labels(owner: &str, repo: &str) -> io::Result<()> {
     let component = |s: &str| {
         !s.is_empty()
             && s.len() <= 100
@@ -45,6 +46,19 @@ pub fn public_github_endpoint(owner: &str, repo: &str) -> io::Result<String> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "enter GitHub owner and repository name only",
+        ));
+    }
+    Ok(())
+}
+
+/// Restrict network destinations to explicit repository names, rejecting
+/// credential-shaped labels before constructing any anonymous/authenticated URL.
+pub fn public_github_endpoint(owner: &str, repo: &str) -> io::Result<String> {
+    validate_github_repository_labels(owner, repo)?;
+    if is_credential_shaped_git_label(owner) || is_credential_shaped_git_label(repo) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "credential-like Git repository label",
         ));
     }
     Ok(format!(

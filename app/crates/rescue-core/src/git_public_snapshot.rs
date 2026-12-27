@@ -8,7 +8,7 @@
 use crate::{
     git_fetch::DecodedPack,
     git_note_review::{ApprovedGitNote, GitNoteOrigin, GitNoteReview, GitNoteSelection},
-    git_remote::public_github_endpoint,
+    git_remote::{is_credential_shaped_git_label, validate_github_repository_labels},
     git_tree::{VerifiedTreeSnapshot, validate_wanted_tree},
     git_write_plan::{
         GitCommitReview, GitNoteWritePlan, GitNoteWriteSelection, prepare_git_note_write_plan,
@@ -82,7 +82,7 @@ fn valid_oid(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 fn validate_identity(owner: &str, repo: &str, branch: &str, commit: &str) -> io::Result<()> {
-    public_github_endpoint(owner, repo)?;
+    validate_github_repository_labels(owner, repo)?;
     if branch.is_empty()
         || branch.len() > 245
         || !branch.is_ascii()
@@ -98,6 +98,9 @@ fn validate_identity(owner: &str, repo: &str, branch: &str, commit: &str) -> io:
 }
 fn validate_note_identity(path: &str, blob: &str) -> io::Result<()> {
     validate_source_path(path).map_err(|_| invalid("invalid reviewed Git Markdown path"))?;
+    if is_credential_shaped_git_label(path) {
+        return Err(invalid("credential-like Git Markdown path"));
+    }
     if !valid_oid(blob) {
         return Err(invalid("invalid reviewed Git blob ID"));
     }
@@ -133,6 +136,13 @@ impl VerifiedPublicGitSnapshot {
         origin: GitNoteOrigin,
     ) -> io::Result<Self> {
         validate_identity(owner, repo, branch, reviewed_oid)?;
+        if origin == GitNoteOrigin::PublicGitHubShallowFetch
+            && [owner, repo, branch]
+                .into_iter()
+                .any(is_credential_shaped_git_label)
+        {
+            return Err(invalid("credential-like Git snapshot source label"));
+        }
         if pack.wanted_commit() != reviewed_oid {
             return Err(invalid(
                 "reviewed Git commit does not match fetched snapshot",
@@ -288,6 +298,12 @@ pub fn fetch_public_git_snapshot(
     use crate::git_fetch_transport::fetch_public_shallow_pack;
 
     validate_identity(owner, repo, branch, oid)?;
+    if [owner, repo, branch]
+        .into_iter()
+        .any(is_credential_shaped_git_label)
+    {
+        return Err(invalid("credential-like Git snapshot source label").into());
+    }
     let response = fetch_public_shallow_pack(owner, repo, branch, oid)?;
     let pack = decode_fetch_pack(response.request(), &response.envelope()?)?;
     Ok(VerifiedPublicGitSnapshot::bind(
