@@ -42,7 +42,7 @@ public class LayoutPolicyTest {
                 "Review authenticated access","Authenticated Git credential entry","Authenticated Git read",
                 "Review credentialed Git target","Review one-time Git read","One-time Git credential entry","Credentialed Git refs result",
                 "Credentialed Git tree result","Replacement commit details","Review offline replacement",
-                "Local replacement planned","Sync attempt journal","Review cancel planned attempt","Credentialed Git note review","Credentialed Git note reviewed","Sync readiness","Memory","Git conflict snapshot","Confirm keep private Git note","Credentialed Git note kept","Review historical checkout plan","Git tree result"};
+                "Local replacement planned","Sync attempt journal","Review cancel planned attempt","Credentialed Git note review","Credentialed Git note reviewed","Sync readiness","Memory","Git conflict snapshot","Confirm keep private Git note","Credentialed Git note kept","Review historical checkout plan","Git tree result","Confirm isolated checkout publication","Private checkout publication pending","Private checkout publication result"};
         for(String title:privateScreens){
             if(!LayoutPolicy.secureWindow(title))throw new AssertionError("private screen unprotected: "+title);
             checked++;
@@ -103,6 +103,12 @@ public class LayoutPolicyTest {
             throw new AssertionError("durable private reader is not transient credential state");
         checked++;
         if(!LayoutPolicy.detachTransientReview("Review historical checkout plan")
+                ||!LayoutPolicy.detachTransientReview("Confirm isolated checkout publication")
+                ||!LayoutPolicy.detachTransientReview("Private checkout publication pending")
+                ||!LayoutPolicy.detachTransientReview("Private checkout publication result")
+                ||!LayoutPolicy.checkoutPendingScreen("Private checkout publication pending")
+                ||LayoutPolicy.checkoutPendingScreen("Confirm isolated checkout publication")
+                ||LayoutPolicy.checkoutPendingScreen("Private checkout publication result")
                 ||!LayoutPolicy.detachTransientReview("Git tree result")
                 ||!LayoutPolicy.detachTransientReview("Confirm keep private Git note")
                 ||LayoutPolicy.transientCredentialedScreen("Review historical checkout plan")

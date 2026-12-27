@@ -1,5 +1,7 @@
 package dev.agentrescue.mobile;
 
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -117,6 +119,35 @@ public final class CheckoutWorkerPolicyTest {
         ok(CheckoutWorkerPolicy.workerBusy());
         ok(third.cancel(fresh)==CheckoutWorkerPolicy.CancelResult.BEFORE_DISPATCH);
         ok(!CheckoutWorkerPolicy.workerBusy()&&!third.busy());
+        CheckoutWorkerPolicy workerGate=new CheckoutWorkerPolicy();
+        CheckoutWorkerPolicy.Ticket skipped=workerGate.begin(4,1,1,true);
+        ok(skipped!=null&&RescueActivity.PublicTreeGate.reserveNetwork(skipped));
+        ok(!CheckoutWorkerPolicy.claimNativeRun(skipped));
+        ok(workerGate.dispatch(skipped,4,1,1,true));
+        ok(workerGate.cancel(skipped)==CheckoutWorkerPolicy.CancelResult.AFTER_DISPATCH);
+        ok(!CheckoutWorkerPolicy.claimNativeRun(skipped)&&CheckoutWorkerPolicy.workerBusy());
+        ok(RescueActivity.PublicTreeGate.networkBusy());
+        ok(CheckoutWorkerPolicy.finish(skipped)&&RescueActivity.PublicTreeGate.releaseNetwork(skipped));
+        ok(!CheckoutWorkerPolicy.workerBusy()&&!RescueActivity.PublicTreeGate.networkBusy());
+        CheckoutWorkerPolicy.Ticket claimed=workerGate.begin(4,2,2,true);
+        ok(claimed!=null&&RescueActivity.PublicTreeGate.reserveNetwork(claimed));
+        ok(workerGate.dispatch(claimed,4,2,2,true)&&CheckoutWorkerPolicy.claimNativeRun(claimed));
+        ok(!CheckoutWorkerPolicy.claimNativeRun(claimed));
+        ok(workerGate.cancel(claimed)==CheckoutWorkerPolicy.CancelResult.AFTER_DISPATCH);
+        ok(!CheckoutWorkerPolicy.claimNativeRun(claimed)&&CheckoutWorkerPolicy.workerBusy());
+        ok(!RescueActivity.PublicTreeGate.releaseNetwork(skipped)&&RescueActivity.PublicTreeGate.networkBusy());
+        ok(CheckoutWorkerPolicy.finish(claimed)&&RescueActivity.PublicTreeGate.releaseNetwork(claimed));
+        ok(!workerGate.complete(claimed,4,2,2,true));
+        Class<?> activity=Class.forName("dev.agentrescue.mobile.RescueActivity",false,
+                CheckoutWorkerPolicyTest.class.getClassLoader());
+        Method begin=activity.getDeclaredMethod("beginPrivateCheckout",long.class);
+        ok(Modifier.isPrivate(begin.getModifiers())&&!Modifier.isNative(begin.getModifiers())&&begin.getReturnType()==void.class);
+        Method run=activity.getDeclaredMethod("nativeRunPrivateCheckout",long.class,long.class);
+        ok(Modifier.isPrivate(run.getModifiers())&&Modifier.isNative(run.getModifiers())&&run.getReturnType()==void.class);
+        Method callback=activity.getDeclaredMethod("nativePrivateCheckoutResult",long.class,long.class);
+        ok(Modifier.isPrivate(callback.getModifiers())&&Modifier.isNative(callback.getModifiers())&&callback.getReturnType()==void.class);
+        Method discard=activity.getDeclaredMethod("discardPrivateCheckout");
+        ok(Modifier.isPrivate(discard.getModifiers())&&!Modifier.isNative(discard.getModifiers())&&discard.getReturnType()==void.class);
         System.out.println("Checkout worker policy: "+checked+" cases passed");
     }
 }

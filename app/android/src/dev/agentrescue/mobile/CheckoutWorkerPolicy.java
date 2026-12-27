@@ -20,6 +20,7 @@ final class CheckoutWorkerPolicy {
     static final class Ticket {
         final long session,request,generation;
         private Stage stage=Stage.RESERVED;
+        private boolean discarded,nativeClaimed;
         private Ticket(long session,long request,long generation){
             this.session=session;this.request=request;this.generation=generation;
         }
@@ -68,6 +69,7 @@ final class CheckoutWorkerPolicy {
         if(ticket==null||ticket!=active)return CancelResult.NOT_CURRENT;
         active=null;
         synchronized(ticket){
+            ticket.discarded=true;
             if(ticket.stage==Stage.RESERVED){
                 ticket.stage=Stage.CANCELED_BEFORE_DISPATCH;
                 worker.compareAndSet(ticket,null);
@@ -76,6 +78,21 @@ final class CheckoutWorkerPolicy {
             // Never free a dispatched worker early. Even if it finished before
             // this cancel, the caller must not claim that no write occurred.
             return CancelResult.AFTER_DISPATCH;
+        }
+    }
+
+    /**
+     * Worker-side final claim immediately before native execution. Cancellation
+     * that wins this lock suppresses the call; a claimed call may proceed and
+     * its actual outcome remains unknown until Rust settles it.
+     */
+    static boolean claimNativeRun(Ticket ticket){
+        if(ticket==null)return false;
+        synchronized(ticket){
+            if(ticket.stage!=Stage.DISPATCHED||worker.get()!=ticket||ticket.discarded||ticket.nativeClaimed)
+                return false;
+            ticket.nativeClaimed=true;
+            return true;
         }
     }
 

@@ -121,7 +121,9 @@ public final class RescueActivity extends Activity {
                 finishMarkdownExport(ticket,2);return;
             }
         }catch(RuntimeException invalid){finishMarkdownExport(ticket,2);return;}
-        if(!MarkdownExportPolicy.reserveWrite(ticket)){finishMarkdownExport(ticket,2);return;}
+        if(CheckoutWorkerPolicy.workerBusy()||!MarkdownExportPolicy.reserveWrite(ticket)){
+            finishMarkdownExport(ticket,2);return;
+        }
         final byte[] bytes;
         try {
             // Rust revalidates the explicit review and current source before
@@ -209,9 +211,13 @@ public final class RescueActivity extends Activity {
         final Uri uri=data==null?null:data.getData();
         if(uri==null||!"content".equals(uri.getScheme())){reportGitIndex(owner,new byte[0],2);return;}
         if(data.getClipData()!=null&&(data.getClipData().getItemCount()!=1||!uri.equals(data.getClipData().getItemAt(0).getUri()))){reportGitIndex(owner,new byte[0],2);return;}
+        final android.content.ContentResolver resolver=getApplicationContext().getContentResolver();
+        final Object readAttempt=new Object();
+        if(CheckoutWorkerPolicy.workerBusy()||!PublicTreeGate.reserveNetwork(readAttempt)){
+            reportGitIndex(owner,new byte[0],2);return;
+        }
         importReading=true;
         gitReading=true;
-        final android.content.ContentResolver resolver=getApplicationContext().getContentResolver();
         try {new Thread(new Runnable(){public void run(){
             byte[] bytes;
             try(InputStream source=resolver.openInputStream(uri)){
@@ -226,11 +232,11 @@ public final class RescueActivity extends Activity {
             } catch(java.io.IOException|RuntimeException failed){
                 new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){importReading=false;gitReading=false;reportGitIndex(owner,new byte[0],2);}});
                 return;
-            }
+            } finally {PublicTreeGate.releaseNetwork(readAttempt);}
             final byte[] checked=bytes;
             new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){importReading=false;gitReading=false;reportGitIndex(owner,checked,1);}});
         }},"agent-rescue-git-inspect").start();}
-        catch(RuntimeException unavailable){importReading=false;gitReading=false;reportGitIndex(owner,new byte[0],2);}
+        catch(RuntimeException|OutOfMemoryError unavailable){PublicTreeGate.releaseNetwork(readAttempt);importReading=false;gitReading=false;reportGitIndex(owner,new byte[0],2);}
     }
     private void reportImport(long owner,String text,int status){
         if(owner!=0&&session==owner&&!isDestroyed())nativeImportedMarkdown(owner,text,status);
@@ -262,8 +268,12 @@ public final class RescueActivity extends Activity {
         final Uri uri=data==null?null:data.getData();
         if(uri==null||!"content".equals(uri.getScheme())){reportImport(owner,"",2);return;}
         if(data.getClipData()!=null && (data.getClipData().getItemCount()!=1 || !uri.equals(data.getClipData().getItemAt(0).getUri()))){reportImport(owner,"",2);return;}
-        importReading=true;
         final android.content.ContentResolver resolver=getApplicationContext().getContentResolver();
+        final Object readAttempt=new Object();
+        if(CheckoutWorkerPolicy.workerBusy()||!PublicTreeGate.reserveNetwork(readAttempt)){
+            reportImport(owner,"",2);return;
+        }
+        importReading=true;
         try {new Thread(new Runnable(){public void run(){
             final String markdown;
             try(InputStream source=resolver.openInputStream(uri)){
@@ -279,10 +289,10 @@ public final class RescueActivity extends Activity {
             } catch(java.io.IOException|RuntimeException failed){
                 new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){importReading=false;reportImport(owner,"",2);}});
                 return;
-            }
+            } finally {PublicTreeGate.releaseNetwork(readAttempt);}
             new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){importReading=false;reportImport(owner,markdown,1);}});
         }},"agent-rescue-import").start();}
-        catch(RuntimeException unavailable){importReading=false;reportImport(owner,"",2);}
+        catch(RuntimeException|OutOfMemoryError unavailable){PublicTreeGate.releaseNetwork(readAttempt);importReading=false;reportImport(owner,"",2);}
     }
     // Only a user-selected, read-only SAF tree is traversed. The original
     // URI and provider identifiers never enter saved Activity state.
@@ -350,7 +360,7 @@ public final class RescueActivity extends Activity {
         if(status!=RESULT_OK) {
             finishVaultSource(ticket,null,status==RESULT_CANCELED?0:2);return;
         }
-        if(data==null||!vaultWorkerBusy.compareAndSet(false,true)) {
+        if(data==null||CheckoutWorkerPolicy.workerBusy()||!vaultWorkerBusy.compareAndSet(false,true)) {
             finishVaultSource(ticket,null,2);return;
         }
         importReading=true;
@@ -424,6 +434,13 @@ public final class RescueActivity extends Activity {
             String branch,String reviewedOid,String path,String blobId,byte[] username,byte[] token);
     private native void nativeAuthenticatedGitResult(long session,long requestId,int status);
     private native void nativeDiscardAuthenticatedGitState(long session);
+    // Local isolated checkout uses only the sealed Rust request token.
+    // No Java path, body, credential or success status crosses this ABI.
+    private native void nativeRunPrivateCheckout(long session,long requestId);
+    private native void nativePrivateCheckoutResult(long session,long requestId);
+    private final CheckoutWorkerPolicy checkoutWorker=new CheckoutWorkerPolicy();
+    private CheckoutWorkerPolicy.Ticket checkoutTicket;
+    private long checkoutGeneration,lastCheckoutRequest;
     private final CredentialWorkerPolicy credentialWorker=new CredentialWorkerPolicy();
     private CredentialWorkerPolicy.Review credentialReview;
     private SecureCredentialFields credentialFields;
@@ -475,12 +492,100 @@ public final class RescueActivity extends Activity {
 
     private boolean networkWorkPending(){
         return remoteChecking||publicTree.busy()||publicNote.busy()||credentialWorker.busy()
-                ||CredentialWorkerPolicy.workerBusy()||PublicTreeGate.networkBusy();
+                ||CredentialWorkerPolicy.workerBusy()||PublicTreeGate.networkBusy()
+                ||checkoutWorker.busy()||CheckoutWorkerPolicy.workerBusy();
     }
     private boolean storageWorkPending(){
         return importPicking||importReading||exportPicking||exportWriting
-                ||vaultImport.busy()||vaultWorkerBusy.get()||MarkdownExportPolicy.writeBusy();
+                ||vaultImport.busy()||vaultWorkerBusy.get()||MarkdownExportPolicy.writeBusy()
+                ||checkoutWorker.busy()||CheckoutWorkerPolicy.workerBusy();
     }
+    /**
+     * Native invokes this once after the separately confirmed pending screen
+     * has been rendered. The worker only receives an exact opaque request.
+     */
+    private void beginPrivateCheckout(long requestId){
+        final long owner=session;
+        if(owner<=0||isDestroyed()||!authForeground||!LayoutPolicy.checkoutPendingScreen(displayedTitle)
+                ||requestId<=lastCheckoutRequest||requestId<=0)return;
+        lastCheckoutRequest=requestId;
+        final long generation=++checkoutGeneration;
+        if(storageWorkPending()||networkWorkPending()){
+            postCheckoutUnavailable(owner,requestId,generation);return;
+        }
+        CheckoutWorkerPolicy.Ticket ticket=checkoutWorker.begin(owner,requestId,generation,true);
+        if(ticket==null){
+            postCheckoutUnavailable(owner,requestId,generation);return;
+        }
+        if(!PublicTreeGate.reserveNetwork(ticket)){
+            checkoutWorker.cancel(ticket);
+            postCheckoutUnavailable(owner,requestId,generation);return;
+        }
+        checkoutTicket=ticket;
+        if(!checkoutWorker.dispatch(ticket,owner,requestId,generation,true)){
+            discardPrivateCheckout();
+            postCheckoutUnavailable(owner,requestId,checkoutGeneration);return;
+        }
+        try{
+            launchCheckoutWorker(new WeakReference<>(this),ticket);
+        }catch(RuntimeException|OutOfMemoryError unavailable){
+            // Scheduling failure after dispatch carries no Java success status.
+            CheckoutWorkerPolicy.finish(ticket);
+            PublicTreeGate.releaseNetwork(ticket);
+            postCheckoutFinished(ticket);
+        }
+    }
+
+    private static void launchCheckoutWorker(WeakReference<RescueActivity> activity,
+            CheckoutWorkerPolicy.Ticket ticket){
+        new Thread(new Runnable(){@Override public void run(){
+            try{
+                RescueActivity live=activity.get();
+                if(live!=null&&CheckoutWorkerPolicy.claimNativeRun(ticket))
+                    live.nativeRunPrivateCheckout(ticket.session,ticket.request);
+            }catch(RuntimeException|LinkageError unavailable){
+                // No exception text, paths or result claims in Java logs.
+            }finally{
+                CheckoutWorkerPolicy.finish(ticket);
+                PublicTreeGate.releaseNetwork(ticket);
+            }
+            new Handler(Looper.getMainLooper()).post(new Runnable(){@Override public void run(){
+                RescueActivity live=activity.get();
+                if(live!=null)live.finishPrivateCheckout(ticket);
+            }});
+        }},"agent-rescue-private-checkout").start();
+    }
+
+    private void postCheckoutFinished(CheckoutWorkerPolicy.Ticket ticket){
+        new Handler(Looper.getMainLooper()).post(new Runnable(){@Override public void run(){
+            finishPrivateCheckout(ticket);
+        }});
+    }
+
+    private void finishPrivateCheckout(CheckoutWorkerPolicy.Ticket ticket){
+        boolean deliver=checkoutWorker.complete(ticket,session,lastCheckoutRequest,checkoutGeneration,
+                authForeground&&!isDestroyed()&&LayoutPolicy.checkoutPendingScreen(displayedTitle));
+        if(ticket==checkoutTicket)checkoutTicket=null;
+        if(deliver)nativePrivateCheckoutResult(ticket.session,ticket.request);
+    }
+
+    private void postCheckoutUnavailable(long owner,long request,long generation){
+        new Handler(Looper.getMainLooper()).post(new Runnable(){@Override public void run(){
+            // No worker was dispatched. Rust decides from absent typed result.
+            if(authForeground&&!isDestroyed()&&session==owner&&request==lastCheckoutRequest
+                    &&generation==checkoutGeneration&&LayoutPolicy.checkoutPendingScreen(displayedTitle))
+                nativePrivateCheckoutResult(owner,request);
+        }});
+    }
+
+    /** Retire delivery without asserting that native publication did not occur. */
+    private void discardPrivateCheckout(){
+        ++checkoutGeneration;
+        CheckoutWorkerPolicy.Ticket ticket=checkoutTicket;checkoutTicket=null;
+        if(checkoutWorker.cancel(ticket)==CheckoutWorkerPolicy.CancelResult.BEFORE_DISPATCH)
+            PublicTreeGate.releaseNetwork(ticket);
+    }
+
     private void reportRemote(long owner,byte[] data){
         if(owner!=0&&session==owner&&!isDestroyed())nativePublicRemoteResult(owner,data);
     }
@@ -852,6 +957,7 @@ public final class RescueActivity extends Activity {
     // invoked while the native controller is borrowed. Rust also clears any
     // completed credentialed result even when no Java worker is active.
     private void clearTransientLifecycleState(){
+        discardPrivateCheckout();
         // OS lifecycle invalidates even an immediate failure queued before the
         // pause. Rust is synchronously informed, so no delayed cancel callback.
         ++authLifecycleEpoch;
@@ -928,6 +1034,7 @@ public final class RescueActivity extends Activity {
         }
     }
     @Override public void onBackPressed() {
+        discardPrivateCheckout();
         clearPrivateMetadataInput();
         cancelAuthenticatedForLifecycle();
         animateNext=true;
@@ -953,6 +1060,8 @@ public final class RescueActivity extends Activity {
         ++authLifecycleEpoch;
         clearPrivateMetadataInput();
         discardAuthenticatedGit();
+        discardPrivateCheckout();
+        checkoutWorker.destroy();
         markdownExport.destroy();
         discardPublicNoteFetch();
         discardPublicTreeFetch();
@@ -1021,6 +1130,8 @@ public final class RescueActivity extends Activity {
     }
     // Rust decides what is presented; Android handles keyboard, widgets and drawing.
     private void beginScreen(boolean isDark, String title, String destinationKey, long revision, boolean confirmed) {
+        if(LayoutPolicy.checkoutPendingScreen(displayedTitle)&&!LayoutPolicy.checkoutPendingScreen(title))
+            discardPrivateCheckout();
         clearPrivateMetadataInput();
         cancelAuthenticatedForLifecycle();
         dark=isDark;

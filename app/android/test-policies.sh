@@ -58,7 +58,7 @@ echo "Default refs/tree/note credential-entry methods and common mount bytecode 
 # Explicit inventory keeps omitted or renamed tests from silently disappearing.
 # Minimum case counts are an additional regression guard; adding cases is fine.
 HARNESS=(LayoutPolicyTest MotionPolicyTest PublicTreeGateTest VaultImportGateTest VaultTreePolicyTest MarkdownExportPolicyTest CredentialEntryPolicyTest VaultAssociationPolicyTest CredentialWorkerPolicyTest PrivateDraftInputPolicyTest CheckoutWorkerPolicyTest)
-MINIMUM=(153 51 46 39 44 47 47 67 142 43 82)
+MINIMUM=(156 57 46 39 44 47 47 67 142 43 102)
 SOURCES=()
 for name in "${HARNESS[@]}"; do
     test -f "$HERE/tests/$name.java"
@@ -116,4 +116,6 @@ fi
 printf 'Opt-in Android Java bridge compiled; repeating credential ABI, refs/tree/note source contract, and worker ownership policy with enabled flag.\n'
 java -Dagentrescue.auth.expected=true -cp "$STAGE/tests:$STAGE/auth-bridge:$ANDROID_JAR" \
     dev.agentrescue.mobile.CredentialWorkerPolicyTest
+java -cp "$STAGE/tests:$STAGE/auth-bridge:$ANDROID_JAR" \
+    dev.agentrescue.mobile.CheckoutWorkerPolicyTest
 bash "$HERE/test-auth-build-policy.sh"

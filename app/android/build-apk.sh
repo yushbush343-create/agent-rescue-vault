@@ -74,6 +74,7 @@ for symbol in nativeCreate nativeAction nativeConfiguration nativeDestroy native
     grep -F "Java_dev_agentrescue_mobile_RescueActivity_$symbol" <<<"$SYMBOLS" >/dev/null
 done
 apk_auth_git_verify_symbols "$APK_AUTH_GIT" "$SYMBOLS"
+apk_checkout_verify_symbols "$SYMBOLS"
 # Every load segment must have at least 16 KiB p_align and be congruent.
 "$BIN/llvm-readelf" -lW "$PACKAGED_NATIVE" | python3 -c 'import sys
 loads=[l.split() for l in sys.stdin if l.strip().startswith("LOAD ")]

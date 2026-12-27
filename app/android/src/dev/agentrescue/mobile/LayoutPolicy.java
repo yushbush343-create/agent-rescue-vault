@@ -44,6 +44,8 @@ final class LayoutPolicy {
             case "Credentialed Git tree result": case "Replacement commit details":
             case "Review offline replacement": case "Local replacement planned": case "Sync attempt journal":
             case "Review cancel planned attempt": case "Review historical checkout plan":
+            case "Confirm isolated checkout publication": case "Private checkout publication pending":
+            case "Private checkout publication result":
                 return true;
             default:return false;
         }
@@ -66,8 +68,14 @@ final class LayoutPolicy {
     static boolean historicalCheckoutReview(String title){
         return "Review historical checkout plan".equals(title);
     }
+    static boolean checkoutPendingScreen(String title){return "Private checkout publication pending".equals(title);}
+    static boolean checkoutPublicationScreen(String title){
+        return "Confirm isolated checkout publication".equals(title)||checkoutPendingScreen(title)
+                ||"Private checkout publication result".equals(title);
+    }
     static boolean detachTransientReview(String title){
-        return transientCredentialedScreen(title)||historicalCheckoutReview(title)||"Git tree result".equals(title);
+        return transientCredentialedScreen(title)||historicalCheckoutReview(title)||"Git tree result".equals(title)
+                ||checkoutPublicationScreen(title);
     }
     static boolean canClearSecureWindow(boolean sameMountedRoot,boolean attached,boolean drawn,String title) {
         return canClearSecureWindow(sameMountedRoot,attached,drawn,title,false);

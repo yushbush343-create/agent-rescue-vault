@@ -333,3 +333,51 @@ selection; stale page actions cannot target a replacement screen. There
 is no live checkout worker or write route to exercise during wave 1.
 Synthetic JVM tests exercise policy state transitions, worker return races
 and recreated owners only, not real IO or an Android device.
+
+## QA30 wave 2: confirmed app-private checkout worker bridge
+
+Confirm isolated checkout publication, Private checkout publication pending,
+and Private checkout publication result all activate the secure root and
+FLAG_SECURE even if they contain only metadata. These screens remain static
+rather than animating a presumed success. Native must render the exact
+pending screen after the independent confirmation before invoking
+`beginPrivateCheckout(requestId)`. Java requires a live foreground session,
+that title, and a fresh positive request; the monotone local generation
+binds delivery to this attempt. The only worker/callback JNI values are
+`nativeRunPrivateCheckout(session,requestId)` and
+`nativePrivateCheckoutResult(session,requestId)`, both void. No destination,
+path, note body, credentials, success status or failure text crosses this
+bridge. A reservation/scheduling failure settles the same token with no
+typed result; Rust, not Java, determines truthful outcome.
+
+The exact checkout worker ticket composes the shared process-wide network
+reservation and existing storage work gates. One thread dispatches per
+attempt. A worker-side atomic claim immediately precedes JNI: cancellation
+that wins before claim skips the call; after claim there is no guarantee that
+publication did not happen. Cancel, Back, navigation, OS pause/configuration
+and destruction invalidate the generation and suppress stale delivery.
+The actual worker alone releases its reservations after returning, even
+after destruction. No retry, interruption of a running native write, or
+rollback is implied. A result complete but not yet delivered is also
+discarded after leaving. The pending private view is detached on OS
+invalidation, retaining FLAG_SECURE. Rust's existing lifecycle callbacks
+own plan/result retirement and any actual durable publication evidence.
+
+Returning old SAF picker results cannot enter export or vault traversal
+while the checkout slot is occupied. Generic Markdown/index selected
+document workers also hold the shared exact exclusion token through actual
+read completion, including after Activity recreation. No new permission,
+picker, filesystem path or document-provider write route is added by
+checkout. Both APK variants require exact token-only checkout JNI symbols
+independently of the authenticated-Git feature flag.
+
+Physical acceptance (pending): only with a disposable authorized fixture,
+review all selected bodies, explicitly confirm the isolated app-private
+publication, try Back/rotation/split-screen pause immediately before and
+after worker claim/return, and verify there is no automatic retry or
+misleading canceled/no-write state. Verify the next current screen never
+receives a stale result, private capture protection remains, and a
+simultaneous selected-document or network operation cannot overlap a running
+checkout. Rust output/receipt and actual bounded file readback require
+separate native and device acceptance; Java host tests use synthetic tokens
+only and cannot certify publication, durability or physical timing.

@@ -34,4 +34,13 @@ if apk_auth_git_verify_symbols 2 "$both" 2>/dev/null; then exit 1; fi; count=$((
 if apk_auth_git_verify_symbols 1 "$off"$'\n'"$fetch"$'\n'"$result"$'\n'"$discard" 2>/dev/null; then exit 1; fi; count=$((count+1))
 if apk_auth_git_verify_symbols 0 "$note" 2>/dev/null; then exit 1; fi; count=$((count+1))
 if apk_auth_git_verify_symbols 1 "$off"$'\n'"$fetch"$'\n'"$result"$'\n'"$note" 2>/dev/null; then exit 1; fi; count=$((count+1))
+checkout_run='0005 T Java_dev_agentrescue_mobile_RescueActivity_nativeRunPrivateCheckout'
+checkout_result='0006 T Java_dev_agentrescue_mobile_RescueActivity_nativePrivateCheckoutResult'
+checkout="$checkout_run"$'\n'"$checkout_result"
+apk_checkout_verify_symbols "$off"$'\n'"$checkout"; count=$((count+1))
+apk_checkout_verify_symbols "$both"$'\n'"$checkout"; count=$((count+1))
+if apk_checkout_verify_symbols "$off" 2>/dev/null; then exit 1; fi; count=$((count+1))
+if apk_checkout_verify_symbols "$checkout_run" 2>/dev/null; then exit 1; fi; count=$((count+1))
+if apk_checkout_verify_symbols "$checkout_result" 2>/dev/null; then exit 1; fi; count=$((count+1))
+if apk_checkout_verify_symbols "$checkout_run"$'\n'"${checkout_result}Extra" 2>/dev/null; then exit 1; fi; count=$((count+1))
 printf 'Authenticated Git build policy: %d cases passed\n' "$count"

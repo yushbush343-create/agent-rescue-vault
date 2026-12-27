@@ -46,3 +46,16 @@ apk_auth_git_verify_symbols() {
         return 65
     fi
 }
+
+# Local private checkout is not the opt-in authenticated Git feature.
+# Both APK variants require both exact token-only JNI exports.
+apk_checkout_verify_symbols() {
+    local symbols="$1" names symbol
+    names="$(awk 'NF {print $NF}' <<<"$symbols")"
+    for symbol in nativeRunPrivateCheckout nativePrivateCheckoutResult; do
+        if ! grep -Fxq "Java_dev_agentrescue_mobile_RescueActivity_$symbol" <<<"$names"; then
+            echo "Missing private checkout JNI symbol: $symbol" >&2
+            return 65
+        fi
+    done
+}
