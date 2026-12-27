@@ -804,3 +804,60 @@ Signed non-debug ARM64 versionCode 36/versionName 0.1.36:
   package/launcher and non-debug badging verified. Pairing APK denied
   by default payload policy. Repackaged label fix preserved exact
   native and DEX bytes of each previously verified build.
+
+## QA37 — local five-agent collaboration
+
+QA36 published main 0d6f8a07a04b0d97c8dc8e06c35646c8eae4664b cloned and
+verified. Six specialists, one focused implementation wave with build and
+security follow-up. Final source (including the private-key armor guard
+regression) tested:
+
+- All-feature workspace: **853 passed, 0 failed, 1 optional ignored**.
+- Default host workspace: **753 passed, 0 failed, 1 optional ignored**.
+- Fresh host synthetic certificate smoke invoked separately by full test name:
+  **1/1 passed**.
+- Strict workspace all-target Clippy (default and all-feature), fmt and
+  diff checks passed. A redundant conjunction in a test was corrected and
+  both entire suites rerun.
+- New coverage: 7 core collaboration tests, 16 independent adversarial tests,
+  4 CLI integration tests and 6 native controller/widget tests. Case coverage
+  includes atomic registration, independent histories, actual DB reopen,
+  revision CAS, stale same-scope compose replay, bounds, credential/bidi
+  input denial, corrupted checksummed data, legacy snapshots, historical
+  recovery and context approval, public Markdown egress and scoped UI.
+- Actual CLI scripted rehearsal under seccomp network-syscall termination:
+  5 simulated roles, 5 completed simulated tasks, 10 isolated chat entries,
+  6 shared task messages, Developer-to-Reviewer handoff, independently reopened
+  checkpoint/receipt and resulting dashboard. A duplicate project ID failed
+  with CAS conflict, leaving existing work intact. The filter itself was
+  verified with a real denied socket syscall.
+- API35 Java policy suite: **1,378 cases** across 12 harnesses; Git-auth
+  credential/checkout 142+102 and pairing 118 repeated in opt-in modes.
+  Layout privacy and exact-field test initially failed, then green; byte-cap
+  UTF-8 and lifecycle detach safeguards tested. Auth build 24, checkout source
+  30, provider host 120, provider Android source 89, payload 739, relay 179.
+- Initial Android APK payload guard failed closed when a text-only accidental
+  credential detector contained full host private-key header literals. Replaced
+  literal list with broader private-key armor shape denial, without parsing or
+  importing keys or weakening scanner. Reproduced new DSA/PGP guard test red,
+  then green alongside original formats; full suites rerun on final source.
+- QA37 manifest version/label regression red then green. Separate preview
+  package preserves QA36 data; unique preview key is not a production identity.
+
+No phone, actual AI inference, paid call, real provider key, external work,
+actual provider-to-provider chat, public deployment, or live GitSync claimed.
+
+Signed non-debug ARM64 versionCode 37/versionName 0.1.37:
+- Default (dev.agentrescue.mobile.qa37): 6,206,045 bytes, SHA256
+  963565cc2fd1fdde028bbb59d4103d30ba3c7b48a17c2a0af1724730df4c4363.
+- Auth-read (same package, authenticated Git only): 6,308,445 bytes, SHA256
+  af04aed57f8c0286b4f7aa5a411ae9a8b34f893a3f323f655044039982439e1b.
+- Pairing-only (dev.agentrescue.mobile.qa37pair): 6,402,653 bytes, SHA256
+  dd54634312ff77dcbc7f23e905f671f9385bced5ce4bc74d02c152d42b694af0.
+- Signing certificate SHA256
+  d3d59d23ab4bb9e9ceca1ba349d1f70093f87b2c20aa647b25a45a77fb6e674e.
+- Strict ARM64 Clippy all three variants; signed APK known-marker/key-shape
+  scan, exact native/DEX packaging, v2/v3 signatures, CRC, ZIP/16 KiB ELF
+  alignment, launcher, version and label verified. Source manifest (247
+  Cargo/crate/Android files) before and after all three builds matches
+  SHA256 e0ea429b483ee67e14c7919f977f8137323545c0374826db2df34778ab9bff30.

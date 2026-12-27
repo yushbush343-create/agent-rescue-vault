@@ -7,6 +7,17 @@ public final class PrivateDraftInputPolicyTest {
         return PrivateDraftInputPolicy.fitsReplacement(destination,ds,de,source,0,source.length(),cap);
     }
     public static void main(String[] args){
+        for(String screen:new String[]{"Record local chat entry","Record task message"}){
+            ok(PrivateDraftInputPolicy.byteCap(screen,"Message")==2048);
+            ok(PrivateDraftInputPolicy.byteCap(screen,"Token")==0);
+            ok(PrivateDraftInputPolicy.byteCap(screen,"Commit message")==0);
+            ok(accepts("",0,0,"😀".repeat(512),2048));
+            ok(!accepts("",0,0,"😀".repeat(513),2048));
+            ok(accepts("",0,0,"é".repeat(1024),2048));
+            ok(!accepts("",0,0,"é".repeat(1025),2048));
+        }
+        ok(PrivateDraftInputPolicy.byteCap("Agent chat","Message")==0);
+        ok(PrivateDraftInputPolicy.byteCap("Shared task channel","Message")==0);
         String screen="Replacement commit details";
         ok(PrivateDraftInputPolicy.byteCap(screen,"Author name")==128);
         ok(PrivateDraftInputPolicy.byteCap(screen,"Author email")==254);

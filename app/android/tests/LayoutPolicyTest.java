@@ -233,6 +233,23 @@ public class LayoutPolicyTest {
                 ||LayoutPolicy.preserveInputDraft(true,true,"Replacement commit details"))
             throw new AssertionError("private draft must not restore Java state");
         checked++;
+        for(String title:new String[]{"Agent chat","Shared task channel","Record local chat entry","Record task message"}){
+            if(!LayoutPolicy.secureWindow(title)||LayoutPolicy.canClearSecureWindow(true,true,true,title)
+                    ||!LayoutPolicy.detachTransientReview(title)||LayoutPolicy.preserveInputDraft(true,true,title)||LayoutPolicy.offlineReplacementScreen(title))
+                throw new AssertionError("collaboration privacy and isolated layout: "+title);
+            boolean compose=title.startsWith("Record ");
+            if(LayoutPolicy.privateDraftInput(title)!=compose||LayoutPolicy.exactPrivateInput(title)!=compose)
+                throw new AssertionError("collaboration compose lifecycle");
+            for(String field:new String[]{"Message","API key","Token","Commit message","Profile label"})
+                for(boolean numeric:new boolean[]{false,true})
+                    for(boolean multiline:new boolean[]{false,true}){
+                        boolean allowed=compose&&field.equals("Message")&&!numeric&&multiline;
+                        if(LayoutPolicy.ordinaryInputAllowed(title,field,numeric,multiline)!=allowed)
+                            throw new AssertionError("exact collaboration field scope");
+                        checked++;
+                    }
+            checked++;
+        }
         for(String title:new String[]{"Replacement commit details","Review offline replacement","Local replacement planned",
                 "Sync attempt journal","Review cancel planned attempt"}){
             if(!LayoutPolicy.offlineReplacementScreen(title))throw new AssertionError("offline replacement screen");

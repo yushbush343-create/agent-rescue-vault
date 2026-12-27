@@ -1596,7 +1596,7 @@ public final class RescueActivity extends Activity {
             // Never turn a known token-shaped metadata paste into a generic JNI String.
             try{text.clear();input.setText("");}catch(RuntimeException ignored){}
             Toast.makeText(this,provider?"Enter a nonsecret profile label or agent name only. Provider keys are not accepted."
-                    :draft?"Do not enter credentials in commit details."
+                    :LayoutPolicy.collaborationDraftInput(displayedTitle)?"Do not enter credentials in collaboration messages.":draft?"Do not enter credentials in commit details."
                     :"Enter only the repository owner/name; use the masked token field after review.",
                     Toast.LENGTH_LONG).show();
             return "";

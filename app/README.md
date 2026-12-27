@@ -186,3 +186,18 @@ they do not start a listener or read a TLS private key. See the tested
 Actual private-network service activation requires a separately approved
 operator environment and deliberate private transfer sink; the CLI is
 not a deployment or provider execution tool.
+
+
+## QA37 five-agent collaboration
+In Projects choose **Run local rehearsal** to create a fresh disposable project
+and exercise the five role histories, shared task messages and recovery. Or create
+a project, go to Agents, and create a five-agent simulated team; open each agent's
+chat or a task's Shared task channel to record explicit local entries. The
+desktop equivalent is:
+
+    rescue-cli STORE rehearse-collaboration NEW_PROJECT_ID --confirm-local-demo
+
+This is scripted local simulation; it never contacts a model provider or
+executes external work. History bodies are private local data, not public vault
+export content. See [QA37 local collaboration](docs/QA37-LOCAL-COLLABORATION.md)
+for bounds, trust limits and physical-device acceptance steps.

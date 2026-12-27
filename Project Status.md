@@ -731,3 +731,33 @@ test or GitSync acceptance. Secure operator deployment/peer/firewall and
 actual Tecno pairing remain open, followed by separately approved real
 provider acceptance and agent handoff. See the
 [QA36 runbook](app/docs/QA36-PRIVATE-BACKEND-SETUP.md).
+
+## QA37 — Local five-agent collaboration and recovery rehearsal
+
+Owner-directed QA37 starts Phase 6 collaboration without claiming live provider
+connectivity. Six specialists participated in one implementation/verification
+wave, with targeted toolchain/build follow-up. A project can explicitly register
+Leader, Researcher, Developer, Tester and Reviewer as simulated agents, then
+record independent per-agent chat histories and per-task advisory messages.
+Bounded validated app-private storage preserves old empty-project encodings,
+uses existing SQLite revision CAS, and retains task messages across recovery.
+Private conversation bodies do not automatically transfer between agents or
+enter public Markdown task-history exports. Recording text grants no execution,
+ownership, progress or provider authority.
+
+The native UI offers protected local chat/task views, bounded exact message
+composition, stale/cancel/reopen and project-scope protection, and an explicit
+disposable scripted rehearsal in Projects. The actual core exercise creates
+five dependent simulated tasks, ten isolated chat entries and six shared task
+messages, interrupts Developer at 50%, checkpoints, hands to Reviewer and
+checks completed state and saved receipts after reopening SQLite. The standalone
+CLI rehearsal ran under a syscall-denying Linux seccomp filter, with duplicate
+project IDs rejected. No model inference, credential use, live network/provider
+requests or external execution.
+
+853 all-feature Rust tests and 753 default host tests passed, plus one separately
+run fresh-certificate smoke; 1,378 JVM policy cases, full strict host Clippy,
+fmt/diff and ARM64 APK checks. Physical Tecno/device runtime remains unverified.
+Actual autonomous provider collaboration, provider eligibility/authorization,
+execution environments, backend deployment and real shared delivery remain open.
+See [QA37 local collaboration](app/docs/QA37-LOCAL-COLLABORATION.md).

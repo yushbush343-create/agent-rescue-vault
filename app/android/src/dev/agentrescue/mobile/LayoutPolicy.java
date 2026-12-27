@@ -28,6 +28,7 @@ final class LayoutPolicy {
         switch(title){
             case "Sync readiness": case "Memory": case "Git conflict snapshot": case "Git tree result":
             case "Provider readiness": case "Register disconnected provider agent": case "Agents":
+            case "Agent chat": case "Shared task channel": case "Record local chat entry": case "Record task message":
             case "Choose provider profile kind": case "Register disconnected provider profile":
             case "Review provider profile removal": case "Backend relay readiness": case "Local relay scope rehearsal":
             case "Select context notes": case "Review exact context": case "Local review approved":
@@ -80,6 +81,7 @@ final class LayoutPolicy {
     static boolean checkoutHistoryScreen(String title){return "Private checkout attempt history".equals(title);}
     static boolean detachTransientReview(String title){
         return transientCredentialedScreen(title)||historicalCheckoutReview(title)||"Git tree result".equals(title)
+                ||collaborationDraftInput(title)||"Agent chat".equals(title)||"Shared task channel".equals(title)
                 ||checkoutPublicationScreen(title)||providerProfileInput(title)
                 ||"Choose provider profile kind".equals(title)||"Review provider profile removal".equals(title)
                 ||backendRelayReadinessScreen(title)||localRelayScopeRehearsalScreen(title)||relayEnrollmentReviewScreen(title);
@@ -125,14 +127,19 @@ final class LayoutPolicy {
     static boolean ordinaryInputAllowed(String screen,String field,boolean numeric,boolean multiline){
         if(relayEnrollmentReviewScreen(screen)||backendRelayReadinessScreen(screen)||localRelayScopeRehearsalScreen(screen)||"Provider readiness".equals(screen)||"Choose provider profile kind".equals(screen)
                 ||"Review provider profile removal".equals(screen))return false;
+        if(collaborationDraftInput(screen))return "Message".equals(field)&&!numeric&&multiline;
+        if("Agent chat".equals(screen)||"Shared task channel".equals(screen))return false;
         if(providerProfileLabelInput(screen))return "Profile label".equals(field)&&!numeric&&!multiline;
         if(providerProfileInput(screen))return "Agent display name".equals(field)&&!numeric&&!multiline;
         return true;
     }
     static boolean credentialTargetInput(String title){return "Review credentialed Git target".equals(title);}
-    static boolean privateDraftInput(String title){return "Replacement commit details".equals(title);}
+    static boolean collaborationDraftInput(String title){
+        return "Record local chat entry".equals(title)||"Record task message".equals(title);
+    }
+    static boolean privateDraftInput(String title){return "Replacement commit details".equals(title)||collaborationDraftInput(title);}
     static boolean offlineReplacementScreen(String title){
-        return privateDraftInput(title)||"Review offline replacement".equals(title)
+        return "Replacement commit details".equals(title)||"Review offline replacement".equals(title)
                 ||"Local replacement planned".equals(title)||"Sync attempt journal".equals(title)
                 ||"Review cancel planned attempt".equals(title);
     }

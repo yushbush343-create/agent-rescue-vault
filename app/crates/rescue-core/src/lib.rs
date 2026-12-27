@@ -1,5 +1,7 @@
 pub mod agents;
 pub mod checkout_private_root;
+pub mod collaboration;
+pub mod collaboration_demo;
 pub mod dashboard;
 pub mod database;
 #[cfg(feature = "authenticated-git")]
@@ -134,6 +136,8 @@ pub struct Project {
     agents: agents::AgentRegistry,
     #[serde(skip_serializing_if = "tasks::TaskWorkflow::is_empty")]
     workflow: tasks::TaskWorkflow,
+    #[serde(skip_serializing_if = "collaboration::Collaboration::is_empty")]
+    collaboration: collaboration::Collaboration,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -147,6 +151,8 @@ struct RawProject {
     agents: agents::AgentRegistry,
     #[serde(default)]
     workflow: tasks::TaskWorkflow,
+    #[serde(default)]
+    collaboration: collaboration::Collaboration,
 }
 impl From<RawProject> for Project {
     fn from(p: RawProject) -> Self {
@@ -158,6 +164,7 @@ impl From<RawProject> for Project {
             tasks: p.tasks,
             agents: p.agents,
             workflow: p.workflow,
+            collaboration: p.collaboration,
         }
     }
 }
@@ -190,6 +197,7 @@ impl Project {
             tasks: vec![],
             agents: Default::default(),
             workflow: Default::default(),
+            collaboration: Default::default(),
         })
     }
     pub fn id(&self) -> &str {
@@ -364,6 +372,7 @@ impl Project {
         }
         self.agents.validate_against(self)?;
         self.workflow.validate(&self.tasks)?;
+        self.collaboration.validate_against(self)?;
         Ok(())
     }
 }

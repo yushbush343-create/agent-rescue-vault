@@ -9,6 +9,8 @@ final class PrivateDraftInputPolicy {
             return "Profile label".equals(field)?64:0;
         if(LayoutPolicy.providerProfileInput(screen))
             return "Agent display name".equals(field)?128:0;
+        if(LayoutPolicy.collaborationDraftInput(screen))
+            return "Message".equals(field)?2048:0;
         if(!LayoutPolicy.privateDraftInput(screen)||field==null)return 0;
         switch(field){
             case "Author name":return 128;

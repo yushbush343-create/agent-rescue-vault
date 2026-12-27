@@ -7,9 +7,17 @@ use rescue_core::{
 };
 use std::path::PathBuf;
 
+#[path = "collaboration_view.rs"]
+mod collaboration_view;
+use collaboration_view::{CollaborationCommand, LocalCollaboration};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Screen {
     Projects,
+    AgentChat,
+    TaskChannel,
+    ChatCompose,
+    TaskCompose,
     Memory,
     SyncReadiness,
     AuthTarget,
@@ -113,6 +121,7 @@ enum Screen {
 
 #[derive(Clone, Debug)]
 enum Command {
+    Collaboration(CollaborationCommand),
     OpenProject(String),
     SearchHistory,
     RefreshSyncReadiness,
@@ -1657,6 +1666,8 @@ impl Drop for RelayWorkerReservation {
 
 struct Controller {
     ui: Ui,
+    collaboration_view: Option<LocalCollaboration>,
+    collaboration_generation: u64,
     screen: Screen,
     settings_return: Screen,
     root: PathBuf,
@@ -1811,6 +1822,8 @@ impl Controller {
         };
         let mut controller = Self {
             ui,
+            collaboration_view: None,
+            collaboration_generation: 0,
             root: root.to_owned(),
             screen,
             settings_return: Screen::Projects,
@@ -1962,6 +1975,9 @@ impl Controller {
     fn back(&mut self) -> bool {
         let cmd = match self.screen {
             Screen::Projects => return false,
+            Screen::AgentChat | Screen::TaskChannel | Screen::ChatCompose | Screen::TaskCompose => {
+                Command::Collaboration(CollaborationCommand::Back)
+            }
             Screen::Memory => Command::Action(Action::Navigate(Route::Dashboard)),
             Screen::SyncReadiness => Command::Screen(Screen::Memory),
             Screen::AuthTarget
@@ -2116,6 +2132,9 @@ impl Controller {
             .ok_or(rescue_core::RescueError::Invalid("no open project"))
     }
     fn choose_screen(&mut self, screen: Screen) {
+        if !screen.collaboration() {
+            self.collaboration_view = None;
+        }
         #[cfg(feature = "relay-catalog-client")]
         let catalog_screen = screen == Screen::RelayCatalogObservation;
         #[cfg(not(feature = "relay-catalog-client"))]
@@ -2561,6 +2580,15 @@ impl Controller {
         }
         self.error.clear();
         self.confirmed_feedback = false;
+        if let Command::Collaboration(command) = cmd {
+            if let Err(error) = self.collaboration_action(command, input) {
+                self.error = error.to_string();
+            }
+            return;
+        }
+        if self.screen.collaboration() {
+            self.discard_collaboration();
+        }
         if self.git_pending.is_some()
             && matches!(
                 cmd,
@@ -3735,6 +3763,11 @@ impl Controller {
     }
     fn apply(&mut self, cmd: Command) -> rescue_core::Result<()> {
         match cmd {
+            Command::Collaboration(_) => {
+                return Err(rescue_core::RescueError::Invalid(
+                    "use the explicit collaboration workflow",
+                ));
+            }
             Command::OpenContext => {
                 if self.screen != Screen::Main
                     || !matches!(self.ui.route, Route::Detail | Route::EditTitle)
@@ -6388,6 +6421,10 @@ impl Controller {
                 if matches!(
                     screen,
                     Screen::PrivateNoteExport
+                        | Screen::AgentChat
+                        | Screen::TaskChannel
+                        | Screen::ChatCompose
+                        | Screen::TaskCompose
                         | Screen::ProviderReadiness
                         | Screen::BackendRelayReadiness
                         | Screen::RelayScopeRehearsal
@@ -7367,6 +7404,11 @@ impl Controller {
     }
     fn destination_key(&self) -> String {
         let project = self.ui.project.as_ref().map(Project::id).unwrap_or("");
+        if self.screen.collaboration()
+            && let Some(view) = &self.collaboration_view
+        {
+            return format!("{:?}:{project}:{}", self.screen, view.destination());
+        }
         let task = if self.screen == Screen::Main
             && matches!(self.ui.route, Route::Detail | Route::EditTitle)
         {
@@ -7452,6 +7494,10 @@ impl Controller {
     fn presentation(&self) -> Presentation {
         let mut p = Presentation::new(match self.screen {
             Screen::Projects => "Projects",
+            Screen::AgentChat => "Agent chat",
+            Screen::TaskChannel => "Shared task channel",
+            Screen::ChatCompose => "Record local chat entry",
+            Screen::TaskCompose => "Record task message",
             Screen::Memory => "Memory",
             Screen::SyncReadiness => "Sync readiness",
             Screen::AuthTarget => "Review credentialed Git target",
@@ -7555,6 +7601,9 @@ impl Controller {
             p.error(format!("Error: {}", self.error));
         }
         match self.screen {
+            Screen::AgentChat | Screen::TaskChannel | Screen::ChatCompose | Screen::TaskCompose => {
+                self.collaboration_presentation(&mut p)
+            }
             Screen::ContextSelect | Screen::ContextReview => {
                 if let Some(r) = &self.context_review {
                     p.heading("Local simulated destination");
@@ -9945,6 +9994,11 @@ impl Controller {
                             < rescue_core::database::MAX_CATALOG_PROJECTS
                         {
                             p.button("Create project", Command::Screen(Screen::NewProject));
+                            p.button(
+                                "Run local rehearsal",
+                                Command::Collaboration(CollaborationCommand::RunRehearsal),
+                            );
+                            p.secondary("Creates a new disposable workspace and runs a scripted five-agent recovery demonstration. No existing project changes; no live AI.");
                         } else {
                             p.text("Project capacity reached.");
                         }
@@ -10988,6 +11042,7 @@ impl Controller {
                     }
                     Route::Agents=>{
                         p.button("Register simulated agent",Command::Screen(Screen::NewAgent));
+                        Self::create_team_button(project, &mut p);
                         p.row("Provider readiness","Register disconnected provider agents; no live execution","Offline",Command::OpenProviderReadiness);
                         let layout=Layout::for_view(360,640);
                         let page=self.ui.page.min(self.ui.pages(layout)-1);
@@ -10998,7 +11053,7 @@ impl Controller {
                                 let (name,detail,status)=provider_agent_presentation(agent);
                                 p.info(name,format!("{detail}\n{owner}"),status);
                             }else{
-                                p.info(safe_context_text(agent.name()),format!("Simulated · {:?}\n{owner}",agent.role()),format!("{:?}",agent.status()));
+                                p.row(safe_context_text(agent.name()),format!("Simulated · {:?}\n{owner} · Open agent chat",agent.role()),format!("{:?}",agent.status()),Command::Collaboration(CollaborationCommand::OpenAgent(agent.id().to_owned())));
                             }
 
                         }
@@ -11016,6 +11071,7 @@ impl Controller {
                                 p.info("Prerequisites", if blocked==0 {"All prerequisites completed".to_owned()}else{format!("{blocked} unfinished prerequisite{}",if blocked==1{""}else{"s"})}, if blocked==0{"Ready"}else{"Waiting"});
                             }
                             p.widgets.push(Widget::Progress(task.reported_progress()));
+                            p.button("Shared task channel", Command::Collaboration(CollaborationCommand::OpenTask));
                             if task.state()==TaskState::Interrupted{
                                 p.heading("Recovery context");
                                 p.button("Write recovery checkpoint",Command::Screen(Screen::CheckpointSummary));
@@ -11208,6 +11264,11 @@ fn primary_action(cmd: &Command) -> bool {
     matches!(
         cmd,
         Command::CreateProject
+            | Command::Collaboration(
+                CollaborationCommand::CreateTeam { .. }
+                    | CollaborationCommand::RunRehearsal
+                    | CollaborationCommand::Save(_)
+            )
             | Command::CreateTask
             | Command::CreateAgent
             | Command::SaveProviderAgent
@@ -11794,10 +11855,12 @@ mod jni_bridge {
                     {
                         #[cfg(feature="relay-pairing-client")]
                         if !owns_activity(env,&activity,s){ return Ok(()); }
+                        let ignore_collaboration_value = s.controller.screen.collaboration()
+                            && !matches!(command, Command::Collaboration(CollaborationCommand::Save(_)));
                         #[cfg(feature="relay-pairing-client")]
-                        let value=if pairing_action_without_value(s.controller.screen,&command){String::new()}else{value.try_to_string(env)?};
+                        let value=if ignore_collaboration_value || pairing_action_without_value(s.controller.screen,&command){String::new()}else{value.try_to_string(env)?};
                         #[cfg(not(feature="relay-pairing-client"))]
-                        let value=value.try_to_string(env)?;
+                        let value=if ignore_collaboration_value {String::new()}else{value.try_to_string(env)?};
                         #[cfg(feature="relay-pairing-client")]
                         let pairing_import=matches!(command,Command::BeginPairingMetadataSelection) && s.controller.pairing_metadata_request().is_none();
                         #[cfg(feature="relay-pairing-client")]
@@ -13040,7 +13103,9 @@ mod jni_bridge {
                             if s.controller.screen == Screen::RelayCatalogObservation {
                                 s.controller.close_profile_edit();
                             }
-                            if matches!(
+                            if s.controller.discard_collaboration() {
+                                true
+                            } else if matches!(
                                 s.controller.screen,
                                 Screen::ProviderRegistration
                                     | Screen::BackendRelayReadiness
@@ -18990,3 +19055,7 @@ mod tests {
         assert!(!c.back());
     }
 }
+
+#[cfg(test)]
+#[path = "collaboration_tests.rs"]
+mod collaboration_tests;

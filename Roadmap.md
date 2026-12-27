@@ -6,7 +6,7 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [ ] Phase 3 — Rescue engine (in progress)
 - [ ] Phase 4 — Obsidian memory (in progress)
 - [ ] Phase 5 — Agent connectivity (in progress)
-- [ ] Phase 6 — Collaboration
+- [ ] Phase 6 — Collaboration (in progress)
 - [ ] Phase 7 — MCP
 - [ ] Phase 8 — Execution environments
 - [ ] Phase 9 — Self-inspection
@@ -111,6 +111,15 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [ ] User-authorized server backend deployment and identity, secure server-side credentials, actual provider catalog/text request acceptance, real agent health/usage and scoped execution/handoff
 - [ ] Physical Android profile/readiness/secure UI verification; authenticated relay session and explicit context-delivery authorization
 - [ ] Authorized fallback policy respecting account restrictions and rate limits, never quota circumvention
+
+
+## Phase 6 checkpoint
+- [x] Explicit atomic five-role simulated team in an existing project (Leader, Researcher, Developer, Tester, Reviewer); no implied provider connectivity
+- [x] Bounded durable per-agent histories and separate per-task shared advisory messages, exact revision-bound writes, old checkpoint compatibility, no automatic dispatch or public export
+- [x] Actual local scripted rehearsal with five dependent simulated tasks, independent chats, shared messages, 50% interruption, durable checkpoint and Developer-to-Reviewer handoff, reopen and exact receipt checks (QA37 software)
+- [x] Native Android local team, chat and shared task-channel views, explicit disposable rehearsal, protected bounded input and stale/cancel/lifecycle policy (QA37 host controller tests; physical device pending)
+- [ ] Physical Android acceptance, real provider-supported conversation execution, scoped task delivery and independent agent responses
+- [ ] Actual private/group communication between connected agents, consented shared context delivery, parallel/swarm orchestration and execution environment leases
 
 See [[Master Development Prompt]], [[Project Status]], [[Architecture]].
 
