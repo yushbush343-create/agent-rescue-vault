@@ -43,7 +43,15 @@ def dependencies(manifest):
 
 
 host_feature = "provider-openai-host"
-require("rescue-relay" not in set(dependencies(ANDROID)), "Android has no server crate dependency")
+# Exact synthetic host-controller integration dependency only. Do not
+# exempt a target-specific normal/build edge, alias or broader target cfg.
+android_manifest = tomllib.loads((APP / "crates/rescue-android/Cargo.toml").read_text())
+host_dev = android_manifest.get("target", {}).get('cfg(not(target_os = "android"))', {}).get("dev-dependencies", {})
+if "rescue-relay" in host_dev:
+    require(host_dev.pop("rescue-relay") == {
+        "path": "../rescue-relay", "features": ["provider-openai-host"]
+    }, "exact non-Android test-only relay server fixture dependency")
+require("rescue-relay" not in set(dependencies(android_manifest)), "Android has no other server crate dependency")
 require("rescue-relay" not in set(dependencies(CORE)), "core has no server crate dependency")
 require(set(ANDROID["features"]) in ({"authenticated-git"}, {"authenticated-git", "relay-catalog-client"},
                                           {"authenticated-git", "relay-catalog-client", "relay-pairing-client"}),
@@ -97,6 +105,17 @@ for module in ("relay_pairing", "relay_enrollment_journal"):
         require(cfg in compact(CORE_LIB).replace(",)", ")"),
                 module + " host-only with explicit pairing feature")
 
+pairing_client = CORE_ROOT / "src/relay_https_client/pairing.rs"
+if pairing_client.is_file():
+    client_root = compact((CORE_ROOT / "src/relay_https_client.rs").read_text())
+    require('#[cfg(feature="relay-pairing-client")]modpairing;' in client_root
+            and '#[cfg(feature="relay-pairing-client")]pubusepairing::*;' in client_root,
+            "pairing client exclusively optional independent feature")
+    client_source = compact(pairing_client.read_text())
+    require("pubstructReviewedRelayEnrollment(RelayEnrollmentConfig);" in client_source
+            and "implRelayPairingReview{fnprepare(" in client_source
+            and "self.endpoint.digest()!=expected_endpoint_digest||self.project!=expected_project" in client_source,
+            "pairing review requires independently expected endpoint and project")
 server_manifest = APP / "crates/rescue-relay/Cargo.toml"
 member = "crates/rescue-relay" in WORKSPACE["workspace"]["members"]
 require(member and server_manifest.is_file(), "relay server workspace package present")
@@ -131,6 +150,10 @@ else:
 operator_source = server_manifest.parent / "src/operator_tls.rs"
 if operator_source.is_file() and "RelayPairingRegistry" in operator_source.read_text():
     expected_edges.add("rescue-core/relay-pairing-client")
+operator_run_path = server_manifest.parent / "src/operator_run.rs"
+if operator_run_path.is_file():
+    expected_edges.add("dep:libc")
+    expected_deps.add("libc")
 require(set(server_features.get(host_feature, [])) == expected_edges,
         "server auth and optional demo route explicitly opt-in through host feature")
 require(host_feature not in server_features.get("default", []), "server auth transport not default")
@@ -143,7 +166,7 @@ for cfg, target in server.get("target", {}).items():
         if dep in deps:
             require(compact(cfg).startswith("cfg(any(")
                     and set(re.findall(r'target_os\s*=\s*"([^"]+)"', cfg))
-                        == {"linux", "windows", "macos"}
+                        == ({"linux", "macos"} if dep == "libc" else {"linux", "windows", "macos"})
                     and isinstance(deps[dep], dict) and deps[dep].get("optional") is True,
                     "server auth/demo dependency optional and desktop-only")
             found[dep] = True
@@ -178,6 +201,19 @@ if operator_demo.is_file():
     require('value=="demo-tls"||value=="demo-pairing-tls"' in demo_main
             and demo_cfg + "{usestd::path::Path;returnmatchtls_demo_cli::run(" in demo_main,
             "operator pairing demo CLI uses existing gated fixture dispatch")
+operator_run = server_manifest.parent / "src/operator_run.rs"
+if operator_run.is_file():
+    require(demo_cfg + "modoperator_run;" in server_lib and demo_cfg + "pubuseoperator_run::{" in server_lib,
+            "bounded private operator runner desktop-only opt-in")
+    runner = operator_run.read_text().split("#[cfg(test)]", 1)[0]
+    require("OperatorTlsRelay::bind(" in compact(runner) and "TcpListener::bind" not in runner,
+            "operator runner delegates fixed-loopback bind")
+    require("libc::O_NOFOLLOW" in runner and "libc::O_NONBLOCK" in runner,
+            "private DER open rejects links and nonblocking special-file races")
+    require("implFnOnce(PairingCodeTransfer)->std::result::Result<(),()>" in compact(runner),
+            "runner transfers code only through explicit consuming private sink")
+    require(not any(x in runner for x in ("println!", "eprintln!", "std::env::", "File::create", "fs::write")),
+            "runner has no console/env or persistence route for secrets")
 transport = compact((server_manifest.parent / "src/transport.rs").read_text())
 require("TcpListener::bind((Ipv4Addr::LOCALHOST,0))" in transport
         and '#[cfg(feature="provider-openai-host")]pubfnserve_mock_once(' in transport,
@@ -212,7 +248,8 @@ for marker in ("relay_session", "relay_attempt_journal", "relay_mock_backend", "
                "RelayEnrollmentJournal", "relay_enrollment_journal", ".relay-enrollments",
                "RelaySessionRevocationHandle", "agent-rescue/relay-pairing-code/v1",
                "PairingSessionRevocation", "OperatorServeOutcome", "operator_demo",
-               "exercise_operator_tls_fixture", "OperatorMockSummary", "demo-pairing-tls"):
+               "exercise_operator_tls_fixture", "OperatorMockSummary", "demo-pairing-tls",
+               "operator_run", "OperatorRunReview", "AuthorizedOperatorRun", "OperatorRunCancellation", "OperatorRunSummary"):
     require(marker not in android_source and marker not in JAVA,
             "Android has no host relay module/authority/filename route")
 require("nativeBeginRelay" not in JAVA and "nativeRelayResult" not in JAVA,
@@ -221,6 +258,18 @@ require("TcpListener" not in android_source and "TcpListener::bind" not in andro
         and "ServerSocket" not in JAVA and "ServerSocketChannel" not in JAVA,
         "no Android local TCP listener implementation")
 layout = compact(LAYOUT)
+if "relayEnrollmentReviewScreen" in LAYOUT:
+    helper = layout[layout.index("staticbooleanrelayEnrollmentReviewScreen("):layout.index("staticbooleanordinaryInputAllowed(")]
+    for title in ("Reviewbackendconnection", "Backendcatalogobservation", "Reviewbackendpairing",
+                  "Backendpairingobservation", "Reviewpairedcatalogread"):
+        require(f'"{title}".equals(title)' in helper, "exact protected relay enrollment title")
+    require("if(relayEnrollmentReviewScreen(title))returntrue;" in layout
+            and "||relayEnrollmentReviewScreen(title);" in layout
+            and "if(relayEnrollmentReviewScreen(screen)||" in layout,
+            "relay enrollment reviews protected, detached and no generic input")
+else:
+    require('"Backend pairing observation"' not in ACCESSIBLE,
+            "paired observation requires Java protection and lifecycle guard")
 require('case"Backendrelayreadiness":' in layout, "backend readiness secure root title")
 require('backendRelayReadinessScreen(screen)||localRelayScopeRehearsalScreen(screen)||"Providerreadiness".equals(screen)' in layout,
         "backend readiness and local rehearsal deny all input")

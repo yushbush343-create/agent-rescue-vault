@@ -35,6 +35,8 @@ HOST_MARKERS = (
     b"RelaySessionRevocationHandle", b"agent-rescue/relay-pairing-code/v1",
     b"PairingSessionRevocation", b"OperatorServeOutcome", b"operator_demo",
     b"exercise_operator_tls_fixture", b"OperatorMockSummary", b"demo-pairing-tls",
+    b"operator_run", b"OperatorRunReview", b"AuthorizedOperatorRun",
+    b"OperatorRunCancellation", b"OperatorRunSummary",
     b"ProviderDispatchBridge", b"ProviderDispatchReview", b"PreparedProviderDispatch",
     b"ApprovedProviderDispatch", b"ProviderBudgetPolicy",
     b"Agent Rescue Loopback Test", b"Agent Rescue Test Root",
@@ -47,7 +49,7 @@ HOST_MARKERS = (
 # build. Current preview APKs never enable this option.
 CLIENT_MARKERS = (
     b"relay_https_client", b"RelayClientBearer", b"ApprovedRelayEndpoint",
-    b"agent-rescue/relay-https-endpoint/v1", b"/v1/relay", b"/v1/pair", b"relay_pairing_protocol", b"relay-pairing", b"relay_https_client::RelayPairingReview", b"agent-rescue/pair-consent/v1",
+    b"agent-rescue/relay-https-endpoint/v1", b"/v1/relay", b"/v1/pair", b"relay_pairing_protocol", b"relay-pairing", b"relay_https_client::RelayPairingReview", b"agent-rescue/pair-consent/v1", b"RelayEnrollmentMetadata", b"ca_der_hex",
 )
 FIXTURE_DIRS = (
     Path(__file__).resolve().parent.parent / "crates/rescue-relay/tests/fixtures/tls",
@@ -65,7 +67,11 @@ def fixture_signatures():
             encoded = base64.b64encode(data)
             # DER and conventional PEM-body encoding. Never print either.
             chunks = [encoded[i:i+64] for i in range(0, len(encoded), 64)]
-            representations = (encoded, b"\n".join(chunks), b"\r\n".join(chunks))
+            # Portable enrollment metadata also uses canonical lower-hex
+            # DER; reject both cases and UTF16LE variants in actual APK.
+            der_hex = data.hex().encode("ascii")
+            representations = (encoded, b"\n".join(chunks), b"\r\n".join(chunks),
+                               der_hex, der_hex.upper())
             signatures.append(data)
             signatures.extend(representations)
             signatures.extend(value.decode("ascii").encode("utf-16-le") for value in representations)
