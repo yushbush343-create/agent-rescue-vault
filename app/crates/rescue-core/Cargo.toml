@@ -33,6 +33,8 @@ rustls = { version = "=0.23.49", default-features = false, features = ["aws_lc_r
 [features]
 remote-https = ["dep:ureq"]
 relay-https-client = ["dep:rustls", "dep:zeroize", "dep:log"]
+relay-pairing = ["dep:zeroize"]
+relay-pairing-client = ["relay-pairing", "relay-https-client"]
 authenticated-git = ["remote-https", "dep:base64", "dep:zeroize", "dep:log"]
 provider-openai-host = ["remote-https", "dep:zeroize", "dep:log"]
 

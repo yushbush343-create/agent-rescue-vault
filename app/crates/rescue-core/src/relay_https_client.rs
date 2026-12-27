@@ -363,7 +363,10 @@ fn transport(_: io::Error) -> RelayClientError {
     RelayClientError::Transport
 }
 
-fn read_reply(stream: &mut impl Read) -> Result<RelayResponse, RelayClientError> {
+fn read_bounded_reply(
+    stream: &mut impl Read,
+    max_body: usize,
+) -> Result<Zeroizing<Vec<u8>>, RelayClientError> {
     let mut header = Vec::with_capacity(MAX_HEADER_BYTES);
     while header.len() < MAX_HEADER_BYTES {
         let mut b = [0];
@@ -389,7 +392,7 @@ fn read_reply(stream: &mut impl Read) -> Result<RelayResponse, RelayClientError>
         .and_then(|x| x.strip_prefix("Content-Length: "))
         .filter(|x| !x.starts_with('0') && x.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|x| x.parse().ok())
-        .filter(|n| *n > 0 && *n <= MAX_RELAY_WIRE_BYTES)
+        .filter(|n| *n > 0 && *n <= max_body)
         .ok_or(RelayClientError::Response)?;
     if lines.next() != Some("Connection: close")
         || lines.next() != Some("Cache-Control: no-store")
@@ -403,7 +406,11 @@ fn read_reply(stream: &mut impl Read) -> Result<RelayResponse, RelayClientError>
     if stream.read(&mut trailing).map_err(transport)? != 0 {
         return Err(RelayClientError::Response);
     }
-    RelayResponse::parse(&body).map_err(|_| RelayClientError::Response)
+    Ok(body)
+}
+fn read_reply(stream: &mut impl Read) -> Result<RelayResponse, RelayClientError> {
+    RelayResponse::parse(&read_bounded_reply(stream, MAX_RELAY_WIRE_BYTES)?)
+        .map_err(|_| RelayClientError::Response)
 }
 impl ApprovedRelayEndpoint {
     /// Consumes the exact endpoint review and bearer, sends at most one typed
@@ -481,6 +488,11 @@ impl ApprovedRelayEndpoint {
         Ok(result)
     }
 }
+
+#[cfg(feature = "relay-pairing-client")]
+mod pairing;
+#[cfg(feature = "relay-pairing-client")]
+pub use pairing::*;
 
 #[cfg(test)]
 mod tests {
