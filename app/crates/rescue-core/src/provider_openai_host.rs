@@ -247,9 +247,7 @@ fn parse_catalog(
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
             || model.id.contains(credentials.0.as_str())
-            || model.id.get(..3).is_some_and(|prefix| {
-                prefix.eq_ignore_ascii_case("sk-") || prefix.eq_ignore_ascii_case("sk_")
-            })
+            || text::credential_shaped(&model.id)
             || !seen.insert(model.id.clone())
         {
             return Err(OpenAiCatalogError::UnsafeResponse);
@@ -494,6 +492,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn catalog_rejects_other_known_credential_shapes_without_echoing_labels() {
+        for label in [
+            "ghp_fixture",
+            "github_pat_fixture",
+            "xoxb-fixture",
+            "AIzaFixture",
+            "ft:sk-ant-fixture",
+        ] {
+            let body = serde_json::to_vec(&serde_json::json!({"object":"list","data":[{"object":"model","id":label,"created":1,"owned_by":"fixture"}]})).unwrap();
+            let mut transport = fake(&body);
+            assert_eq!(
+                observe_with_transport(grant(), &mut transport).err(),
+                Some(OpenAiCatalogError::UnsafeResponse)
+            );
+            assert_eq!(transport.calls, 1);
+        }
+        let mut rate = Fake {
+            reply: Some(Ok(HttpReply {
+                status: 429,
+                content_type: None,
+                content_encoding: None,
+                body: vec![],
+            })),
+            calls: 0,
+        };
+        assert_eq!(
+            observe_with_transport(grant(), &mut rate).err(),
+            Some(OpenAiCatalogError::RateLimited)
+        );
+        assert_eq!(rate.calls, 1);
+    }
     #[test]
     fn rejections_are_sanitized_and_never_retried() {
         for status in [301, 401, 403, 429, 500] {

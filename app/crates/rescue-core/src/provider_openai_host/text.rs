@@ -35,7 +35,7 @@ pub enum OpenAiResponseError {
     LoggingUnsafe,
 }
 
-fn credential_shaped(text: &str) -> bool {
+pub(super) fn credential_shaped(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     // Conservative known token-like prefixes and Bearer header values at
     // word boundaries. This is not arbitrary secret detection or DLP.
@@ -261,6 +261,19 @@ struct Response {
     model: String,
     output: Vec<Item>,
     usage: Option<WireUsage>,
+    // Optional response echoes. A contradiction to the exact approved
+    // request prevents treating the response as completed. Omitted fields
+    // remain unknown; they do not establish provider retention guarantees.
+    store: Option<bool>,
+    stream: Option<bool>,
+    background: Option<bool>,
+    previous_response_id: Option<serde_json::Value>,
+    conversation: Option<serde_json::Value>,
+    instructions: Option<serde_json::Value>,
+    tools: Option<Vec<serde_json::Value>>,
+    max_output_tokens: Option<u32>,
+    error: Option<serde_json::Value>,
+    incomplete_details: Option<serde_json::Value>,
 }
 #[derive(Deserialize)]
 struct WireUsage {
@@ -342,6 +355,19 @@ fn parse_response(reply: HttpReply, grant: &AuthorizedOpenAiText) -> OpenAiTextO
     if response.object != "response"
         || response.model != review.model
         || response.output.len() > MAX_ITEMS
+        || response.store == Some(true)
+        || response.stream == Some(true)
+        || response.background == Some(true)
+        || response.previous_response_id.is_some()
+        || response.conversation.is_some()
+        || response.instructions.is_some()
+        || response
+            .tools
+            .as_ref()
+            .is_some_and(|tools| !tools.is_empty())
+        || response
+            .max_output_tokens
+            .is_some_and(|cap| cap != review.max_output_tokens)
     {
         return unknown(review);
     }
@@ -351,6 +377,11 @@ fn parse_response(reply: HttpReply, grant: &AuthorizedOpenAiText) -> OpenAiTextO
         "failed" | "cancelled" => return rejected(review),
         _ => return unknown(review),
     };
+    if response.error.is_some()
+        || (status == OpenAiTextStatus::Completed && response.incomplete_details.is_some())
+    {
+        return unknown(review);
+    }
     let usage = response.usage.map(OpenAiReportedUsage::from);
     if usage
         .as_ref()
@@ -706,6 +737,104 @@ mod tests {
         );
         assert_eq!(transport.calls, 1);
     }
+    #[test]
+    fn contradictory_response_scope_or_terminal_error_remains_unknown() {
+        // Explicit provider echoes conflicting with the reviewed five-field
+        // request cannot establish that the observed response matches it.
+        for (field, value) in [
+            ("store", serde_json::json!(true)),
+            ("background", serde_json::json!(true)),
+            ("stream", serde_json::json!(true)),
+            ("conversation", serde_json::json!({"id":"other-context"})),
+            ("previous_response_id", serde_json::json!("other-response")),
+            ("instructions", serde_json::json!("unreviewed context")),
+            (
+                "tools",
+                serde_json::json!([{"type":"function","name":"unreviewed"}]),
+            ),
+            ("max_output_tokens", serde_json::json!(64)),
+            ("error", serde_json::json!({"code":"fixture-failure"})),
+            (
+                "incomplete_details",
+                serde_json::json!({"reason":"max_output_tokens"}),
+            ),
+        ] {
+            let mut value_response = response("completed", true);
+            value_response[field] = value;
+            let mut transport = fake(value_response);
+            let result = execute_with_transport(grant(), &mut transport).unwrap();
+            assert_eq!(result.status(), OpenAiTextStatus::Unknown);
+            assert!(result.text().is_none() && result.usage().is_none());
+            assert_eq!(transport.calls, 1);
+        }
+    }
+    #[test]
+    fn legal_response_echoes_and_discarded_reasoning_refusal_are_inert() {
+        let mut value = response("completed", true);
+        value["store"] = false.into();
+        value["background"] = false.into();
+        value["previous_response_id"] = serde_json::Value::Null;
+        value["instructions"] = serde_json::Value::Null;
+        value["tools"] = serde_json::json!([]);
+        value["max_output_tokens"] = 32.into();
+        value["error"] = serde_json::Value::Null;
+        value["incomplete_details"] = serde_json::Value::Null;
+        value["output"][0]["summary"] =
+            serde_json::json!([{"type":"summary_text","text":"never rendered"}]);
+        value["output"][1]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"type":"refusal","refusal":"never rendered"}));
+        let mut transport = fake(value);
+        let result = execute_with_transport(grant(), &mut transport).unwrap();
+        assert_eq!(result.status(), OpenAiTextStatus::Completed);
+        assert_eq!(result.text(), Some("fixture answer\n"));
+        assert_eq!(result.usage().unwrap().total_tokens(), 15);
+        assert_eq!(transport.calls, 1);
+    }
+    #[test]
+    fn escaped_and_split_key_echoes_and_content_budget_fail_closed() {
+        let escaped = br#"{"object":"response","status":"completed","model":"fixture-model","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"\u0066ixture-only-"},{"type":"output_text","text":"not-real-key"}]}]}"#;
+        assert!(!std::str::from_utf8(escaped).unwrap().contains(TOKEN));
+        let mut transport = Fake {
+            reply: Some(Ok(HttpReply {
+                status: 200,
+                content_type: Some("application/json".into()),
+                encoding: None,
+                body: escaped.to_vec(),
+            })),
+            calls: 0,
+        };
+        assert_eq!(
+            execute_with_transport(grant(), &mut transport)
+                .unwrap()
+                .status(),
+            OpenAiTextStatus::Unknown
+        );
+        let mut value = response("completed", true);
+        value["output"][1]["content"] = serde_json::Value::Array(
+            (0..=MAX_ITEMS)
+                .map(|_| serde_json::json!({"type":"output_text","text":"x"}))
+                .collect(),
+        );
+        let mut transport = fake(value);
+        assert_eq!(
+            execute_with_transport(grant(), &mut transport)
+                .unwrap()
+                .status(),
+            OpenAiTextStatus::Unknown
+        );
+        let mut value = response("completed", true);
+        value["output"][1]["content"][0]["text"] = "x".repeat(MAX_OUTPUT_BYTES + 1).into();
+        let mut transport = fake(value);
+        assert_eq!(
+            execute_with_transport(grant(), &mut transport)
+                .unwrap()
+                .status(),
+            OpenAiTextStatus::Unknown
+        );
+    }
+
     #[test]
     fn malformed_output_usage_echoes_and_unrequested_items_fail_closed() {
         let mut cases = Vec::new();
