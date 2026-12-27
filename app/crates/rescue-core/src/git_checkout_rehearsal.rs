@@ -128,6 +128,35 @@ impl MaterializedPrivateCheckout {
     }
 }
 
+/// A point-in-time readback result after successful atomic publication.
+/// Failure does not mean rollback or permission to retry.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CheckoutPublicationReadback {
+    Verified(CheckoutReadback),
+    Unverified,
+}
+
+/// Publication succeeded. Durability and exact readback are independent.
+pub struct VerifiedMaterializedPrivateCheckout {
+    published: MaterializedPrivateCheckout,
+    readback: CheckoutPublicationReadback,
+    review_digest: String,
+}
+impl VerifiedMaterializedPrivateCheckout {
+    pub fn manifest(&self) -> &CheckoutManifest {
+        self.published.manifest()
+    }
+    pub fn durability_confirmed(&self) -> bool {
+        self.published.durability_confirmed()
+    }
+    pub fn readback(&self) -> &CheckoutPublicationReadback {
+        &self.readback
+    }
+    pub fn review_digest(&self) -> &str {
+        &self.review_digest
+    }
+}
+
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
@@ -275,6 +304,29 @@ impl ApprovedPrivateCheckout {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             materialize::publish(self.0, private_parent)
+                .map(materialize::Published::into_materialized)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = (self, private_parent);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "atomic private checkout publication unsupported",
+            ))
+        }
+    }
+    /// Publish once, then read back against the exact retained reviewed plan
+    /// and the same directory identity. Err means publication was not
+    /// observed; after successful rename, any verification failure is
+    /// returned as a published but Unverified result. No repair or retry.
+    pub fn materialize_and_verify(
+        self,
+        private_parent: &Path,
+    ) -> io::Result<VerifiedMaterializedPrivateCheckout> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            materialize::publish(self.0, private_parent)
+                .map(|published| published.into_verified(private_parent))
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
@@ -687,26 +739,44 @@ mod materialize {
         plan: &PrivateCheckoutPlan,
         parent_path: &Path,
     ) -> io::Result<CheckoutReadback> {
+        let (canonical, parent) = open_parent(parent_path)?;
+        let root = open_dir(&parent, plan.manifest.destination_id())?;
+        verify_anchored(plan, parent_path, &canonical, &parent, &root)
+    }
+
+    fn verify_anchored(
+        plan: &PrivateCheckoutPlan,
+        parent_path: &Path,
+        canonical: &Path,
+        parent: &File,
+        root: &File,
+    ) -> io::Result<CheckoutReadback> {
+        // Never accept a replacement directory (even identical bytes) as
+        // evidence of the just-published inode.
+        if !same(
+            &root.metadata()?,
+            &open_dir(parent, plan.manifest.destination_id())?.metadata()?,
+        ) {
+            return Err(invalid("checkout identity changed before readback"));
+        }
         let manifest = manifest_bytes(&plan.manifest)?;
         let mut expected = ExpectedDirectory::default();
         expected.insert(MANIFEST_NAME, &manifest)?;
         for (entry, bytes) in plan.manifest.entries.iter().zip(&plan.bodies) {
             expected.insert(entry.path(), bytes)?;
         }
-        let (canonical, parent) = open_parent(parent_path)?;
-        let root = open_dir(&parent, plan.manifest.destination_id())?;
         let mut all_observed = Vec::new();
         let (verified_directories, observed) =
-            verify_directory(&root, &expected, "", &mut all_observed)?;
-        recheck_observations(&root, &expected, &all_observed)?;
-        if !same(&parent.metadata()?, &fs::symlink_metadata(&canonical)?)
+            verify_directory(root, &expected, "", &mut all_observed)?;
+        recheck_observations(root, &expected, &all_observed)?;
+        if !same(&parent.metadata()?, &fs::symlink_metadata(canonical)?)
             || !same(
                 &parent.metadata()?,
                 &open_parent(parent_path)?.1.metadata()?,
             )
             || !metadata_stable(
                 &observed,
-                &open_dir(&parent, plan.manifest.destination_id())?.metadata()?,
+                &open_dir(parent, plan.manifest.destination_id())?.metadata()?,
             )
         {
             return Err(invalid("checkout identity changed during readback"));
@@ -718,14 +788,48 @@ mod materialize {
         })
     }
 
+    pub(super) struct Published {
+        plan: PrivateCheckoutPlan,
+        canonical: PathBuf,
+        parent: File,
+        root: File,
+        durability_confirmed: bool,
+    }
+    impl Published {
+        pub(super) fn into_materialized(self) -> MaterializedPrivateCheckout {
+            MaterializedPrivateCheckout {
+                manifest: self.plan.manifest,
+                durability_confirmed: self.durability_confirmed,
+            }
+        }
+        pub(super) fn into_verified(
+            self,
+            parent_path: &Path,
+        ) -> VerifiedMaterializedPrivateCheckout {
+            let readback = match verify_anchored(
+                &self.plan,
+                parent_path,
+                &self.canonical,
+                &self.parent,
+                &self.root,
+            ) {
+                Ok(report) => CheckoutPublicationReadback::Verified(report),
+                Err(_) => CheckoutPublicationReadback::Unverified,
+            };
+            let review_digest = self.plan.digest.clone();
+            VerifiedMaterializedPrivateCheckout {
+                published: self.into_materialized(),
+                readback,
+                review_digest,
+            }
+        }
+    }
+
     /// All writes happen under a freshly created, exclusively owned staging
     /// directory in the user-authorized app-private parent. A TempDir guard
     /// removes unpublished contents on error. Existing destination leaves are
     /// never opened, removed or overwritten; kernel no-replace is mandatory.
-    pub(super) fn publish(
-        plan: PrivateCheckoutPlan,
-        parent_path: &Path,
-    ) -> io::Result<MaterializedPrivateCheckout> {
+    pub(super) fn publish(plan: PrivateCheckoutPlan, parent_path: &Path) -> io::Result<Published> {
         let (canonical, parent) = open_parent(parent_path)?;
         let stage = tempfile::Builder::new()
             .prefix(".checkout-stage-")
@@ -799,8 +903,11 @@ mod materialize {
         // Do not attempt any path-based deletion after successful publication.
         let _ = stage.keep();
         let durability_confirmed = parent.sync_all().is_ok();
-        Ok(MaterializedPrivateCheckout {
-            manifest: plan.manifest,
+        Ok(Published {
+            plan,
+            canonical,
+            parent,
+            root: current_stage,
             durability_confirmed,
         })
     }
@@ -808,6 +915,58 @@ mod materialize {
     mod readback_race_tests {
         use super::*;
         use std::sync::{Arc, Barrier};
+
+        #[test]
+        fn identical_replacement_after_rename_is_published_but_unverified() {
+            let temp = tempfile::tempdir().unwrap();
+            let parent = temp.path().join("private");
+            fs::create_dir(&parent).unwrap();
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+            // This tests the publication/readback boundary only; real Git
+            // fixture integration tests establish the typed planner inputs.
+            let plan = PrivateCheckoutPlan {
+                manifest: CheckoutManifest {
+                    version: 1,
+                    partial_historical_markdown_subset: true,
+                    origin: GitNoteOrigin::LocalSnapshot,
+                    owner: "fixture".into(),
+                    repo: "repo".into(),
+                    branch: "main".into(),
+                    commit_id: "1".repeat(40),
+                    root_tree_id: "2".repeat(40),
+                    destination_id: "copy".into(),
+                    entries: vec![CheckoutManifestEntry {
+                        path: "Note.md".into(),
+                        blob_id: "3".repeat(40),
+                        byte_count: 5,
+                    }],
+                },
+                bodies: vec![b"note\n".to_vec()],
+                digest: "test-only".into(),
+            };
+            let published = publish(plan, &parent).unwrap();
+            fs::rename(parent.join("copy"), parent.join("moved")).unwrap();
+            fs::create_dir(parent.join("copy")).unwrap();
+            fs::set_permissions(parent.join("copy"), fs::Permissions::from_mode(0o700)).unwrap();
+            for name in ["Note.md", MANIFEST_NAME] {
+                fs::copy(
+                    parent.join("moved").join(name),
+                    parent.join("copy").join(name),
+                )
+                .unwrap();
+                fs::set_permissions(
+                    parent.join("copy").join(name),
+                    fs::Permissions::from_mode(0o600),
+                )
+                .unwrap();
+            }
+            // Even byte-identical replacement cannot satisfy the retained
+            // published inode. The success of rename is never erased.
+            let result = published.into_verified(&parent);
+            assert_eq!(result.readback(), &CheckoutPublicationReadback::Unverified);
+            assert_eq!(fs::read(parent.join("copy/Note.md")).unwrap(), b"note\n");
+            assert_eq!(fs::read(parent.join("moved/Note.md")).unwrap(), b"note\n");
+        }
 
         #[test]
         fn nested_in_place_mutation_after_initial_pass_fails_final_recheck() {

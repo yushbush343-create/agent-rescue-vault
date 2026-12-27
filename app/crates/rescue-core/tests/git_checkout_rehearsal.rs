@@ -533,3 +533,94 @@ fn native_review_preserves_unicode_bom_combining_marks_tabs_and_no_final_newline
     assert!(!plan.review_note_body(0).unwrap().ends_with('\n'));
     assert!(!parent.join("unicode-review").exists());
 }
+
+#[test]
+fn approved_publish_and_readback_retains_exact_multinote_plan_and_does_not_overwrite() {
+    use rescue_core::git_checkout_rehearsal::CheckoutPublicationReadback;
+    let root = tempdir().unwrap();
+    let parent = private_parent(root.path());
+    let (repo, snap) = fixture(root.path());
+    let selected = [
+        selected(&snap, "Docs/Note.md"),
+        selected(&snap, "Docs/Umñ.md"),
+    ];
+    let prepare = || {
+        prepare_private_checkout(&snap, snap.source().commit_id(), "verified-copy", &selected)
+            .unwrap()
+    };
+    let index_before = fs::read(repo.join(".git/index")).unwrap();
+    let plan = prepare();
+    let digest = plan.digest().to_owned();
+    let published = plan
+        .confirm(&digest)
+        .unwrap()
+        .materialize_and_verify(&parent)
+        .unwrap();
+    assert!(published.durability_confirmed());
+    let CheckoutPublicationReadback::Verified(report) = published.readback() else {
+        panic!("expected exact readback of published subset");
+    };
+    assert_eq!(report.verified_notes(), 2);
+    assert_eq!(
+        report.verified_bytes(),
+        b"exact nested note\r\n".len() + "UTF-8 private note\n".len()
+    );
+    assert_eq!(report.verified_directories(), 2);
+    assert_eq!(published.manifest().destination_id(), "verified-copy");
+    assert_eq!(published.review_digest(), digest);
+    let output = parent.join("verified-copy");
+    let manifest_before = fs::read(output.join(".agent-rescue-checkout.json")).unwrap();
+    assert_eq!(
+        fs::read(output.join("Docs/Note.md")).unwrap(),
+        b"exact nested note\r\n"
+    );
+    assert_eq!(
+        fs::read(output.join("Docs/Umñ.md")).unwrap(),
+        b"UTF-8 private note\n"
+    );
+    assert!(
+        prepare()
+            .confirm(&digest)
+            .unwrap()
+            .materialize_and_verify(&parent)
+            .is_err()
+    );
+    assert_eq!(
+        fs::read(output.join(".agent-rescue-checkout.json")).unwrap(),
+        manifest_before
+    );
+    assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index_before);
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+}
+
+#[test]
+fn deceptive_existing_subset_or_symlink_does_not_become_publication_success() {
+    let root = tempdir().unwrap();
+    let parent = private_parent(root.path());
+    let (_, snap) = fixture(root.path());
+    let selected = [selected(&snap, "Docs/Note.md")];
+    let prepare =
+        |dest| prepare_private_checkout(&snap, snap.source().commit_id(), dest, &selected).unwrap();
+    let old = prepare("exists");
+    let digest = old.digest().to_owned();
+    old.confirm(&digest).unwrap().materialize(&parent).unwrap();
+    // Exact contents already existing are NOT proof this invocation published.
+    assert!(
+        prepare("exists")
+            .confirm(&digest)
+            .unwrap()
+            .materialize_and_verify(&parent)
+            .is_err()
+    );
+    std::os::unix::fs::symlink(parent.join("exists"), parent.join("alias")).unwrap();
+    let alias = prepare("alias");
+    let digest = alias.digest().to_owned();
+    assert!(
+        alias
+            .confirm(&digest)
+            .unwrap()
+            .materialize_and_verify(&parent)
+            .is_err()
+    );
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), 2);
+}
