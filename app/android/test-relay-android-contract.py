@@ -45,8 +45,12 @@ def dependencies(manifest):
 host_feature = "provider-openai-host"
 require("rescue-relay" not in set(dependencies(ANDROID)), "Android has no server crate dependency")
 require("rescue-relay" not in set(dependencies(CORE)), "core has no server crate dependency")
-require(set(ANDROID["features"]) in ({"authenticated-git"}, {"authenticated-git", "relay-catalog-client"}),
+require(set(ANDROID["features"]) in ({"authenticated-git"}, {"authenticated-git", "relay-catalog-client"},
+                                          {"authenticated-git", "relay-catalog-client", "relay-pairing-client"}),
         "explicit optional client feature allowlist")
+if "relay-pairing-client" in ANDROID["features"]:
+    require(ANDROID["features"]["relay-pairing-client"] == ["relay-catalog-client", "rescue-core/relay-pairing-client"],
+            "optional pairing client contains only catalog and typed pairing dependencies")
 if "relay-catalog-client" in ANDROID["features"]:
     require(ANDROID["features"]["relay-catalog-client"] == ["rescue-core/relay-https-client"],
             "optional catalog client has no host/server feature edge")
@@ -60,11 +64,13 @@ while todo:
     seen.add(feature)
     todo.extend(value for value in core_features.get(feature, []) if value in core_features)
 require(host_feature not in seen, "Android reachable core features exclude relay host feature")
+require("relay-pairing-client" not in seen, "ordinary and auth Git builds exclude pairing client")
+require("relay-pairing" not in seen, "ordinary and auth Git builds exclude optional pairing")
 require("relay-https-client" not in seen, "ordinary and auth Git builds exclude optional client")
 
 # These modules may land in parallel with the standalone Android policy.
 # If present, both file and declaration must exist with exact desktop cfg.
-for module in ("relay_session", "relay_attempt_journal", "relay_mock_backend", "relay_provider_bridge"):
+for module in ("relay_session", "relay_attempt_journal", "relay_mock_backend", "relay_provider_bridge", "relay_enrollment_journal"):
     path = CORE_ROOT / f"src/{module}.rs"
     declared = bool(re.search(r"\b(?:pub\s+)?mod\s+" + module + r"\s*;", CORE_LIB))
     require(declared == path.is_file(), module + " file/declaration consistency")
@@ -75,6 +81,21 @@ for module in ("relay_session", "relay_attempt_journal", "relay_mock_backend", "
                 module + " desktop-only host gate")
     else:
         require(not declared, module + " absent from standalone Android base")
+
+pairing_protocol = CORE_ROOT / "src/relay_pairing_protocol.rs"
+if pairing_protocol.is_file():
+    require('#[cfg(feature="relay-pairing")]pubmodrelay_pairing_protocol;'
+            in compact(CORE_LIB).replace(",)", ")"),
+            "pure pairing protocol independently gated")
+pairing_module = CORE_ROOT / "src/relay_pairing.rs"
+if pairing_module.is_file():
+    pairing_cfg = ('#[cfg(all(feature="provider-openai-host",feature="relay-pairing",'
+                   'any(target_os="linux",target_os="windows",target_os="macos")))]pubmodrelay_pairing;')
+    require(pairing_cfg in compact(CORE_LIB).replace(",)", ")"),
+            "pairing mint/redeem registry is host-only with explicit feature")
+else:
+    require(not re.search(r"\b(?:pub\s+)?mod\s+relay_pairing\s*;", CORE_LIB),
+            "no orphan pairing registry declaration")
 
 server_manifest = APP / "crates/rescue-relay/Cargo.toml"
 member = "crates/rescue-relay" in WORKSPACE["workspace"]["members"]
@@ -137,6 +158,12 @@ if tls.is_file():
 require(demo_cfg + "modtls_demo;" in server_lib
         and demo_cfg + "pubusetls_demo::{TlsMockSummary,exercise_tls_mock_fixture};" in server_lib,
         "TLS demo fixture and exports gated to opted-in Unix desktop")
+operator_tls = server_manifest.parent / "src/operator_tls.rs"
+if operator_tls.is_file():
+    require(tls_cfg + "modoperator_tls;" in server_lib,
+            "operator TLS server remains desktop-only opt-in")
+    require(tls_cfg + "pubuseoperator_tls" in server_lib,
+            "operator TLS exports remain desktop-only opt-in")
 transport = compact((server_manifest.parent / "src/transport.rs").read_text())
 require("TcpListener::bind((Ipv4Addr::LOCALHOST,0))" in transport
         and '#[cfg(feature="provider-openai-host")]pubfnserve_mock_once(' in transport,
@@ -164,7 +191,9 @@ for marker in ("relay_session", "relay_attempt_journal", "relay_mock_backend", "
                "HttpRelayRequest", "RelayTransportError", "loopback relay transport failure",
                "loopback relay deadline exceeded", "invalid bounded relay response", "usage: rescue-relay demo",
                "Mock-only local demo", "Durable mock attempts verified:", "tls_demo_cli",
-               "exercise_tls_mock_fixture", "TlsMockSummary", "--test-key-der", "begin_provider_invocation"):
+               "exercise_tls_mock_fixture", "TlsMockSummary", "--test-key-der", "begin_provider_invocation",
+               "RelayPairingRegistry", "PairingCancellation", "OperatorTlsRelay", "operator_tls",
+               "RelayEnrollmentJournal", "relay_enrollment_journal", ".relay-enrollments"):
     require(marker not in android_source and marker not in JAVA,
             "Android has no host relay module/authority/filename route")
 require("nativeBeginRelay" not in JAVA and "nativeRelayResult" not in JAVA,

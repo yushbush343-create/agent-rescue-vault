@@ -29,6 +29,9 @@ HOST_MARKERS = (
     b"usage: rescue-relay demo", b"Mock-only local demo", b"Durable mock attempts verified:",
     b"tls_demo_cli", b"exercise_tls_mock_fixture", b"TlsMockSummary",
     b"--test-key-der", b"begin_provider_invocation",
+    b"relay_pairing.rs", b"RelayPairingRegistry", b"PairingCancellation",
+    b"OperatorTlsRelay", b"operator_tls", b"relay_enrollment_journal",
+    b"RelayEnrollmentJournal", b".relay-enrollments",
     b"ProviderDispatchBridge", b"ProviderDispatchReview", b"PreparedProviderDispatch",
     b"ApprovedProviderDispatch", b"ProviderBudgetPolicy",
     b"Agent Rescue Loopback Test", b"Agent Rescue Test Root",
@@ -41,7 +44,7 @@ HOST_MARKERS = (
 # build. Current preview APKs never enable this option.
 CLIENT_MARKERS = (
     b"relay_https_client", b"RelayClientBearer", b"ApprovedRelayEndpoint",
-    b"agent-rescue/relay-https-endpoint/v1", b"/v1/relay",
+    b"agent-rescue/relay-https-endpoint/v1", b"/v1/relay", b"/v1/pair", b"relay_pairing_protocol", b"relay-pairing", b"relay_https_client::RelayPairingReview",
 )
 FIXTURE_DIRS = (
     Path(__file__).resolve().parent.parent / "crates/rescue-relay/tests/fixtures/tls",

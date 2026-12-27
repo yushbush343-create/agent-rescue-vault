@@ -29,8 +29,12 @@ def between(source, start, end):
     return source[source.index(start):source.index(end, source.index(start))]
 
 
-require(set(ANDROID["features"]) in ({"authenticated-git"}, {"authenticated-git", "relay-catalog-client"}),
+require(set(ANDROID["features"]) in ({"authenticated-git"}, {"authenticated-git", "relay-catalog-client"},
+                                          {"authenticated-git", "relay-catalog-client", "relay-pairing-client"}),
         "explicit Android feature allowlist")
+if "relay-pairing-client" in ANDROID["features"]:
+    require(ANDROID["features"]["relay-pairing-client"] == ["relay-catalog-client", "rescue-core/relay-pairing-client"],
+            "optional pairing client contains only catalog and typed pairing dependencies")
 if "relay-catalog-client" in ANDROID["features"]:
     require(ANDROID["features"]["relay-catalog-client"] == ["rescue-core/relay-https-client"],
             "optional reviewed catalog client enables only typed HTTPS client")
@@ -55,12 +59,20 @@ while todo:
     seen.add(feature)
     todo.extend(value for value in core_features.get(feature, []) if value in core_features)
 require(host not in seen, "core feature graph excludes host adapter")
+require("relay-pairing-client" not in seen, "ordinary/auth Git graph excludes pairing client")
+require("relay-pairing" not in seen, "ordinary/auth Git graph excludes optional pairing")
 require("relay-https-client" not in seen, "ordinary/auth Git feature graph excludes optional relay client")
 client = "relay-https-client"
 require(client in core_features and set(core_features[client]) == {"dep:rustls", "dep:zeroize", "dep:log"},
         "safe typed HTTPS client has no host provider/server dependency")
+if "relay-pairing" in core_features:
+    require(set(core_features["relay-pairing"]) == {"dep:zeroize"},
+            "pairing protocol dependency has no host authority or provider transport")
+if "relay-pairing-client" in core_features:
+    require(set(core_features["relay-pairing-client"]) == {"relay-pairing", "relay-https-client"},
+            "pairing client has only typed protocol and HTTPS dependencies")
 client_seen = set()
-client_todo = [client, "remote-https", "authenticated-git", "default"]
+client_todo = [client, "relay-pairing-client", "remote-https", "authenticated-git", "default"]
 while client_todo:
     feature = client_todo.pop()
     if feature in client_seen:
@@ -191,6 +203,7 @@ require(build.index("apk_android_verify_jni_inventory")
 require(build.index('check-provider-apk-payload.py"--apk"$STAGE/unsigned.apk"')
         < build.index('apksigner"sign'),
         "all unsigned APK members checked before signing")
-require("relay-catalog-client" not in BUILD and "relay-https-client" not in BUILD,
+require("relay-catalog-client" not in BUILD and "relay-https-client" not in BUILD
+        and "relay-pairing-client" not in BUILD and "relay-pairing" not in BUILD,
         "optional client is not an APK build mode")
 print(f"Provider Android source contract: {checked} cases passed")
