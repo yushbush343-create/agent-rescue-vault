@@ -1,8 +1,11 @@
-//! Offline private catalog-mock deployment review only.
+//! Offline private catalog-mock deployment review and public metadata export only.
 //! This command never constructs a listener, reads a private key, creates a
 //! session, transfers a code, or contacts a provider. Input is treated as
 //! untrusted public metadata; diagnostics do not echo paths or file contents.
-use rescue_relay::{MAX_PRIVATE_DEPLOYMENT_MANIFEST_BYTES, PrivateDeploymentPlan};
+use rescue_relay::{
+    MAX_PRIVATE_DEPLOYMENT_MANIFEST_BYTES, PrivateDeploymentPlan, ProvisioningExportError,
+    write_private_invitation,
+};
 use std::{
     fs,
     io::{Read, Write},
@@ -102,6 +105,52 @@ pub(super) fn run(path: &Path, output: &mut impl Write) -> Result<(), &'static s
     render_review(&plan, output)
 }
 
+// Preserve the writer's exact distinction between not-created and a possibly
+// created artifact whose directory durability could not be verified.
+fn export_error(error: ProvisioningExportError) -> &'static str {
+    match error {
+        ProvisioningExportError::ReviewMismatch => "operator provisioning review mismatch",
+        ProvisioningExportError::InvalidMetadata => "invalid bounded operator invitation metadata",
+        ProvisioningExportError::UnsafeDestination => {
+            "unsafe or existing private invitation destination"
+        }
+        ProvisioningExportError::ExportFailed => "invitation export failed",
+        ProvisioningExportError::CreatedDurabilityUnknown => {
+            "invitation may have been created; durability unverified"
+        }
+    }
+}
+
+pub(super) fn export(
+    path: &Path,
+    approval: &str,
+    private_root: &Path,
+    destination: &Path,
+    output: &mut impl Write,
+) -> Result<(), &'static str> {
+    // Re-read the bounded plan and require the prior exact scope review.
+    // Endpoint identity is separate and never substitutes for deployment approval.
+    let bytes = read_plan(path)?;
+    let plan = PrivateDeploymentPlan::parse(&bytes).map_err(|_| MANIFEST_INVALID)?;
+    let approved = plan
+        .confirm(approval)
+        .map_err(|_| "Private deployment scope review mismatch")?;
+    let endpoint_digest = approved.plan().endpoint_digest().to_owned();
+    write_private_invitation(approved, private_root, destination).map_err(export_error)?;
+    // Writer has returned durable success. If stdout fails, avoid suggesting
+    // that the destination was not created or is safe to overwrite/retry.
+    write!(
+        output,
+        "Public enrollment metadata exported (no overwrite).\n\
+         Endpoint identity digest: {}\n\
+         Verify the fingerprint independently on the receiving client.\n\
+         No listener started; no pairing code, session or provider request.\n",
+        endpoint_digest,
+    )
+    .and_then(|_| output.flush())
+    .map_err(|_| "Public enrollment metadata created; confirmation output unavailable")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,6 +236,213 @@ mod tests {
         // private endpoint is never bound or contacted by this code path.
         assert_eq!(fs::read_to_string(&path).unwrap(), manifest);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    fn private_output_root() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    #[test]
+    fn exact_approved_export_is_importable_public_metadata_and_never_overwrites() {
+        use rescue_core::relay_https_client::RelayEnrollmentMetadata;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private_output_root();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("review-plan.json");
+        let destination = root.join("not-echoed-invitation.json");
+        let manifest = fixture_manifest();
+        let plan = PrivateDeploymentPlan::parse(manifest.as_bytes()).unwrap();
+        fs::write(&path, &manifest).unwrap();
+        let mut output = Vec::new();
+        export(&path, plan.digest(), &root, &destination, &mut output).unwrap();
+        let stdout = String::from_utf8(output).unwrap();
+        assert!(stdout.contains("Public enrollment metadata exported"));
+        assert!(stdout.contains(&format!(
+            "Endpoint identity digest: {}",
+            plan.endpoint_digest()
+        )));
+        assert!(!stdout.contains("not-echoed-invitation"));
+        assert!(!stdout.contains("review-plan"));
+        assert!(!stdout.contains("ca_der_hex"));
+        assert!(!stdout.contains(plan.digest()));
+        let artifact = fs::read(&destination).unwrap();
+        let wire: serde_json::Value = serde_json::from_slice(&artifact).unwrap();
+        let object = wire.as_object().unwrap();
+        assert_eq!(object.len(), 5);
+        for field in [
+            "version",
+            "address",
+            "server_name",
+            "ca_der_hex",
+            "project_id",
+        ] {
+            assert!(object.contains_key(field));
+        }
+        assert_eq!(wire["address"], "192.168.77.10:8443");
+        assert_eq!(wire["project_id"], "fixture-project");
+        assert_eq!(wire["ca_der_hex"], hex(plan.ca_der()));
+        let typed = RelayEnrollmentMetadata::parse(&artifact)
+            .unwrap()
+            .into_config()
+            .unwrap();
+        assert!(
+            typed
+                .review(plan.endpoint_digest(), plan.project_id())
+                .is_ok()
+        );
+        assert_eq!(
+            fs::metadata(&destination).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), manifest);
+        let mut repeat_output = Vec::new();
+        assert!(
+            export(
+                &path,
+                plan.digest(),
+                &root,
+                &destination,
+                &mut repeat_output
+            )
+            .is_err()
+        );
+        assert!(repeat_output.is_empty());
+        assert_eq!(fs::read(&destination).unwrap(), artifact);
+    }
+
+    #[test]
+    fn export_rejects_wrong_or_endpoint_digest_and_unsafe_destinations_without_output() {
+        let dir = private_output_root();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("review.json");
+        let destination = root.join("invitation.json");
+        let manifest = fixture_manifest();
+        let plan = PrivateDeploymentPlan::parse(manifest.as_bytes()).unwrap();
+        fs::write(&path, &manifest).unwrap();
+        let mut output = Vec::new();
+        for approval in [&"0".repeat(64), plan.endpoint_digest()] {
+            assert!(export(&path, approval, &root, &destination, &mut output).is_err());
+            assert!(!destination.exists());
+        }
+        // Changing even a scope-only field after review must not be
+        // approved by the old deployment digest (endpoint unchanged).
+        fs::write(
+            &path,
+            manifest.replace("\"max_requests\":8", "\"max_requests\":9"),
+        )
+        .unwrap();
+        assert!(export(&path, plan.digest(), &root, &destination, &mut output).is_err());
+        assert!(!destination.exists());
+        fs::write(&path, &manifest).unwrap();
+        let nested = root.join("sub");
+        fs::create_dir(&nested).unwrap();
+        let nested_destination = nested.join("invitation.json");
+        assert!(
+            export(
+                &path,
+                plan.digest(),
+                &root,
+                &nested_destination,
+                &mut output
+            )
+            .is_err()
+        );
+        assert!(!nested_destination.exists());
+        let foreign = private_output_root();
+        use std::os::unix::fs::PermissionsExt;
+        let foreign_root = foreign.path().canonicalize().unwrap();
+        fs::set_permissions(&foreign_root, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            export(
+                &path,
+                plan.digest(),
+                &foreign_root,
+                &foreign_root.join("unprivate.json"),
+                &mut output
+            )
+            .is_err()
+        );
+        assert!(!foreign_root.join("unprivate.json").exists());
+        fs::set_permissions(&foreign_root, fs::Permissions::from_mode(0o700)).unwrap();
+        let other_destination = foreign
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("invitation.json");
+        assert!(export(&path, plan.digest(), &root, &other_destination, &mut output).is_err());
+        assert!(!other_destination.exists());
+        let real = root.join("untouched.txt");
+        fs::write(&real, b"unchanged").unwrap();
+        symlink(&real, &destination).unwrap();
+        assert!(export(&path, plan.digest(), &root, &destination, &mut output).is_err());
+        assert_eq!(fs::read(&real).unwrap(), b"unchanged");
+        assert!(
+            fs::symlink_metadata(&destination)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let linked_root = foreign.path().join("linked-root");
+        symlink(&root, &linked_root).unwrap();
+        assert!(
+            export(
+                &path,
+                plan.digest(),
+                &linked_root,
+                &linked_root.join("new.json"),
+                &mut output
+            )
+            .is_err()
+        );
+        assert!(!root.join("new.json").exists());
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn output_failure_after_created_file_does_not_report_export_failure() {
+        struct BrokenOutput;
+        impl Write for BrokenOutput {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("untrusted output error"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = private_output_root();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("review.json");
+        let destination = root.join("invitation.json");
+        let manifest = fixture_manifest();
+        let plan = PrivateDeploymentPlan::parse(manifest.as_bytes()).unwrap();
+        fs::write(&path, &manifest).unwrap();
+        assert_eq!(
+            export(&path, plan.digest(), &root, &destination, &mut BrokenOutput),
+            Err("Public enrollment metadata created; confirmation output unavailable")
+        );
+        assert!(destination.is_file());
+        struct FlushFails;
+        impl Write for FlushFails {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("output flush failure"))
+            }
+        }
+        let second = root.join("second.json");
+        assert_eq!(
+            export(&path, plan.digest(), &root, &second, &mut FlushFails),
+            Err("Public enrollment metadata created; confirmation output unavailable")
+        );
+        assert!(second.is_file());
+        assert_eq!(
+            export_error(rescue_relay::ProvisioningExportError::CreatedDurabilityUnknown),
+            "invitation may have been created; durability unverified"
+        );
     }
 
     #[test]
