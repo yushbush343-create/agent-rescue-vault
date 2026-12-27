@@ -91,7 +91,7 @@ fn evidence_label(source: EvidenceSource) -> &'static str {
         EvidenceSource::LocalSimulation => "Local simulation",
         EvidenceSource::Unverified => "Unverified",
         EvidenceSource::ProviderObservation => {
-            "Provider observation recorded locally (not reverified by exporter)"
+            "Historical provider observation only (no verified connectivity or stopped execution)"
         }
     }
 }
@@ -347,6 +347,42 @@ mod tests {
         p.assign("task-a", "agent-a").unwrap();
         p.transition("task-a", TaskState::Running).unwrap();
         p
+    }
+
+    #[test]
+    fn legacy_provider_export_never_claims_current_work_or_releases_private_labels() {
+        let mut p = Project::new("legacy", "Private project").unwrap();
+        p.add_task("task", "Private task").unwrap();
+        p.register_agent(
+            "provider",
+            "Private agent",
+            AgentRole::Developer,
+            AgentKind::Provider {
+                name: "Private provider".into(),
+            },
+        )
+        .unwrap();
+        let mut legacy = serde_json::to_value(&p.agents).unwrap();
+        legacy["agents"][0]["status"] = "working".into();
+        legacy["agents"][0]["evidence"] = "provider_observation".into();
+        legacy["agents"][0]["name"] = "sk-fixture-LEGACY_PRIVATE_AGENT_CANARY".into();
+        legacy["agents"][0]["kind"]["name"] = "ghs_fixture_LEGACY_PRIVATE_PROVIDER_CANARY".into();
+        legacy["assignments"] = serde_json::json!([{"task":"task","agent":"provider"}]);
+        p.agents = serde_json::from_value(legacy).unwrap();
+        p.transition("task", TaskState::Running).unwrap();
+        let markdown = render_task_history(&p).unwrap();
+        assert!(markdown.as_str().contains("Agent state: Disconnected"));
+        assert!(
+            markdown
+                .as_str()
+                .contains("Historical provider observation only")
+        );
+        assert!(!markdown.as_str().contains("Agent state: Working"));
+        assert!(!markdown.as_str().contains("LEGACY_PRIVATE_"));
+        let native = HistoryExportPreview::new(&p).unwrap();
+        assert!(!native.markdown().contains("LEGACY_PRIVATE_"));
+        assert!(!native.markdown().contains("provider"));
+        assert!(native.markdown().contains("Not proof of remote execution"));
     }
 
     #[test]

@@ -76,6 +76,44 @@ pub struct AgentRegistry {
     assignments: Vec<Assignment>,
 }
 
+// Conservative registration-only shape guard; not a secret scanner.
+// Historical serialized labels remain readable for compatibility and must
+// not be treated as authorization or exported as free-form text.
+fn provider_metadata_is_credential_like(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "sk-",
+        "sk_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "xapp-",
+        "api_key",
+        "apikey",
+        "token_",
+        "secret_",
+        "password_",
+        "bearer ",
+        "api key",
+    ];
+    value.contains('@')
+        || value.contains("://")
+        || PREFIXES.iter().any(|prefix| {
+            lower.match_indices(prefix).any(|(offset, _)| {
+                offset == 0 || !lower.as_bytes()[offset - 1].is_ascii_alphanumeric()
+            })
+        })
+        || value
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .any(|segment| segment.len() >= 32)
+}
+
 impl AgentRegistry {
     pub fn is_empty(&self) -> bool {
         self.agents.is_empty() && self.assignments.is_empty()
@@ -100,8 +138,16 @@ impl AgentRegistry {
         }
         let (status, evidence) = match &kind {
             AgentKind::Simulated => (AgentStatus::Idle, EvidenceSource::LocalSimulation),
-            AgentKind::Provider { name } => {
-                validate_title(name)?;
+            AgentKind::Provider { name: provider } => {
+                validate_title(provider)?;
+                if [id, name, provider.as_str()]
+                    .iter()
+                    .any(|value| provider_metadata_is_credential_like(value))
+                {
+                    return Err(RescueError::Invalid(
+                        "provider registration requires non-secret descriptive metadata",
+                    ));
+                }
                 (AgentStatus::Disconnected, EvidenceSource::Unverified)
             }
         };
@@ -439,6 +485,48 @@ mod tests {
             .is_err()
         );
         assert_eq!(r.agents().len(), 3);
+    }
+
+    #[test]
+    fn provider_registration_rejects_credential_like_ids_labels_and_provider_names() {
+        let (_p, mut r) = fixture();
+        let before = serde_json::to_vec(&r).unwrap();
+        for (id, label, provider) in [
+            ("ghs_fixture", "Description", "Example"),
+            ("agent-sk-fixture", "Description", "Example"),
+            ("new", "Label ghU_fixture", "Example"),
+            ("new", "Label", "Example github_pat_fixture"),
+            ("new", "Label", "https://example.invalid"),
+            ("new", "user@example.invalid", "Example"),
+            ("new", "Label", "Bearer fixture"),
+            ("new", "01234567890123456789012345678901", "Example"),
+        ] {
+            let error = r
+                .register(
+                    id,
+                    label,
+                    AgentRole::Developer,
+                    AgentKind::Provider {
+                        name: provider.into(),
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "invalid state: provider registration requires non-secret descriptive metadata"
+            );
+            assert_eq!(serde_json::to_vec(&r).unwrap(), before);
+        }
+        r.register(
+            "new",
+            "Review José",
+            AgentRole::Developer,
+            AgentKind::Provider {
+                name: "Example AI".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(r.agent("new").unwrap().status(), AgentStatus::Disconnected);
     }
 
     #[test]
