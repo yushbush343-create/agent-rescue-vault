@@ -1,9 +1,11 @@
 //! User-selected Markdown copies in app-private storage; no source URI or Git sync.
-pub use crate::memory_git_evidence::GitSnapshotSource;
+pub use crate::memory_git_evidence::{
+    AuthenticatedGitCopyOrigin, AuthenticatedGitSnapshotSource, GitSnapshotSource,
+};
 use crate::{
     RescueError, Result,
     git_note_review::ApprovedGitNote,
-    memory_git_evidence::{self, GitEvidence},
+    memory_git_evidence::{self, AuthenticatedGitEvidence, GitEvidence},
     memory_provider::{self, ProviderEvidence},
     open_regular,
 };
@@ -19,6 +21,9 @@ pub const MAX_NOTE_BYTES: usize = 64 * 1024;
 const MAX_TOTAL_BYTES: usize = 1024 * 1024;
 const MAX_STORE_BYTES: usize = 8 * 1024 * 1024;
 const SNAPSHOT: &str = ".memory-library.json";
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryNote {
@@ -32,6 +37,10 @@ pub struct LibraryNote {
     provider_evidence: Option<ProviderEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     git_evidence: Option<GitEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    authenticated_git_evidence: Option<AuthenticatedGitEvidence>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    authenticated_restricted: bool,
     #[serde(skip)]
     verified_copy: Option<blake3::Hash>,
 }
@@ -45,8 +54,14 @@ pub struct NoteSummary {
     /// Verified at the local snapshot boundary, not a live source check.
     pub provider_verified: bool,
     git_source: Option<GitSnapshotSource>,
+    authenticated_git_source: Option<AuthenticatedGitSnapshotSource>,
 }
 impl NoteSummary {
+    /// Private authenticated historical read evidence; never public/local Git
+    /// origin, live remote state or permission to export/share this copy.
+    pub fn authenticated_git_source(&self) -> Option<&AuthenticatedGitSnapshotSource> {
+        self.authenticated_git_source.as_ref()
+    }
     /// Local Git object snapshot evidence; source labels are user-selected,
     /// not an independently authenticated remote repository identity.
     pub fn git_source(&self) -> Option<&GitSnapshotSource> {
@@ -74,6 +89,19 @@ impl LibraryNote {
     pub fn git_source(&self) -> Option<&GitSnapshotSource> {
         if self.verified_copy.is_some_and(|h| h == self.copy_digest()) {
             self.git_evidence.as_ref().map(GitEvidence::source)
+        } else {
+            None
+        }
+    }
+    /// Present only for an unchanged, validated private authenticated copy.
+    /// Standalone deserialization never confers verified origin.
+    pub fn authenticated_git_source(&self) -> Option<&AuthenticatedGitSnapshotSource> {
+        if self.authenticated_restricted
+            && self.verified_copy.is_some_and(|h| h == self.copy_digest())
+        {
+            self.authenticated_git_evidence
+                .as_ref()
+                .map(AuthenticatedGitEvidence::source)
         } else {
             None
         }
@@ -120,6 +148,7 @@ impl LibraryNote {
             project_ids: self.project_ids.clone(),
             provider_verified: self.provider_verified(),
             git_source: self.git_source().cloned(),
+            authenticated_git_source: self.authenticated_git_source().cloned(),
         }
     }
 }
@@ -172,13 +201,25 @@ impl Snapshot {
             if let Some(path) = &n.source_path {
                 validate_source_path(path)?;
             }
-            if (n.provider_evidence.is_some() || n.git_evidence.is_some())
+            if (n.provider_evidence.is_some()
+                || n.git_evidence.is_some()
+                || n.authenticated_git_evidence.is_some())
                 && n.source_path.is_none()
             {
                 return Err(RescueError::Invalid("verified note requires a source path"));
             }
-            if n.provider_evidence.is_some() && n.git_evidence.is_some() {
+            if n.provider_evidence.is_some() && n.git_evidence.is_some()
+                || n.authenticated_git_evidence.is_some()
+                    && (n.provider_evidence.is_some() || n.git_evidence.is_some())
+            {
                 return Err(RescueError::Invalid("conflicting note source evidence"));
+            }
+            if n.authenticated_restricted != n.authenticated_git_evidence.is_some()
+                || n.authenticated_restricted && !n.project_ids.is_empty()
+            {
+                return Err(RescueError::Invalid(
+                    "authenticated private copy cannot have conflicting evidence or project links",
+                ));
             }
             if n.project_ids.len() > 16 || n.project_ids.windows(2).any(|pair| pair[0] >= pair[1]) {
                 return Err(RescueError::Invalid(
@@ -218,6 +259,20 @@ impl Snapshot {
             let key = memory_git_evidence::load_key(root)?;
             for note in &mut self.notes {
                 if let Some(evidence) = &note.git_evidence {
+                    let path = note.source_path.as_deref().ok_or(RescueError::Integrity)?;
+                    evidence.verify(&key, note.id, path, &note.body)?;
+                    note.verified_copy = Some(note.copy_digest());
+                }
+            }
+        }
+        if self
+            .notes
+            .iter()
+            .any(|note| note.authenticated_git_evidence.is_some())
+        {
+            let key = memory_git_evidence::load_key(root)?;
+            for note in &mut self.notes {
+                if let Some(evidence) = &note.authenticated_git_evidence {
                     let path = note.source_path.as_deref().ok_or(RescueError::Integrity)?;
                     evidence.verify(&key, note.id, path, &note.body)?;
                     note.verified_copy = Some(note.copy_digest());
@@ -271,6 +326,58 @@ impl ContextLibraryIdentity {
             inode: metadata.ino(),
         })
     }
+}
+/// A second, separate review of keeping an authenticated read artifact in
+/// this exact private local library. No provider request, credentials, source
+/// write, project association, export or agent share is authorized.
+#[cfg(feature = "authenticated-git")]
+pub struct AuthenticatedGitImportReview {
+    identity: ContextLibraryIdentity,
+    approved: crate::git_authenticated_transport::ApprovedAuthenticatedGitNote,
+    source: AuthenticatedGitSnapshotSource,
+    digest: String,
+}
+#[cfg(feature = "authenticated-git")]
+impl AuthenticatedGitImportReview {
+    pub fn source(&self) -> &AuthenticatedGitSnapshotSource {
+        &self.source
+    }
+    pub fn body(&self) -> &str {
+        self.approved.body()
+    }
+    pub fn byte_count(&self) -> usize {
+        self.approved.byte_count()
+    }
+    pub fn display_body(&self) -> String {
+        crate::git_note_review::display_note_body(self.body())
+    }
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+}
+#[cfg(feature = "authenticated-git")]
+fn authenticated_import_digest(
+    identity: &ContextLibraryIdentity,
+    source: &AuthenticatedGitSnapshotSource,
+    approved: &crate::git_authenticated_transport::ApprovedAuthenticatedGitNote,
+) -> Result<String> {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"agent-rescue/keep-authenticated-private-copy/v1\0");
+    for field in [
+        identity.canonical_root.as_os_str().as_encoded_bytes(),
+        &serde_json::to_vec(source)?,
+        approved.digest().as_bytes(),
+        approved.body().as_bytes(),
+    ] {
+        hash.update(&(field.len() as u64).to_le_bytes());
+        hash.update(field);
+    }
+    #[cfg(unix)]
+    {
+        hash.update(&identity.device.to_le_bytes());
+        hash.update(&identity.inode.to_le_bytes());
+    }
+    Ok(hash.finalize().to_hex().to_string())
 }
 pub struct MemoryLibrary {
     root: PathBuf,
@@ -363,6 +470,22 @@ impl MemoryLibrary {
                 }
             }
         }
+        if s.notes
+            .iter()
+            .any(|note| note.authenticated_git_evidence.is_some())
+        {
+            let key = memory_git_evidence::load_key(root)?;
+            for note in &s.notes {
+                if let Some(evidence) = &note.authenticated_git_evidence {
+                    evidence.verify(
+                        &key,
+                        note.id,
+                        note.source_path.as_deref().ok_or(RescueError::Integrity)?,
+                        &note.body,
+                    )?;
+                }
+            }
+        }
         let bytes = serde_json::to_vec(s)?;
         if bytes.len() > MAX_STORE_BYTES {
             return Err(RescueError::Invalid("memory storage byte quota"));
@@ -395,6 +518,8 @@ impl MemoryLibrary {
         if let Some(n) = s.notes.iter().find(|n| {
             n.provider_evidence.is_none()
                 && n.git_evidence.is_none()
+                && !n.authenticated_restricted
+                && n.authenticated_git_evidence.is_none()
                 && n.body == body
                 && n.source_path.as_deref() == source_path
         }) {
@@ -412,6 +537,8 @@ impl MemoryLibrary {
             project_ids: Vec::new(),
             provider_evidence: None,
             git_evidence: None,
+            authenticated_git_evidence: None,
+            authenticated_restricted: false,
             verified_copy: None,
         });
         self.save(&root, &s)?;
@@ -483,6 +610,8 @@ impl MemoryLibrary {
             project_ids: Vec::new(),
             provider_evidence: Some(review.evidence),
             git_evidence: None,
+            authenticated_git_evidence: None,
+            authenticated_restricted: false,
             verified_copy: None,
         });
         self.save(&root, &s)?;
@@ -531,6 +660,100 @@ impl MemoryLibrary {
             project_ids: Vec::new(),
             provider_evidence: None,
             git_evidence: Some(evidence),
+            authenticated_git_evidence: None,
+            authenticated_restricted: false,
+            verified_copy: None,
+        });
+        self.save(&root, &snapshot)?;
+        Ok((id, true))
+    }
+
+    /// Consume a sealed, read-approved authenticated artifact into an
+    /// ephemeral local-keep review. Review full source and body again and
+    /// obtain separate explicit approval before calling import.
+    #[cfg(feature = "authenticated-git")]
+    pub fn prepare_authenticated_git_import(
+        &self,
+        approved: crate::git_authenticated_transport::ApprovedAuthenticatedGitNote,
+    ) -> Result<AuthenticatedGitImportReview> {
+        validate_body(approved.body())?;
+        let source = AuthenticatedGitSnapshotSource::from_approved(&approved)?;
+        let root = self.checked_root()?;
+        let _lock = self.lock(&root)?;
+        let identity = ContextLibraryIdentity::capture(&root)?;
+        self.load(&root)?;
+        if ContextLibraryIdentity::capture(&root)? != identity {
+            return Err(RescueError::Invalid("private memory root changed"));
+        }
+        let digest = authenticated_import_digest(&identity, &source, &approved)?;
+        Ok(AuthenticatedGitImportReview {
+            identity,
+            approved,
+            source,
+            digest,
+        })
+    }
+
+    /// Explicit, consuming local-copy approval. Rechecks root identity,
+    /// complete existing private snapshot, exact body/source/hash and quota.
+    /// Authenticated copies cannot become project/context/sync/export inputs.
+    /// The paired restriction/evidence marker fails closed on partial removal;
+    /// legacy app-private storage is not whole-snapshot anti-deletion/rollback.
+    #[cfg(feature = "authenticated-git")]
+    pub fn import_approved_authenticated_git_note(
+        &self,
+        review: AuthenticatedGitImportReview,
+        approved_import_digest: &str,
+    ) -> Result<(u64, bool)> {
+        if review.digest != approved_import_digest {
+            return Err(RescueError::Invalid(
+                "authenticated private copy import review mismatch",
+            ));
+        }
+        validate_body(review.approved.body())?;
+        let source = AuthenticatedGitSnapshotSource::from_approved(&review.approved)?;
+        let root = self.checked_root()?;
+        let _lock = self.lock(&root)?;
+        let identity = ContextLibraryIdentity::capture(&root)?;
+        if identity != review.identity
+            || source != review.source
+            || authenticated_import_digest(&identity, &source, &review.approved)? != review.digest
+        {
+            return Err(RescueError::Invalid(
+                "authenticated private copy import scope changed",
+            ));
+        }
+        let mut snapshot = self.load(&root)?;
+        if ContextLibraryIdentity::capture(&root)? != identity {
+            return Err(RescueError::Invalid("private memory root changed"));
+        }
+        if let Some(existing) = snapshot.notes.iter().find(|n| {
+            n.body == review.approved.body() && n.authenticated_git_source() == Some(&source)
+        }) {
+            return Ok((existing.id, false));
+        }
+        if snapshot.notes.len() >= MAX_NOTES
+            || snapshot.notes.iter().map(|n| n.body.len()).sum::<usize>()
+                + review.approved.byte_count()
+                > MAX_TOTAL_BYTES
+        {
+            return Err(RescueError::Invalid("memory snapshot note or byte quota"));
+        }
+        let id = snapshot.next_id;
+        snapshot.next_id = id
+            .checked_add(1)
+            .ok_or(RescueError::Invalid("memory note ID overflow"))?;
+        let key = memory_git_evidence::load_or_create_key(&root)?;
+        let evidence = AuthenticatedGitEvidence::prepare(&key, id, &review.approved)?;
+        snapshot.notes.push(LibraryNote {
+            id,
+            body: review.approved.body().to_owned(),
+            source_path: Some(source.path().to_owned()),
+            project_ids: Vec::new(),
+            provider_evidence: None,
+            git_evidence: None,
+            authenticated_git_evidence: Some(evidence),
+            authenticated_restricted: true,
             verified_copy: None,
         });
         self.save(&root, &snapshot)?;
@@ -555,6 +778,11 @@ impl MemoryLibrary {
             .iter_mut()
             .find(|n| n.id == note_id)
             .ok_or(RescueError::Invalid("unknown memory note"))?;
+        if desired && note.authenticated_restricted {
+            return Err(RescueError::Invalid(
+                "authenticated private copy cannot be associated or shared",
+            ));
+        }
         let position = note
             .project_ids
             .binary_search_by(|id| id.as_str().cmp(project_id));
@@ -611,6 +839,11 @@ impl MemoryLibrary {
             .into_iter()
             .find(|n| n.id == id)
             .ok_or(RescueError::Invalid("unknown memory note"))?;
+        if note.authenticated_restricted {
+            return Err(RescueError::Invalid(
+                "authenticated private copy export is not authorized",
+            ));
+        }
         if ContextLibraryIdentity::capture(&root)? != identity {
             return Err(RescueError::Invalid("private memory root changed"));
         }
@@ -661,6 +894,11 @@ impl MemoryLibrary {
                         .ok_or(RescueError::Invalid(
                             "selected context note no longer exists",
                         ))?;
+                if note.authenticated_restricted {
+                    return Err(RescueError::Invalid(
+                        "authenticated private copy context is not authorized",
+                    ));
+                }
                 if !note.project_ids.iter().any(|id| id == project_id) {
                     return Err(RescueError::Invalid(
                         "selected note is not associated with project",
@@ -1277,5 +1515,244 @@ mod tests {
         fs::hard_link(&external, root.path().join(SNAPSHOT)).unwrap();
         assert!(lib.import(b"x").is_err());
         assert_eq!(fs::read(&external).unwrap(), b"{}");
+    }
+}
+
+#[cfg(all(test, feature = "authenticated-git"))]
+mod authenticated_copy_tests {
+    use super::*;
+    use crate::{
+        git_authenticated_transport::fixture_approved_authenticated_note,
+        memory_note_export::review_private_note_export,
+    };
+
+    fn import(lib: &MemoryLibrary) -> u64 {
+        let review = lib
+            .prepare_authenticated_git_import(fixture_approved_authenticated_note())
+            .unwrap();
+        let digest = review.digest().to_owned();
+        lib.import_approved_authenticated_git_note(review, &digest)
+            .unwrap()
+            .0
+    }
+    #[test]
+    fn explicit_auth_import_is_exact_distinct_private_and_denies_egress() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = MemoryLibrary::new(dir.path());
+        let approved = fixture_approved_authenticated_note();
+        let body = approved.body().to_owned();
+        let path = approved.path().to_owned();
+        let manual = lib.import_at_path(body.as_bytes(), Some(&path)).unwrap().0;
+        let review = lib.prepare_authenticated_git_import(approved).unwrap();
+        assert_eq!(review.body(), body);
+        assert_eq!(review.source().path(), path);
+        assert_eq!(lib.list().unwrap().len(), 1);
+        let digest = review.digest().to_owned();
+        let (id, created) = lib
+            .import_approved_authenticated_git_note(review, &digest)
+            .unwrap();
+        assert!(created);
+        assert_ne!(id, manual);
+        let reopened = MemoryLibrary::new(dir.path());
+        let note = reopened.get(id).unwrap();
+        assert_eq!(note.body, body);
+        assert_eq!(note.source_path.as_deref(), Some(path.as_str()));
+        assert!(!note.provider_verified() && note.git_source().is_none());
+        assert_eq!(
+            note.authenticated_git_source().unwrap().origin(),
+            AuthenticatedGitCopyOrigin::AuthenticatedShallowRead
+        );
+        assert!(
+            reopened
+                .list()
+                .unwrap()
+                .into_iter()
+                .find(|n| n.id == id)
+                .unwrap()
+                .authenticated_git_source()
+                .is_some()
+        );
+        assert!(note.project_ids.is_empty());
+        assert!(
+            reopened
+                .set_project_link(id, "project", false, true)
+                .is_err()
+        );
+        assert!(review_private_note_export(&reopened, id).is_err());
+        assert!(reopened.context_notes("project", &[id]).is_err());
+        let same = import(&reopened);
+        assert_eq!(same, id);
+        assert_eq!(
+            reopened
+                .import_at_path(body.as_bytes(), Some(&path))
+                .unwrap(),
+            (manual, false)
+        );
+        let raw: LibraryNote =
+            serde_json::from_value(serde_json::to_value(&note).unwrap()).unwrap();
+        assert!(raw.authenticated_git_source().is_none());
+        let mut changed = note;
+        changed.body.push('x');
+        assert!(changed.authenticated_git_source().is_none());
+        let stored = fs::read_to_string(dir.path().join(SNAPSHOT)).unwrap();
+        assert!(!stored.contains("fixture-only-not-a-real-token"));
+        assert!(!stored.contains("fixture-user"));
+        assert!(stored.contains("authenticated_shallow_read"));
+    }
+    #[test]
+    fn second_import_approval_and_private_root_identity_are_required() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let lib = MemoryLibrary::new(a.path());
+        let other = MemoryLibrary::new(b.path());
+        let review = lib
+            .prepare_authenticated_git_import(fixture_approved_authenticated_note())
+            .unwrap();
+        assert!(
+            lib.import_approved_authenticated_git_note(review, "wrong")
+                .is_err()
+        );
+        assert!(lib.list().unwrap().is_empty());
+        let review = lib
+            .prepare_authenticated_git_import(fixture_approved_authenticated_note())
+            .unwrap();
+        let digest = review.digest().to_owned();
+        assert!(
+            other
+                .import_approved_authenticated_git_note(review, &digest)
+                .is_err()
+        );
+        assert!(other.list().unwrap().is_empty());
+    }
+    #[test]
+    fn auth_evidence_tamper_and_key_loss_never_silently_reverify() {
+        for change in [
+            "body",
+            "source_path",
+            "origin",
+            "version",
+            "missing_evidence",
+            "missing_restricted",
+            "project_ids",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let lib = MemoryLibrary::new(dir.path());
+            import(&lib);
+            let file = dir.path().join(SNAPSHOT);
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            let note = &mut value["notes"][0];
+            match change {
+                "body" => note["body"] = "modified".into(),
+                "source_path" => note["source_path"] = "Wrong.md".into(),
+                "origin" => {
+                    note["authenticated_git_evidence"]["source"]["origin"] =
+                        "public_git_hub_shallow_fetch".into()
+                }
+                "version" => note["authenticated_git_evidence"]["version"] = 2.into(),
+                "missing_evidence" => {
+                    note.as_object_mut()
+                        .unwrap()
+                        .remove("authenticated_git_evidence");
+                }
+                "missing_restricted" => {
+                    note.as_object_mut()
+                        .unwrap()
+                        .remove("authenticated_restricted");
+                }
+                "project_ids" => note["project_ids"] = serde_json::json!(["project"]),
+                _ => unreachable!(),
+            }
+            let bytes = serde_json::to_vec(&value).unwrap();
+            fs::write(&file, &bytes).unwrap();
+            assert!(lib.list().is_err(), "{change}");
+            assert_eq!(fs::read(&file).unwrap(), bytes);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let lib = MemoryLibrary::new(dir.path());
+        import(&lib);
+        fs::remove_file(dir.path().join(".memory-git-key")).unwrap();
+        assert!(lib.list().is_err());
+        assert!(
+            lib.prepare_authenticated_git_import(fixture_approved_authenticated_note())
+                .is_err()
+        );
+    }
+    #[test]
+    fn quota_refusal_keeps_existing_snapshot_and_no_auth_key_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = MemoryLibrary::new(dir.path());
+        for i in 0..MAX_NOTES {
+            lib.import(format!("note {i}").as_bytes()).unwrap();
+        }
+        let initial = fs::read(dir.path().join(SNAPSHOT)).unwrap();
+        let review = lib
+            .prepare_authenticated_git_import(fixture_approved_authenticated_note())
+            .unwrap();
+        let digest = review.digest().to_owned();
+        assert!(
+            lib.import_approved_authenticated_git_note(review, &digest)
+                .is_err()
+        );
+        assert_eq!(fs::read(dir.path().join(SNAPSHOT)).unwrap(), initial);
+        assert!(!dir.path().join(".memory-git-key").exists());
+    }
+    #[test]
+    fn same_exact_authenticated_snapshot_body_is_distinct_from_local_git_and_saf() {
+        use crate::{
+            git_fetch::{decode_fetch_pack, prepare_shallow_branch_fetch, verify_fetch_envelope},
+            git_note_review::{GitNoteReview, GitNoteSelection},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let lib = MemoryLibrary::new(dir.path());
+        let authenticated = fixture_approved_authenticated_note();
+        let body = authenticated.body().to_owned();
+        let path = authenticated.path().to_owned();
+        let selected = GitNoteSelection {
+            owner: authenticated.owner(),
+            repo: authenticated.repo(),
+            branch: authenticated.branch(),
+            commit_id: authenticated.commit_id(),
+            path: authenticated.path(),
+            blob_id: authenticated.blob_id(),
+        };
+        let request = prepare_shallow_branch_fetch(
+            include_bytes!("../tests/fixtures/upload-pack/shallow-advertisement.bin"),
+            selected.branch,
+        )
+        .unwrap();
+        let envelope = verify_fetch_envelope(
+            &request,
+            include_bytes!("../tests/fixtures/upload-pack/shallow-response.bin"),
+        )
+        .unwrap();
+        let pack = decode_fetch_pack(&request, &envelope).unwrap();
+        let review = GitNoteReview::prepare(&pack, selected).unwrap();
+        assert_eq!(review.body(), body);
+        let digest = review.digest().to_owned();
+        let local = lib
+            .import_approved_git_note(review.confirm(&pack, selected, &digest).unwrap())
+            .unwrap()
+            .0;
+        let review = lib
+            .prepare_provider_import(
+                "com.example.docs",
+                "private-root",
+                "private-doc",
+                &path,
+                body.as_bytes(),
+            )
+            .unwrap();
+        let saf = lib.commit_provider_import(review).unwrap().0;
+        let auth = import(&lib);
+        assert_ne!(local, auth);
+        assert_ne!(saf, auth);
+        assert_eq!(lib.list().unwrap().len(), 3);
+        assert!(lib.get(local).unwrap().git_source().is_some());
+        assert!(lib.get(saf).unwrap().provider_verified());
+        assert!(lib.get(auth).unwrap().authenticated_git_source().is_some());
+        assert!(lib.get(auth).unwrap().git_source().is_none());
+        assert!(!lib.get(auth).unwrap().provider_verified());
+        assert_eq!(import(&lib), auth);
     }
 }

@@ -255,3 +255,167 @@ pub(crate) fn load_or_create_key(root: &Path) -> Result<Key> {
 pub(crate) fn load_key(root: &Path) -> Result<Key> {
     read_key(root).map_err(|_| invalid())
 }
+
+/// A credentialed, exact historical snapshot read by the bounded adapter.
+/// This is not a claim of repository privacy, token permissions, account
+/// ownership, live ref freshness or permission to share/push.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthenticatedGitCopyOrigin {
+    AuthenticatedShallowRead,
+}
+
+/// Private source metadata remains distinct from ordinary local/public Git
+/// evidence. Only validated library note/summary getters confer provenance.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthenticatedGitSnapshotSource {
+    origin: AuthenticatedGitCopyOrigin,
+    owner: String,
+    repo: String,
+    branch: String,
+    commit_id: String,
+    root_tree_id: String,
+    path: String,
+    blob_id: String,
+}
+impl AuthenticatedGitSnapshotSource {
+    pub fn origin(&self) -> AuthenticatedGitCopyOrigin {
+        self.origin
+    }
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+    pub fn repo(&self) -> &str {
+        &self.repo
+    }
+    pub fn branch(&self) -> &str {
+        &self.branch
+    }
+    pub fn commit_id(&self) -> &str {
+        &self.commit_id
+    }
+    pub fn root_tree_id(&self) -> &str {
+        &self.root_tree_id
+    }
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+    pub fn blob_id(&self) -> &str {
+        &self.blob_id
+    }
+
+    #[cfg(feature = "authenticated-git")]
+    pub(crate) fn from_approved(
+        note: &crate::git_authenticated_transport::ApprovedAuthenticatedGitNote,
+    ) -> Result<Self> {
+        let source = Self {
+            origin: AuthenticatedGitCopyOrigin::AuthenticatedShallowRead,
+            owner: note.owner().to_owned(),
+            repo: note.repo().to_owned(),
+            branch: note.branch().to_owned(),
+            commit_id: note.commit_id().to_owned(),
+            root_tree_id: note.root_tree_id().to_owned(),
+            path: note.path().to_owned(),
+            blob_id: note.blob_id().to_owned(),
+        };
+        source.validate(note.path(), note.body())?;
+        Ok(source)
+    }
+    fn validate(&self, path: &str, body: &str) -> Result<()> {
+        public_github_endpoint(&self.owner, &self.repo).map_err(|_| invalid_auth())?;
+        if self.path != path
+            || validate_source_path(path).is_err()
+            || self.branch.is_empty()
+            || self.branch.len() > 245
+            || !self.branch.is_ascii()
+            || self.branch.chars().any(char::is_control)
+            || gix_validate::reference::name(
+                format!("refs/heads/{}", self.branch).as_bytes().into(),
+            )
+            .is_err()
+            || [&self.commit_id, &self.root_tree_id, &self.blob_id]
+                .iter()
+                .any(|s| !valid_oid(s))
+            || [&self.owner, &self.repo, &self.branch, &self.path]
+                .iter()
+                .any(|s| crate::git_remote::is_credential_shaped_git_label(s))
+        {
+            return Err(invalid_auth());
+        }
+        let mut hasher = gix_hash::hasher(gix_hash::Kind::Sha1);
+        hasher.update(format!("blob {}\0", body.len()).as_bytes());
+        hasher.update(body.as_bytes());
+        if hasher
+            .try_finalize()
+            .map_err(|_| invalid_auth())?
+            .to_string()
+            != self.blob_id
+        {
+            return Err(invalid_auth());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AuthenticatedGitEvidence {
+    version: u8,
+    source: AuthenticatedGitSnapshotSource,
+    binding: String,
+}
+impl AuthenticatedGitEvidence {
+    #[cfg(feature = "authenticated-git")]
+    pub(crate) fn prepare(
+        key: &Key,
+        note_id: u64,
+        approved: &crate::git_authenticated_transport::ApprovedAuthenticatedGitNote,
+    ) -> Result<Self> {
+        let source = AuthenticatedGitSnapshotSource::from_approved(approved)?;
+        let mut evidence = Self {
+            version: 3,
+            source,
+            binding: String::new(),
+        };
+        evidence.binding = evidence.current_binding(key, note_id, approved.body());
+        Ok(evidence)
+    }
+    pub(crate) fn source(&self) -> &AuthenticatedGitSnapshotSource {
+        &self.source
+    }
+    fn current_binding(&self, key: &Key, id: u64, body: &str) -> String {
+        let mut hash = blake3::Hasher::new_keyed(key);
+        hash.update(b"agent-rescue/authenticated-git-snapshot-copy/v3\0");
+        for field in [
+            id.to_le_bytes().as_slice(),
+            b"authenticated_shallow_read",
+            self.source.owner.as_bytes(),
+            self.source.repo.as_bytes(),
+            self.source.branch.as_bytes(),
+            self.source.commit_id.as_bytes(),
+            self.source.root_tree_id.as_bytes(),
+            self.source.path.as_bytes(),
+            self.source.blob_id.as_bytes(),
+            body.as_bytes(),
+        ] {
+            hash.update(&(field.len() as u64).to_le_bytes());
+            hash.update(field);
+        }
+        hash.finalize().to_hex().to_string()
+    }
+    pub(crate) fn verify(&self, key: &Key, id: u64, path: &str, body: &str) -> Result<()> {
+        self.source.validate(path, body)?;
+        if self.version != 3
+            || id == 0
+            || self.binding.len() != 64
+            || self.binding != self.current_binding(key, id, body)
+        {
+            return Err(invalid_auth());
+        }
+        Ok(())
+    }
+}
+fn invalid_auth() -> RescueError {
+    RescueError::Invalid("invalid authenticated Git snapshot copy evidence")
+}
