@@ -100,6 +100,7 @@ public final class RescueActivity extends Activity {
     }
     @Override protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data);
+        if(RelayEnrollmentPolicy.isPickerRequest(request)){readRelayEnrollmentResult(request,result,data);return;}
         if(MarkdownExportPolicy.isExportRequest(request)){writeMarkdownResult(request,result,data);return;}
         if(VaultImportGate.isVaultRequest(request)){readVaultSourceResult(request,result,data);return;}
         if(request==IMPORT_MARKDOWN_REQUEST){if(!importGit&&!vaultImport.busy())readMarkdownResult(result,data);return;}
@@ -416,6 +417,197 @@ public final class RescueActivity extends Activity {
         }
     }
 
+    // Opt-in public metadata picker and two distinct ephemeral field stages.
+    private native void nativeImportedRelayEnrollment(long session,long request,byte[] metadata,int status);
+    private native void nativeSubmitRelayFingerprint(long session,long request,byte[] fingerprint);
+    private native void nativeSubmitRelayCode(long session,long request,byte[] code);
+    private final RelayEnrollmentPolicy relayEnrollment=new RelayEnrollmentPolicy();
+    private long lastRelayRequest,relayLifecycleEpoch;
+    private CancellationSignal relayCancellation;
+    private static final AtomicBoolean relayCancelBusy=new AtomicBoolean(false);
+    private RelayEnrollmentPolicy.FieldTicket relayFieldTicket;
+    private SecurePairingField relayField;
+    private LinearLayout relayFieldPanel;
+    private RelayEnrollmentPolicy.Ticket pendingRelayTicket;
+    private byte[] pendingRelayBytes;
+    private int pendingRelayStatus;
+
+    private boolean relayPickerScreen(){return "Choose backend enrollment metadata".equals(displayedTitle);}
+    private boolean relayEnrollmentPending(){
+        return RelayPairingBuildConfig.ENABLED&&relayPickerScreen()&&!isDestroyed()
+                &&(relayEnrollment.pending()||pendingRelayTicket!=null);
+    }
+    private void beginRelayEnrollmentImport(long requestId){
+        if(!RelayPairingBuildConfig.ENABLED)return;
+        final long owner=session;
+        if(owner<=0||!authForeground||isDestroyed()||!relayPickerScreen()||requestId<=lastRelayRequest)return;
+        lastRelayRequest=requestId;
+        if(storageWorkPending()||networkWorkPending()){
+            postRelayImportFailure(owner,requestId);return;
+        }
+        RelayEnrollmentPolicy.Ticket ticket=relayEnrollment.begin(owner,requestId);
+        if(ticket==null){postRelayImportFailure(owner,requestId);return;}
+        if(!PublicTreeGate.reserveNetwork(ticket)){
+            relayEnrollment.complete(ticket,owner);postRelayImportFailure(owner,requestId);return;
+        }
+        Intent open=new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        open.addCategory(Intent.CATEGORY_OPENABLE);
+        open.setType("application/json");
+        open.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,false);
+        open.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try{startActivityForResult(open,ticket.androidRequest);}
+        catch(RuntimeException unavailable){
+            relayEnrollment.complete(ticket,owner);
+            PublicTreeGate.releaseNetwork(ticket);
+            postRelayImportFailure(owner,requestId);
+        }
+    }
+    private void postRelayImportFailure(long owner,long request){
+        final long epoch=relayLifecycleEpoch;
+        new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
+            if(RelayPairingBuildConfig.ENABLED&&owner==session&&request==lastRelayRequest&&epoch==relayLifecycleEpoch
+                    &&authForeground&&!isDestroyed()&&relayPickerScreen())
+                nativeImportedRelayEnrollment(owner,request,new byte[0],2);
+        }});
+    }
+    private void readRelayEnrollmentResult(int request,int result,Intent data){
+        if(!RelayPairingBuildConfig.ENABLED)return;
+        RelayEnrollmentPolicy.Ticket ticket=relayEnrollment.claim(session,request);
+        if(ticket==null)return;
+        if(ticket.discarded()||isDestroyed()||session==0){finishRelayEnrollment(ticket,null,0);return;}
+        if(result!=RESULT_OK){finishRelayEnrollment(ticket,null,result==RESULT_CANCELED?0:2);return;}
+        final Uri uri=data==null?null:data.getData();
+        try{
+            if(uri==null||!"content".equals(uri.getScheme())||uri.getAuthority()==null||uri.getAuthority().isEmpty()
+                    ||(data.getFlags()&Intent.FLAG_GRANT_READ_URI_PERMISSION)==0
+                    ||checkUriPermission(uri,android.os.Process.myPid(),android.os.Process.myUid(),
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION)!=android.content.pm.PackageManager.PERMISSION_GRANTED
+                    ||(data.getClipData()!=null&&(data.getClipData().getItemCount()!=1
+                    ||!uri.equals(data.getClipData().getItemAt(0).getUri())))){
+                finishRelayEnrollment(ticket,null,2);return;
+            }
+        }catch(RuntimeException unavailable){finishRelayEnrollment(ticket,null,2);return;}
+        relayCancellation=new CancellationSignal();
+        try{launchRelayEnrollmentReader(new WeakReference<>(this),getApplicationContext().getContentResolver(),ticket,uri,relayCancellation);}
+        catch(RuntimeException|OutOfMemoryError unavailable){finishRelayEnrollment(ticket,null,2);}
+    }
+    private static void launchRelayEnrollmentReader(WeakReference<RescueActivity> activity,
+            android.content.ContentResolver resolver,RelayEnrollmentPolicy.Ticket ticket,Uri uri,CancellationSignal signal){
+        new Thread(new Runnable(){public void run(){
+            byte[] bytes=null;
+            try(android.content.res.AssetFileDescriptor descriptor=resolver.openAssetFileDescriptor(uri,"r",signal)){
+                if(descriptor==null)throw new java.io.IOException("Metadata unavailable");
+                long length=descriptor.getLength();
+                if(length>RelayEnrollmentPolicy.MAX_METADATA_BYTES)throw new java.io.IOException("Metadata size");
+                try(InputStream source=descriptor.createInputStream()){
+                    bytes=RelayEnrollmentPolicy.readMetadata(source);
+                }
+                signal.throwIfCanceled();
+            }catch(java.io.IOException|RuntimeException|OutOfMemoryError unavailable){
+                RelayEnrollmentPolicy.wipe(bytes);bytes=null;
+            }finally{PublicTreeGate.releaseNetwork(ticket);}
+            final byte[] checked=bytes;
+            boolean posted=false;
+            try{
+                posted=new Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
+                    RescueActivity live=activity.get();
+                    if(live!=null)live.finishRelayEnrollment(ticket,checked,checked==null?2:1);
+                    else RelayEnrollmentPolicy.wipe(checked);
+                }});
+            }finally{if(!posted)RelayEnrollmentPolicy.wipe(checked);}
+        }},"agent-rescue-enrollment-read").start();
+    }
+    private void finishRelayEnrollment(RelayEnrollmentPolicy.Ticket ticket,byte[] bytes,int status){
+        PublicTreeGate.releaseNetwork(ticket);
+        if(!relayEnrollment.complete(ticket,session)){RelayEnrollmentPolicy.wipe(bytes);return;}
+        relayCancellation=null;
+        if(!RelayPairingBuildConfig.ENABLED||isDestroyed()||ticket.request!=lastRelayRequest
+                ||!relayPickerScreen()){RelayEnrollmentPolicy.wipe(bytes);return;}
+        clearPendingRelayResult();
+        pendingRelayTicket=ticket;pendingRelayBytes=bytes;pendingRelayStatus=status;
+        deliverPendingRelayResult();
+    }
+    private void deliverPendingRelayResult(){
+        if(!RelayPairingBuildConfig.ENABLED||!authForeground||pendingRelayTicket==null)return;
+        RelayEnrollmentPolicy.Ticket ticket=pendingRelayTicket;
+        byte[] bytes=pendingRelayBytes;int status=pendingRelayStatus;
+        pendingRelayTicket=null;pendingRelayBytes=null;pendingRelayStatus=0;
+        try{
+            if(ticket.owner==session&&ticket.request==lastRelayRequest&&!isDestroyed()&&relayPickerScreen())
+                nativeImportedRelayEnrollment(ticket.owner,ticket.request,bytes==null?new byte[0]:bytes,status);
+        }finally{RelayEnrollmentPolicy.wipe(bytes);}
+    }
+    private void clearPendingRelayResult(){
+        RelayEnrollmentPolicy.wipe(pendingRelayBytes);
+        pendingRelayTicket=null;pendingRelayBytes=null;pendingRelayStatus=0;
+    }
+    private void discardRelayEnrollment(){
+        ++relayLifecycleEpoch;
+        clearRelayField();clearPendingRelayResult();
+        if(!relayEnrollment.discard())return;
+        CancellationSignal signal=relayCancellation;
+        if(signal!=null&&relayCancelBusy.compareAndSet(false,true)){
+            try{new Thread(new Runnable(){public void run(){
+                try{signal.cancel();}catch(RuntimeException ignored){}
+                finally{relayCancelBusy.set(false);}
+            }},"agent-rescue-enrollment-cancel").start();}
+            catch(RuntimeException unavailable){relayCancelBusy.set(false);}
+        }
+    }
+    private void addPairingFingerprintField(long request){
+        if(!RelayPairingBuildConfig.ENABLED)return;
+        mountRelayField(request,64,"Independently verified backend fingerprint","Verify fingerprint");
+    }
+    private void addPairingCodeField(long request){
+        if(!RelayPairingBuildConfig.ENABLED)return;
+        mountRelayField(request,32,"One-time pairing code","Review pairing");
+    }
+    private void mountRelayField(long request,int size,String label,String button){
+        if(!RelayPairingBuildConfig.ENABLED||!authForeground||session<=0||isDestroyed()||request<=lastRelayRequest
+                ||content==null||root==null||relayFieldTicket!=null
+                ||(size==64&&!"Verify backend fingerprint".equals(pendingTitle))
+                ||(size==32&&!"Enter one-time pairing code".equals(pendingTitle)))return;
+        lastRelayRequest=request;
+        RelayEnrollmentPolicy.FieldTicket ticket=relayEnrollment.mountField(session,request,size);
+        if(ticket==null)return;
+        relayFieldTicket=ticket;
+        try{
+            protectRoot();
+            relayFieldPanel=vertical();
+            EditText field=credentialField(relayFieldPanel,label);
+            relayField=new SecurePairingField(getWindow(),field,size);
+            final SecureScreenRoot mounted=root;
+            relayFieldPanel.addView(credentialButton(button,true,new View.OnClickListener(){public void onClick(View v){
+                if(root==mounted&&v.isAttachedToWindow())submitRelayField(ticket);
+            }}));
+            relayFieldPanel.addView(credentialButton("Cancel and discard",false,new View.OnClickListener(){public void onClick(View v){
+                if(root==mounted&&v.isAttachedToWindow()&&authForeground&&relayFieldTicket==ticket){
+                    clearRelayField();onBackPressed();
+                }
+            }}));
+            content.addView(relayFieldPanel,new LinearLayout.LayoutParams(-1,-2));
+        }catch(RuntimeException unavailable){clearRelayField();}
+    }
+    private void submitRelayField(RelayEnrollmentPolicy.FieldTicket ticket){
+        if(!RelayPairingBuildConfig.ENABLED||!authForeground||isDestroyed()||ticket!=relayFieldTicket
+                ||ticket.request!=lastRelayRequest||!relayEnrollment.consumeField(ticket,session))return;
+        SecurePairingField field=relayField;relayField=null;relayFieldTicket=null;
+        byte[] bytes=field==null?null:field.consume();
+        try{
+            hideCredentialKeyboard();
+            if(relayFieldPanel!=null)relayFieldPanel.removeAllViews();
+            relayFieldPanel=null;
+            if(ticket.size==64)nativeSubmitRelayFingerprint(ticket.owner,ticket.request,bytes==null?new byte[0]:bytes);
+            else nativeSubmitRelayCode(ticket.owner,ticket.request,bytes==null?new byte[0]:bytes);
+        }finally{RelayEnrollmentPolicy.wipe(bytes);}
+    }
+    private void clearRelayField(){
+        relayEnrollment.discardField();relayFieldTicket=null;
+        SecurePairingField field=relayField;relayField=null;
+        if(field!=null)field.discard();
+        if(relayFieldPanel!=null){hideCredentialKeyboard();relayFieldPanel.removeAllViews();relayFieldPanel=null;}
+    }
+
     // Rust performs bounded fixed-target HTTPS, pack and tree validation.
     // Java only schedules work and delivers a matching live-session result.
     private native byte[] nativeFetchPublicRemote(String repoOwner,String repo);
@@ -493,7 +685,7 @@ public final class RescueActivity extends Activity {
     private boolean networkWorkPending(){
         return remoteChecking||publicTree.busy()||publicNote.busy()||credentialWorker.busy()
                 ||CredentialWorkerPolicy.workerBusy()||PublicTreeGate.networkBusy()
-                ||checkoutWorker.busy()||CheckoutWorkerPolicy.workerBusy();
+                ||checkoutWorker.busy()||CheckoutWorkerPolicy.workerBusy()||relayEnrollment.busy();
     }
     private boolean storageWorkPending(){
         return importPicking||importReading||exportPicking||exportWriting
@@ -968,7 +1160,7 @@ public final class RescueActivity extends Activity {
         // retain FLAG_SECURE until the actual native replacement is drawn.
         // Noncredentialed checkout state is revalidated/discarded by Rust's
         // existing resume/configuration entry points, not a new JNI call.
-        if(root!=null&&LayoutPolicy.detachTransientReview(displayedTitle))
+        if(root!=null&&LayoutPolicy.detachTransientReview(displayedTitle)&&!relayEnrollmentPending())
             root.removeAllViews();
         if(AuthGitBuildConfig.ENABLED&&session!=0&&!isDestroyed())
             nativeDiscardAuthenticatedGitState(session);
@@ -1006,6 +1198,7 @@ public final class RescueActivity extends Activity {
         if(state!=null){
             vaultImport.restoreNextRequest(state.getInt("vault_next_request",vaultImport.nextRequest()));
             markdownExport.restoreNextRequest(state.getInt("markdown_export_next_request",markdownExport.nextRequest()));
+            relayEnrollment.restoreNextRequest(state.getInt("relay_enrollment_next_request",relayEnrollment.nextRequest()));
         }
         session = nativeCreate(getFilesDir().getAbsolutePath(), systemDark());
         if(state!=null&&state.getBoolean("vault_source_pending"))Toast.makeText(this,"Previous vault source selection interrupted. No result retained.",Toast.LENGTH_LONG).show();
@@ -1017,6 +1210,7 @@ public final class RescueActivity extends Activity {
         if(state!=null&&state.getBoolean("markdown_export_pending"))Toast.makeText(this,"Previous export status unavailable; check the chosen file before retrying.",Toast.LENGTH_LONG).show();
     }
     @Override public void onConfigurationChanged(Configuration configuration) {
+        discardRelayEnrollment();
         clearPrivateMetadataInput();
         clearTransientLifecycleState();
         super.onConfigurationChanged(configuration);
@@ -1032,8 +1226,10 @@ public final class RescueActivity extends Activity {
             lifecycleRefresh=true;
             try{nativeResume(session);}finally{lifecycleRefresh=false;}
         }
+        deliverPendingRelayResult();
     }
     @Override public void onBackPressed() {
+        discardRelayEnrollment();
         discardPrivateCheckout();
         clearPrivateMetadataInput();
         cancelAuthenticatedForLifecycle();
@@ -1042,7 +1238,7 @@ public final class RescueActivity extends Activity {
         animateNext=false;
     }
     private void resetMotion(View view){if(view!=null){view.animate().cancel();view.setAlpha(1);view.setTranslationY(0);}}
-    @Override public void onPause(){authForeground=false;clearPrivateMetadataInput();clearTransientLifecycleState();resetMotion(content);resetMotion(feedbackTarget);super.onPause();}
+    @Override public void onPause(){authForeground=false;clearRelayField();if(!relayEnrollment.expectedPickerPause())discardRelayEnrollment();clearPrivateMetadataInput();clearTransientLifecycleState();resetMotion(content);resetMotion(feedbackTarget);super.onPause();}
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putBoolean("markdown_export_pending",markdownExport.busy());
@@ -1054,10 +1250,14 @@ public final class RescueActivity extends Activity {
         state.putBoolean("public_note_pending",publicNote.busy());
         state.putBoolean("vault_source_pending",vaultImport.busy());
         state.putInt("vault_next_request",vaultImport.nextRequest());
+        state.putInt("relay_enrollment_next_request",relayEnrollment.nextRequest());
     }
     @Override public void onDestroy() {
         authForeground=false;
         ++authLifecycleEpoch;
+        discardRelayEnrollment();
+        RelayEnrollmentPolicy.Ticket abandonedRelay=relayEnrollment.destroy();
+        if(abandonedRelay!=null)PublicTreeGate.releaseNetwork(abandonedRelay);
         clearPrivateMetadataInput();
         discardAuthenticatedGit();
         discardPrivateCheckout();
@@ -1130,6 +1330,8 @@ public final class RescueActivity extends Activity {
     }
     // Rust decides what is presented; Android handles keyboard, widgets and drawing.
     private void beginScreen(boolean isDark, String title, String destinationKey, long revision, boolean confirmed) {
+        clearRelayField();
+        if(!"Choose backend enrollment metadata".equals(title))discardRelayEnrollment();
         if(LayoutPolicy.checkoutPendingScreen(displayedTitle)&&!LayoutPolicy.checkoutPendingScreen(title))
             discardPrivateCheckout();
         clearPrivateMetadataInput();
