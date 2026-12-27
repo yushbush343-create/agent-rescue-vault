@@ -34,6 +34,12 @@ const FIXTURE_KEY_HASH: [u8; 32] = [
     0x4f, 0x10, 0xed, 0x0b, 0x78, 0xbf, 0xf1, 0x9e, 0x2b, 0xe4, 0xab, 0x7d, 0xf9, 0x3b, 0x4a, 0xfa,
     0xa7, 0x3a, 0x35, 0x5b, 0xdc, 0xfb, 0xe4, 0x34, 0x0b, 0x0e, 0x6c, 0xa2, 0x1b, 0xe7, 0x58, 0xd9,
 ];
+// Canonical SPKI SHA-256 of the deliberately public loopback fixture key.
+// Reject equivalent accepted encodings, not just the original DER bytes.
+const FIXTURE_SPKI_HASH: [u8; 32] = [
+    0xa6, 0x3e, 0x22, 0xf0, 0xaa, 0xe7, 0x05, 0x56, 0x13, 0x5c, 0x48, 0x86, 0xde, 0xd0, 0x5d, 0x55,
+    0xba, 0x75, 0x3e, 0x91, 0x8d, 0x03, 0x71, 0xd7, 0x0a, 0x51, 0x81, 0xbd, 0x1e, 0xce, 0x63, 0xf1,
+];
 type Result<T> = std::result::Result<T, RelayTransportError>;
 fn denied() -> RelayTransportError {
     RelayTransportError::Transport
@@ -153,7 +159,19 @@ fn read_private_key(root: &Path, path: &Path) -> Result<PrivateKeyDer<'static>> 
     if suite.common.hash_provider.hash(&key).as_ref() == FIXTURE_KEY_HASH {
         return Err(denied());
     }
-    Ok(PrivatePkcs8KeyDer::from(std::mem::take(&mut *key)).into())
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(std::mem::take(&mut *key)));
+    let parsed = rustls::crypto::aws_lc_rs::default_provider()
+        .key_provider
+        .load_private_key(key.clone_key())
+        .map_err(|_| denied())?;
+    // The provider derives canonical public SPKI from the accepted key.
+    // A key whose public identity cannot be determined is not usable for
+    // this operator path. No certificate or socket is needed for this check.
+    let public = parsed.public_key().ok_or_else(denied)?;
+    if suite.common.hash_provider.hash(public.as_ref()).as_ref() == FIXTURE_SPKI_HASH {
+        return Err(denied());
+    }
+    Ok(key)
 }
 /// Unapproved exact endpoint and project, with explicit bounded service
 /// policy. Bind validates the supplied CA/SAN and private root but creates no
@@ -667,6 +685,56 @@ mod tests {
                 .run(|_| panic!("fixture key must not emit"))
                 .is_err()
         );
+        assert!(
+            RelayEnrollmentJournal::open(r.path())
+                .unwrap()
+                .list()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn reencoded_public_fixture_private_key_is_denied_before_bind() {
+        let r = root();
+        // This deliberately public PKCS8 P-256 fixture has an optional SEC1
+        // embedded public point. Remove it and fix the short DER lengths,
+        // preserving the scalar and curve; no new key or private bind.
+        assert_eq!(KEY.len(), 138);
+        assert_eq!(&KEY[..3], &[0x30, 0x81, 135]);
+        assert_eq!(&KEY[27..31], &[0x04, 109, 0x30, 107]);
+        assert_eq!(&KEY[68..70], &[0xa1, 68]);
+        let mut alternative = Zeroizing::new(vec![0x30, 65]);
+        alternative.extend_from_slice(&KEY[3..27]);
+        alternative.extend_from_slice(&[0x04, 39, 0x30, 37]);
+        alternative.extend_from_slice(&KEY[31..68]);
+        assert_eq!(alternative.len(), 67);
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let parse = |bytes: &[u8]| {
+            provider
+                .key_provider
+                .load_private_key(PrivatePkcs8KeyDer::from(bytes.to_vec()).into())
+                .unwrap()
+        };
+        assert_eq!(
+            parse(KEY).public_key().unwrap(),
+            parse(&alternative).public_key().unwrap()
+        );
+        let path = r.path().join("reencoded-fixture.der");
+        fs::write(&path, &*alternative).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_private_key(r.path(), &path).is_err());
+        // Distinct, deliberately synthetic scalar derived only in this test:
+        // prove the public-identity guard is not a blanket PKCS8 rejection.
+        *alternative.last_mut().unwrap() ^= 1;
+        assert_ne!(
+            parse(KEY).public_key().unwrap(),
+            parse(&alternative).public_key().unwrap()
+        );
+        fs::write(&path, &*alternative).unwrap();
+        assert!(read_private_key(r.path(), &path).is_ok());
+        fs::write(&path, [0x30, 0]).unwrap();
+        assert!(read_private_key(r.path(), &path).is_err());
         assert!(
             RelayEnrollmentJournal::open(r.path())
                 .unwrap()
