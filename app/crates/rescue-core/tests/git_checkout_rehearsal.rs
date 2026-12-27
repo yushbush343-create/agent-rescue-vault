@@ -731,3 +731,47 @@ fn replaced_app_root_and_credential_shaped_destination_are_refused() {
         0
     );
 }
+
+#[test]
+fn approved_native_subset_refuses_permission_drift_before_publication() {
+    use rescue_core::checkout_private_root::{PRIVATE_CHECKOUT_DIRECTORY, PrivateCheckoutRoot};
+    let temp = tempdir().unwrap();
+    let app = private_parent(temp.path());
+    let (_, snap) = fixture(temp.path());
+    let root = PrivateCheckoutRoot::prepare(&app).unwrap();
+    let selection = [selected(&snap, "Docs/Note.md")];
+    let plan = prepare_private_checkout(
+        &snap,
+        snap.source().commit_id(),
+        "permission-test",
+        &selection,
+    )
+    .unwrap();
+    let digest = plan.digest().to_owned();
+    let approved = plan.confirm(&digest).unwrap();
+    let parent = app.join(PRIVATE_CHECKOUT_DIRECTORY);
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(approved.materialize_in_private_root(&root).is_err());
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+    assert_eq!(
+        fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    // The test owner explicitly reviews and approves again; no retry occurred.
+    let fresh = prepare_private_checkout(
+        &snap,
+        snap.source().commit_id(),
+        "permission-test",
+        &selection,
+    )
+    .unwrap();
+    let digest = fresh.digest().to_owned();
+    assert!(
+        fresh
+            .confirm(&digest)
+            .unwrap()
+            .materialize_in_private_root(&root)
+            .is_ok()
+    );
+}

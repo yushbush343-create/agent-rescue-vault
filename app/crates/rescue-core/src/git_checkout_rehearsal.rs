@@ -975,6 +975,48 @@ mod materialize {
             });
             Ok(())
         }
+        fn reopen_owned_dir(&self, parent: &File, name: &str) -> io::Result<File> {
+            let identity = parent.metadata()?;
+            let name_c = component(name)?;
+            let entry = self
+                .entries
+                .iter()
+                .find(|entry| {
+                    entry.directory
+                        && entry.name == name_c
+                        && entry
+                            .parent
+                            .metadata()
+                            .is_ok_and(|meta| same(&meta, &identity))
+                })
+                .ok_or_else(|| {
+                    invalid("checkout staging directory is not owned by this attempt")
+                })?;
+            let child = open_dir(parent, name)?;
+            if !same(&entry.metadata, &child.metadata()?) {
+                return Err(invalid("checkout staging directory replaced"));
+            }
+            Ok(child)
+        }
+
+        fn verify_owned_entries(&self) -> io::Result<()> {
+            for entry in &self.entries {
+                let name = entry
+                    .name
+                    .to_str()
+                    .map_err(|_| invalid("invalid checkout staging name"))?;
+                let current = if entry.directory {
+                    open_dir(&entry.parent, name)?
+                } else {
+                    open_private_read_file(&entry.parent, name)?
+                };
+                if !same(&entry.metadata, &current.metadata()?) {
+                    return Err(invalid("checkout staging entry replaced"));
+                }
+            }
+            Ok(())
+        }
+
         fn create_dir(&mut self, parent: &File, name: &str) -> io::Result<File> {
             mkdir(parent, name)?;
             let dir = open_dir(parent, name)?;
@@ -1008,39 +1050,62 @@ mod materialize {
             file.sync_all()
         }
     }
+    fn owned_entry_current(entry: &OwnedEntry) -> bool {
+        let mut raw = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe {
+            libc::fstatat(
+                entry.parent.as_raw_fd(),
+                entry.name.as_ptr(),
+                raw.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return false;
+        }
+        let observed = unsafe { raw.assume_init() };
+        let kind = if entry.directory {
+            libc::S_IFDIR
+        } else {
+            libc::S_IFREG
+        };
+        #[allow(clippy::unnecessary_cast)]
+        {
+            observed.st_mode & libc::S_IFMT == kind
+                && observed.st_dev as u64 == entry.metadata.dev()
+                && observed.st_ino as u64 == entry.metadata.ino()
+                && (entry.directory || observed.st_nlink == 1)
+        }
+    }
+
     impl Drop for OwnedStage {
         fn drop(&mut self) {
             if self.committed {
                 return;
             }
-            for entry in self.entries.iter().rev() {
-                let mut raw = std::mem::MaybeUninit::<libc::stat>::uninit();
-                if unsafe {
-                    libc::fstatat(
-                        entry.parent.as_raw_fd(),
-                        entry.name.as_ptr(),
-                        raw.as_mut_ptr(),
-                        libc::AT_SYMLINK_NOFOLLOW,
-                    )
-                } != 0
-                {
-                    continue;
+            // Determine which recorded entries are still reachable through
+            // the owned staging namespace. A moved/replaced ancestor makes
+            // all of its descendants ineligible for cleanup, even if their
+            // old parent descriptor remains open.
+            let mut live_dirs = BTreeSet::new();
+            let mut cleanup = Vec::with_capacity(self.entries.len());
+            for (index, entry) in self.entries.iter().enumerate() {
+                let parent_reachable = index == 0
+                    || entry
+                        .parent
+                        .metadata()
+                        .is_ok_and(|meta| live_dirs.contains(&(meta.dev(), meta.ino())));
+                let eligible = parent_reachable && owned_entry_current(entry);
+                if eligible && entry.directory {
+                    live_dirs.insert((entry.metadata.dev(), entry.metadata.ino()));
                 }
-                let observed = unsafe { raw.assume_init() };
-                let kind = if entry.directory {
-                    libc::S_IFDIR
-                } else {
-                    libc::S_IFREG
-                };
-                #[allow(clippy::unnecessary_cast)]
-                if observed.st_mode & libc::S_IFMT == kind
-                    && observed.st_dev as u64 == entry.metadata.dev()
-                    && observed.st_ino as u64 == entry.metadata.ino()
-                    && (entry.directory || observed.st_nlink == 1)
-                {
+                cleanup.push(eligible);
+            }
+            for (entry, eligible) in self.entries.iter().zip(cleanup).rev() {
+                if eligible && owned_entry_current(entry) {
                     // Nonrecursive rmdir only: unexpected content remains.
-                    // Like the authority itself this assumes a non-hostile
-                    // same-UID app process; never follow a substituted path.
+                    // Same-UID hostile concurrent mutation cannot be made
+                    // transactionally safe by these checks; leave unknowns.
                     unsafe {
                         libc::unlinkat(
                             entry.parent.as_raw_fd(),
@@ -1102,7 +1167,7 @@ mod materialize {
                 let child = if created.insert(prefix.clone()) {
                     stage.create_dir(&dir, part)?
                 } else {
-                    open_dir(&dir, part)?
+                    stage.reopen_owned_dir(&dir, part)?
                 };
                 dir.sync_all()?;
                 dir = child;
@@ -1110,6 +1175,19 @@ mod materialize {
         }
         stage.create_file(&staging, MANIFEST_NAME, &manifest_bytes(&plan.manifest)?)?;
         staging.sync_all()?;
+        // Never intentionally publish an already-detected invalid staging
+        // namespace or replaced inode. Post-rename readback is independent.
+        stage.verify_owned_entries()?;
+        let manifest = manifest_bytes(&plan.manifest)?;
+        let mut exact = ExpectedDirectory::default();
+        exact.insert(MANIFEST_NAME, &manifest)?;
+        for (entry, bytes) in plan.manifest.entries.iter().zip(&plan.bodies) {
+            exact.insert(entry.path(), bytes)?;
+        }
+        let mut observations = Vec::new();
+        verify_directory(&staging, &exact, "", &mut observations)?;
+        recheck_observations(&staging, &exact, &observations)?;
+        stage.verify_owned_entries()?;
         recheck()?;
         if !same(
             &staging.metadata()?,
@@ -1152,6 +1230,38 @@ mod materialize {
     mod readback_race_tests {
         use super::*;
         use std::sync::{Arc, Barrier};
+
+        #[test]
+        fn replaced_nested_staging_directory_cannot_receive_more_selected_data() {
+            let temp = tempfile::tempdir().unwrap();
+            let parent = temp.path().join("private");
+            fs::create_dir(&parent).unwrap();
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+            let (_, dir) = open_parent(&parent).unwrap();
+            let mut stage = OwnedStage {
+                entries: vec![],
+                committed: false,
+            };
+            let staging = stage.create_dir(&dir, "stage").unwrap();
+            let nested = stage.create_dir(&staging, "shared").unwrap();
+            stage
+                .create_file(&nested, "First.md", b"original owned note")
+                .unwrap();
+            let base = parent.join("stage");
+            fs::rename(base.join("shared"), base.join("moved")).unwrap();
+            fs::create_dir(base.join("shared")).unwrap();
+            fs::set_permissions(base.join("shared"), fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(base.join("shared/Keep.md"), b"not ours").unwrap();
+            assert!(stage.reopen_owned_dir(&staging, "shared").is_err());
+            assert!(stage.verify_owned_entries().is_err());
+            drop(stage);
+            assert!(!base.join("shared/Second.md").exists());
+            assert_eq!(fs::read(base.join("shared/Keep.md")).unwrap(), b"not ours");
+            assert_eq!(
+                fs::read(base.join("moved/First.md")).unwrap(),
+                b"original owned note"
+            );
+        }
 
         #[test]
         fn descriptor_stage_cleanup_leaves_replaced_and_unexpected_entries_alone() {
