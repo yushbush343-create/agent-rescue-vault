@@ -40,6 +40,21 @@ operator's actual selected project exactly. A matching string is not
 proof of human identity or device ownership. Do not ask for account
 passwords or provider keys for this decision.
 
+**Obtain the exact mobile project before preparing the host manifest.**
+On the pairing-only build, open or select the intended workspace (create a
+local workspace first if none exists), then navigate **Provider readiness →
+Backend relay readiness → Review backend pairing**. Before selecting any
+file, the initial pairing review shows `Current project ID: <id>` from the
+freshly verified workspace. Give that exact ID, not the workspace title,
+privately to the trusted operator. It is scope metadata, not a code or
+credential. If no current ID is visible or the project changed, refresh
+readiness and select the workspace again; do not guess an ID, extract a
+private database or create a substitute project on the host. Later file
+import must match the same project. Metadata for a conflicting project,
+public/DNS/IPv6 endpoint or invalid private address is denied before code
+entry; exact private numeric TLS identity is required. Loopback is reserved
+for local tests and cannot reach a separate host.
+
 ## 2. Run the safe local software fixture first
 
 From the repository's `app/` directory with its pinned Rust toolchain
@@ -127,7 +142,8 @@ private keys were destroyed; they cannot serve TLS). From `app/`:
   umask 077
   plan_dir="$(mktemp -d)"
   plan="$plan_dir/fixture-review.json"
-  trap 'rm -f "$plan"; rmdir "$plan_dir"' EXIT
+  output="$plan_dir/fixture-invitation.json"
+  trap 'rm -f "$plan" "$output"; rmdir "$plan_dir"' EXIT
   python3 - "$plan" <<'PYPLAN'
 import json
 import pathlib
@@ -149,6 +165,27 @@ pathlib.Path(sys.argv[1]).write_text(json.dumps(public_plan), encoding="utf-8")
 PYPLAN
   cargo run --locked -p rescue-relay --features provider-openai-host -- \
     review-private --plan "$plan"
+  # After independently reviewing the displayed synthetic scope, enter its
+  # exact Review digest (NOT the separate Endpoint identity digest).
+  printf 'Reviewed synthetic scope digest: '
+  IFS= read -r approved_scope
+  cargo run --locked -p rescue-relay --features provider-openai-host -- \
+    export-private --plan "$plan" --approve-scope "$approved_scope" \
+    --output-root "$plan_dir" --output "$output"
+  # Check the exported public metadata's exact field names without printing it.
+  python3 - "$output" <<'PYINVITE'
+import json
+import pathlib
+import stat
+import sys
+
+path = pathlib.Path(sys.argv[1])
+assert stat.S_IMODE(path.stat().st_mode) == 0o600
+metadata = json.loads(path.read_bytes())
+assert set(metadata) == {"version", "address", "server_name", "ca_der_hex", "project_id"}
+assert metadata["project_id"] == "fixture-project"
+print("Public invitation fields and owner-private file mode verified")
+PYINVITE
 )
 ```
 
@@ -158,8 +195,26 @@ Verified against the QA36 offline review implementation: exit 0, both
 review fingerprints, the exact synthetic endpoint and peer,
 `fixture-project`, eight requests, 60 seconds, `mock_catalog_only`, and
 the explicit no-listener/no-network/no-enrollment/no-provider message.
-The temporary manifest directory was removed. No private-interface
-connection occurred.
+QA36 W2 also ran the complete fixture above with the independently
+reviewed synthetic scope digest: both commands exited 0, the export
+reported the same endpoint identity digest and the JSON held exactly five
+public fields with mode 0600. A second export to the same target was denied
+and the original SHA-256 remained unchanged; substituting the endpoint
+identity digest for the deployment scope digest was denied without creating
+an output. Both temporary fixture directories were removed. No private-
+interface connection occurred.
+
+The export command requires the host-only `provider-openai-host` feature
+on Linux/macOS. It is a separate consuming approval of the exact reviewed
+scope. It writes only the bounded public enrollment metadata, not the full
+deployment plan, a leaf private key, pairing code, bearer, or credential.
+The export root must already exist, be an absolute owner-private directory
+(mode 0700), and the absolute output must be an absent direct-child `.json`
+file. Do not overwrite or follow symlinks. Its file mode is 0600. The
+operator receives the separately identified endpoint identity digest; do
+not confuse it with the scope digest used for `--approve-scope`. A failed
+write/durability check is not permission to retry or overwrite; inspect the
+intentionally chosen target before taking any further action.
 
 If the test certificate has expired, refresh only the disposable QA
 fixture through the documented test fixture process; never bypass the
@@ -179,6 +234,27 @@ mint a code or contact the network. A plan which requires unapproved
 network access, identity, or permissions remains only a plan. This QA
 does not create a real deployment plan for the user or authorize a
 private run.
+
+For an independently authorized real public invitation export, the command
+syntax is likewise:
+
+```bash
+cargo run --locked -p rescue-relay --features provider-openai-host -- \
+  export-private --plan "$REVIEWED_PUBLIC_PLAN" \
+  --approve-scope "$APPROVED_SCOPE_DIGEST" \
+  --output-root "$PRIVATE_EXPORT_ROOT" --output "$NEW_INVITATION_JSON"
+```
+
+`APPROVED_SCOPE_DIGEST` is the exact prior **Review digest** explicitly
+approved by the operator after checking the plan, not a value automatically
+scraped from the command's output or supplied by a phone peer.
+`PRIVATE_EXPORT_ROOT` is an existing operator-controlled absolute 0700
+directory and `NEW_INVITATION_JSON` is a deliberately selected, absent
+absolute direct-child `.json` path. If an invitation already exists, review
+it independently rather than clobbering it. The command only exports public
+metadata; it does not activate the service or generate any secret. A
+successful file export is not proof of a reachable host, live session or
+correct phone configuration.
 
 ## 4. Verify route and firewall before any authorized run
 
@@ -310,7 +386,7 @@ already been done.
 | Check | Expected real observation |
 | --- | --- |
 | Installation and baseline | Opens on Android 13 without crash, existing unrelated app/vault untouched; correct pairing variant and version. No provider, agent or account falsely marked connected. |
-| File and project | Open Provider readiness → Backend relay readiness → Review backend pairing. Explicitly select the bounded **public** invitation through SAF; no broad storage or copied-vault access. Cancelled, malicious, oversized and wrong-project metadata does not initiate a request. |
+| File and project | Open Provider readiness → Backend relay readiness → Review backend pairing. Obtain the exact `Current project ID` before importing. Explicitly select the bounded **public** invitation through SAF; no broad storage or copied-vault access. Cancelled, malicious, oversized and wrong-project metadata does not initiate a request. |
 | Independent trust | Fingerprint independently supplied, exact project/SAN/endpoint reviewed before code input. Wrong fingerprint, changed project, stale review and wrong endpoint deny. |
 | Input privacy and accessibility | Dedicated masked code field, no generic command field, supported secure-window/recents/saved-state/autofill/copy protections; verify with normal and large text, touch, TalkBack, portrait/landscape, keyboard and Back. Do not capture a real code or bearer in a test screenshot, screen recording or log. Use a synthetic dummy for privacy inspection. |
 | Lifecycle and cancellation | Back, rotation, process/background/lock, reopen, expiry or project change discard stale code/review; late callbacks never insert results in another project. Nothing auto-pairs or auto-resends. |
