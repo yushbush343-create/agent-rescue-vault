@@ -17,9 +17,11 @@ HOST_MARKERS = (
     b"probe-openai-models", b"generate-openai-text", b"preview-openai-text",
     b"execute-openai-text", b"provider_usage_receipt", b"provider-usage-receipt",
     b".provider-usage.json", b".provider-usage-key", b".provider-usage.lock",
-    b"relay_session", b"relay_attempt_journal", b"rescue-relay", b"rescue_relay",
+    b"relay_session", b"relay_attempt_journal", b"relay_mock_backend", b"rescue-relay", b"rescue_relay",
     b".relay-attempts.json", b".relay-attempts-key", b".relay-attempts.lock",
     b"agent-rescue/relay-session-bearer/v1", b"agent-rescue/relay-attempt-journal/v1",
+    b"agent-rescue/relay-retained-preview-binding/v1", b"/v1/relay", b"LoopbackRelay", b"serve_mock_once",
+    b"MockRelayBackend", b"approve_retained_text",
 )
 KEY_SHAPES = (
     re.compile(rb"(?<![A-Za-z0-9_-])sk[-_](?:(?:proj|svcacct|ant|or)-[A-Za-z0-9_-]{16,}|[A-Za-z0-9]{32,})", re.I),
@@ -57,6 +59,8 @@ def self_test():
         (b"GitHub Basic authorization", False),
         (b"provider readiness / agent display name", False),
         (b"Backend relay readiness", False),
+        (b"Local relay scope rehearsal", False),
+        (b"Fixed synthetic scope review; no server contact or credential", False),
         (b"relay_protocol project_id request_id review_digest status mock_usage", False),
         (b"Relay session not established; no network or token entry", False),
         (b"short sk-test-only label", False),
@@ -85,7 +89,9 @@ def self_test():
         check_file(path)
         checked += 1
         for sample in (b"sk-" + b"X" * 40, b".provider-usage.json", b".relay-attempts-key",
-                       b"agent-rescue/relay-session-bearer/v1", b"agent-rescue/relay-attempt-journal/v1", b""):
+                       b"agent-rescue/relay-session-bearer/v1", b"agent-rescue/relay-attempt-journal/v1",
+    b"agent-rescue/relay-retained-preview-binding/v1", b"/v1/relay", b"LoopbackRelay", b"serve_mock_once",
+    b"MockRelayBackend", b"approve_retained_text", b""):
             path.write_bytes(sample)
             try:
                 check_file(path)

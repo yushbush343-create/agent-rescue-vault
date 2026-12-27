@@ -42,7 +42,7 @@ public class LayoutPolicyTest {
                 "Review authenticated access","Authenticated Git credential entry","Authenticated Git read",
                 "Review credentialed Git target","Review one-time Git read","One-time Git credential entry","Credentialed Git refs result",
                 "Credentialed Git tree result","Replacement commit details","Review offline replacement",
-                "Local replacement planned","Sync attempt journal","Review cancel planned attempt","Credentialed Git note review","Credentialed Git note reviewed","Sync readiness","Memory","Git conflict snapshot","Confirm keep private Git note","Credentialed Git note kept","Review historical checkout plan","Git tree result","Confirm isolated checkout publication","Private checkout publication pending","Private checkout publication result","Private checkout attempt history","Provider readiness","Register disconnected provider agent","Agents","Choose provider profile kind","Register disconnected provider profile","Review provider profile removal","Backend relay readiness"};
+                "Local replacement planned","Sync attempt journal","Review cancel planned attempt","Credentialed Git note review","Credentialed Git note reviewed","Sync readiness","Memory","Git conflict snapshot","Confirm keep private Git note","Credentialed Git note kept","Review historical checkout plan","Git tree result","Confirm isolated checkout publication","Private checkout publication pending","Private checkout publication result","Private checkout attempt history","Provider readiness","Register disconnected provider agent","Agents","Choose provider profile kind","Register disconnected provider profile","Review provider profile removal","Backend relay readiness","Local relay scope rehearsal"};
         for(String title:privateScreens){
             if(!LayoutPolicy.secureWindow(title))throw new AssertionError("private screen unprotected: "+title);
             checked++;
@@ -194,6 +194,19 @@ public class LayoutPolicyTest {
                 ||LayoutPolicy.checkoutPendingScreen("Backend relay readiness")
                 ||LayoutPolicy.pagedReview("Backend relay readiness"))
             throw new AssertionError("backend readiness private read-only lifecycle; no execution/input");
+        checked++;
+        if(!LayoutPolicy.localRelayScopeRehearsalScreen("Local relay scope rehearsal")
+                ||LayoutPolicy.localRelayScopeRehearsalScreen("Backend relay readiness")
+                ||!LayoutPolicy.detachTransientReview("Local relay scope rehearsal")
+                ||LayoutPolicy.providerProfileInput("Local relay scope rehearsal")
+                ||LayoutPolicy.preserveInputDraft(true,true,"Local relay scope rehearsal")
+                ||LayoutPolicy.ordinaryInputAllowed("Local relay scope rehearsal","URL",false,false)
+                ||LayoutPolicy.ordinaryInputAllowed("Local relay scope rehearsal","Token",false,false)
+                ||LayoutPolicy.ordinaryInputAllowed("Local relay scope rehearsal","Prompt",false,true)
+                ||LayoutPolicy.ordinaryInputAllowed("Local relay scope rehearsal","Port",true,false)
+                ||LayoutPolicy.checkoutPendingScreen("Local relay scope rehearsal")
+                ||LayoutPolicy.pagedReview("Local relay scope rehearsal"))
+            throw new AssertionError("local relay rehearsal private synthetic read-only lifecycle");
         checked++;
         if(!LayoutPolicy.privateDraftInput("Replacement commit details")
                 ||!LayoutPolicy.exactPrivateInput("Replacement commit details")

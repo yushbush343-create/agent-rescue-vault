@@ -172,3 +172,41 @@ at normal/200% font and TalkBack, try screenshots/Recents/assist/autofill,
 rotate/background and confirm no blank stale root or resumed review
 permission. No credential field, URL, live session, relay deployment,
 provider request or account-switch control exists in this preview.
+
+## QA32 wave 2: fixed synthetic local relay scope rehearsal
+
+Local relay scope rehearsal is explicitly private and read-only, with the
+same protected root and FLAG_SECURE as backend readiness. It has no single,
+numeric or multiline input, saved draft, live request, credential field,
+URL, provider invocation or execution JNI. The synthetic typed preview
+is produced by the existing Rust controller from fixed local data, not a
+server observation. Java detaches its transient view on OS invalidation;
+native closes it to refreshed Provider readiness before resume/config
+redraw. Back closes the rehearsal and drops its typed preview (returning
+to current Backend relay readiness or the safe readiness fallback). Stale
+controls still require the exact current, foreground, attached root.
+
+The graph, exact JNI inventory and payload exclusions now include the
+desktop-only relay_mock_backend module and the server's optional host
+authentication route. The source contract checks each host module's
+provider-openai-host desktop cfg and, when the server auth feature lands,
+that it is opt-in with rescue-core/zeroize dependencies only in the
+Linux/macOS/Windows target table. The separate rescue-relay crate is
+still absent from Android's resolved normal/build feature graph. Pure
+relay_protocol metadata (including synthetic mock usage and scope preview)
+remains allowed; only actual host identifiers, route /v1/relay, named
+loopback/mock execution methods and authority binding domains are denied
+in Android source/package checks, not generic relay wording.
+
+Both actual locked Android-target feature graphs passed on the integrated
+wave-1 baseline containing host session/journal/server package. The
+expanded payload-check self-tests use synthetic byte/file fixtures and
+will run on actual generated DEX/native payloads in the integrated APK
+build. No real relay listener, provider, credential or device execution
+is performed by the Android policy tests.
+
+Physical acceptance pending: at 200% font/TalkBack open rehearsal,
+background/rotate and Back; verify protected screen capture/autofill,
+no input field or stale mounted action, no retained authorized scope,
+and safe redraw. The fixed synthetic review must never imply a live
+server, provider request, usage, session, or deployed authentication.

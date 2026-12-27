@@ -58,7 +58,7 @@ require(host_feature not in seen, "Android reachable core features exclude relay
 
 # These modules may land in parallel with the standalone Android policy.
 # If present, both file and declaration must exist with exact desktop cfg.
-for module in ("relay_session", "relay_attempt_journal"):
+for module in ("relay_session", "relay_attempt_journal", "relay_mock_backend"):
     path = CORE_ROOT / f"src/{module}.rs"
     declared = bool(re.search(r"\b(?:pub\s+)?mod\s+" + module + r"\s*;", CORE_LIB))
     require(declared == path.is_file(), module + " file/declaration consistency")
@@ -76,23 +76,50 @@ require(member == server_manifest.is_file(), "relay server workspace package con
 if server_manifest.is_file():
     server = tomllib.loads(server_manifest.read_text())
     require(server["package"]["name"] == "rescue-relay", "separate host server package identity")
+    server_features = server.get("features", {})
+    if host_feature in server_features:
+        require(set(server_features[host_feature]) == {
+            "dep:rescue-core", "rescue-core/provider-openai-host", "dep:zeroize",
+        }, "server auth route explicitly opt-in through host feature")
+        require(host_feature not in server_features.get("default", []), "server auth transport not default")
+        require("rescue-core" not in server.get("dependencies", {})
+                and "zeroize" not in server.get("dependencies", {}),
+                "server host auth dependencies not unconditional")
+        found = {}
+        for cfg, target in server.get("target", {}).items():
+            deps = target.get("dependencies", {})
+            for dep in ("rescue-core", "zeroize"):
+                if dep in deps:
+                    require(compact(cfg).startswith("cfg(any(")
+                            and set(re.findall(r'target_os\s*=\s*"([^"]+)"', cfg))
+                                == {"linux", "windows", "macos"}
+                            and isinstance(deps[dep], dict) and deps[dep].get("optional") is True,
+                            "server auth dependency optional and desktop-only")
+                    found[dep] = True
+        require(set(found) == {"rescue-core", "zeroize"}, "both server auth dependencies desktop-bound")
+    else:
+        require(host_feature not in server_features, "standalone server lacks auth route before integration")
 else:
     require(not member, "no server dependency or package before host integration")
 
 # A pure relay_protocol module may be linked as bounded wire metadata. Do
 # not reject generic words such as relay/session/readiness or pure fields.
 android_source = "\n".join(path.read_text() for path in (APP / "crates/rescue-android/src").rglob("*.rs"))
-for marker in ("relay_session", "relay_attempt_journal", "rescue-relay", "rescue_relay",
+for marker in ("relay_session", "relay_attempt_journal", "relay_mock_backend", "rescue-relay", "rescue_relay",
                ".relay-attempts.json", ".relay-attempts-key", ".relay-attempts.lock",
-               "agent-rescue/relay-session-bearer/v1", "agent-rescue/relay-attempt-journal/v1"):
+               "agent-rescue/relay-session-bearer/v1", "agent-rescue/relay-attempt-journal/v1",
+               "agent-rescue/relay-retained-preview-binding/v1", "/v1/relay", "LoopbackRelay", "serve_mock_once",
+               "MockRelayBackend", "approve_retained_text"):
     require(marker not in android_source and marker not in JAVA,
             "Android has no host relay module/authority/filename route")
 require("nativeBeginRelay" not in JAVA and "nativeRelayResult" not in JAVA,
         "no relay execution JNI")
 layout = compact(LAYOUT)
 require('case"Backendrelayreadiness":' in layout, "backend readiness secure root title")
-require('backendRelayReadinessScreen(screen)||"Providerreadiness".equals(screen)' in layout,
-        "backend readiness denies all input")
+require('backendRelayReadinessScreen(screen)||localRelayScopeRehearsalScreen(screen)||"Providerreadiness".equals(screen)' in layout,
+        "backend readiness and local rehearsal deny all input")
+require('case"Localrelayscoperehearsal":' in layout and '||localRelayScopeRehearsalScreen(title)' in layout,
+        "local scope rehearsal secure transient root title")
 require('||backendRelayReadinessScreen(title)' in layout, "backend readiness transient detachment")
 require("ordinaryInputAllowed(pendingTitle,title,numeric,false)" in compact(JAVA)
         and "ordinaryInputAllowed(pendingTitle,title,false,true)" in compact(JAVA),
@@ -111,6 +138,23 @@ if '"Backend relay readiness"' in ACCESSIBLE:
                 native + " discards detached readiness before provider redraw")
 else:
     require("BackendRelayReadiness" not in ACCESSIBLE, "standalone controller has no partial readiness title")
+if '"Local relay scope rehearsal"' in ACCESSIBLE:
+    source = compact(ACCESSIBLE)
+    require('Screen::RelayScopeRehearsal=>"Localrelayscoperehearsal"' in source,
+            "exact scope rehearsal title")
+    require("Screen::RelayScopeRehearsal=>Command::CloseRelayScopeRehearsal" in source,
+            "Back closes local rehearsal")
+    require("ifscreen!=Screen::RelayScopeRehearsal{self.relay_rehearsal=None;}" in source,
+            "leaving rehearsal discards synthetic typed preview")
+    for native in ("nativeResume", "nativeConfiguration"):
+        start = ACCESSIBLE.index("fn Java_dev_agentrescue_mobile_RescueActivity_" + native)
+        end = ACCESSIBLE.index("#[unsafe(no_mangle)]", start)
+        body = compact(ACCESSIBLE[start:end])
+        require(body.index("Screen::RelayScopeRehearsal") < body.index("s.controller.close_profile_edit()")
+                < body.index("render(env,&activity,s)"),
+                native + " discards local rehearsal before provider redraw")
+else:
+    require("RelayScopeRehearsal" not in ACCESSIBLE, "standalone controller lacks partial rehearsal title")
 require("apk_provider_host_verify_feature_tree" in BUILD and "apk_android_verify_jni_inventory" in BUILD
         and "check-provider-apk-payload.py" in BUILD, "packaging invokes graph, symbol and payload exclusion")
 print(f"Relay Android source contract: {checked} cases passed")
