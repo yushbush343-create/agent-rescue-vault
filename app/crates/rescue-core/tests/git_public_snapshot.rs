@@ -303,10 +303,143 @@ fn genuine_multinote_history_exact_selection_rejects_visually_hidden_and_case_al
     fs::remove_dir_all(temp.path().join("note.md")).unwrap();
     git(&["add", "-A"]);
     git(&["commit", "-qm", "remove collision"]);
+    // Different filenames under colliding directory prefixes must not make
+    // the prefix alias acceptable even though complete paths are distinct.
+    fs::create_dir(temp.path().join("docs")).unwrap();
+    fs::write(temp.path().join("docs/Distinct.md"), "directory alias\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "directory prefix alias"]);
+    assert!(snapshot().is_err());
+    fs::remove_dir_all(temp.path().join("docs")).unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "remove directory alias"]);
     // Soft hyphen is usually invisible in unbroken text, making a second
     // filename indistinguishable from the existing exact review label.
     fs::write(temp.path().join("No\u{00ad}te.md"), "ambiguous\n").unwrap();
     git(&["add", "."]);
     git(&["commit", "-qm", "invisible alias"]);
     assert!(snapshot().is_err());
+}
+
+#[test]
+fn genuine_multinote_plan_preserves_exact_utf8_bom_crlf_and_capacity_without_publication() {
+    use rescue_core::git_checkout_rehearsal::{
+        CheckoutSelection, MAX_CHECKOUT_BYTES, MAX_CHECKOUT_NOTES, prepare_private_checkout,
+    };
+    use rescue_core::memory_library::MAX_NOTE_BYTES;
+    use std::{
+        fs,
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(temp.path())
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        output.stdout
+    };
+    git(&["init", "-q", "-b", "main", "--object-format=sha1"]);
+    git(&["config", "user.name", "Fixture"]);
+    git(&["config", "user.email", "fixture@example.invalid"]);
+    git(&["config", "core.autocrlf", "false"]);
+    fs::create_dir(temp.path().join("Docs")).unwrap();
+    let mut body = "\u{feff}Résumé 🍃\r\n\t".as_bytes().to_vec();
+    body.resize(MAX_NOTE_BYTES, b'x');
+    for i in 0..=MAX_CHECKOUT_NOTES {
+        fs::write(temp.path().join(format!("Docs/Note{i:02}.md")), &body).unwrap();
+    }
+    fs::write(temp.path().join("Docs/Invalid.md"), b"not\0eligible").unwrap();
+    fs::write(
+        temp.path().join("Docs/ghp_fixture.md"),
+        b"synthetic excluded",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("Docs/TooLarge.md"),
+        [body.as_slice(), b"x"].concat(),
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "bounded exact notes"]);
+    let ad = [
+        b"001e# service=git-upload-pack\n0000".as_slice(),
+        &git(&["upload-pack", "--stateless-rpc", "--advertise-refs", "."]),
+    ]
+    .concat();
+    let request = prepare_shallow_branch_fetch(&ad, BRANCH).unwrap();
+    let mut process = Command::new("git")
+        .current_dir(temp.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["upload-pack", "--stateless-rpc", "."])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    process
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(request.as_bytes())
+        .unwrap();
+    let output = process.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let pack = decode_fetch_pack(
+        &request,
+        &verify_fetch_envelope(&request, &output.stdout).unwrap(),
+    )
+    .unwrap();
+    let snapshot = VerifiedPublicGitSnapshot::from_local_snapshot(
+        pack,
+        OWNER,
+        REPO,
+        BRANCH,
+        request.object_id(),
+    )
+    .unwrap();
+    let candidates = snapshot.snapshot().markdown();
+    assert_eq!(candidates.len(), MAX_CHECKOUT_NOTES + 1);
+    assert_eq!(snapshot.snapshot().skipped_markdown_count(), 3);
+    let mut selections: Vec<_> = candidates
+        .iter()
+        .map(|note| CheckoutSelection {
+            path: note.path(),
+            blob_id: note.object_id(),
+        })
+        .collect();
+    let tip = snapshot.source().commit_id();
+    assert!(prepare_private_checkout(&snapshot, tip, "review-001", &selections).is_err());
+    selections.pop();
+    let plan = prepare_private_checkout(&snapshot, tip, "review-001", &selections).unwrap();
+    assert_eq!(
+        plan.manifest()
+            .entries()
+            .iter()
+            .map(|entry| entry.byte_count())
+            .sum::<usize>(),
+        MAX_CHECKOUT_BYTES
+    );
+    for (i, selection) in selections.iter().enumerate() {
+        assert_eq!(plan.manifest().entries()[i].path(), selection.path);
+        assert_eq!(plan.review_note_body(i).unwrap().as_bytes(), body);
+    }
+    assert!(plan.review_note_body(MAX_CHECKOUT_NOTES).is_none());
+    selections.reverse();
+    let reversed = prepare_private_checkout(&snapshot, tip, "review-001", &selections).unwrap();
+    assert_eq!(plan.digest(), reversed.digest());
+    let another_destination =
+        prepare_private_checkout(&snapshot, tip, "review-002", &selections).unwrap();
+    assert_ne!(plan.digest(), another_destination.digest());
+    assert!(plan.confirm(another_destination.digest()).is_err());
+    assert!(prepare_private_checkout(&snapshot, tip, "../review", &selections).is_err());
+    assert!(!temp.path().join("review-001").exists());
+    assert!(!temp.path().join("review-002").exists());
+    assert!(git(&["status", "--porcelain"]).is_empty());
 }
