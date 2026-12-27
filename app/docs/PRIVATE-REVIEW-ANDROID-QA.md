@@ -381,3 +381,42 @@ simultaneous selected-document or network operation cannot overlap a running
 checkout. Rust output/receipt and actual bounded file readback require
 separate native and device acceptance; Java host tests use synthetic tokens
 only and cannot certify publication, durability or physical timing.
+
+## QA30 wave 3: metadata-only attempt history and cross-language contract
+
+Private checkout attempt history is protected by FLAG_SECURE and the
+private root in both feature variants even though it contains no body.
+Only its role-2 heading Checkout attempts page X of Y anchors Previous/
+Next attempts; the older sync-attempt counter, malformed counter, role-6
+body lookalike and retry-like button do not. Motion stays static so a
+historical count/status cannot look like an execution or success event.
+This durable read-only history is not a transient consent/pending action
+and has no Java execution ABI.
+
+The Android host runner also executes a source-level cross-language
+contract test (in addition to compiled-Java method reflection and
+synthetic worker transitions). It checks the actual Activity and Rust JNI
+entry/dispatcher ordering: typed registration and previous-token retirement
+before pending render, Java launch only after render, exact worker claim
+before native call, shared reservation release only after return, exact
+foreground result callback, cancel/lifecycle generation invalidation,
+Rust callback authority and native session cleanup. It checks selected
+document/network exclusion paths and verifies no Java data/write/status
+argument on the checkout ABI. The test is intentionally not native
+execution, thread scheduling, filesystem publication, or device QA.
+
+Integration audit also identified a blank-view risk on return from
+background with an ordinary Git tree result but no selected checkout:
+Java detaches that secure tree hierarchy, so the existing nativeResume
+path must redraw Screen::RemoteTreeResult even if there is no selection
+to discard. Rust controller owner was notified to include that redraw
+while preserving selection invalidation.
+
+Physical acceptance (pending): inspect paginated synthetic attempt
+history at large font/TalkBack. No note body or private filesystem path,
+no retry/publish action, no success animation; screenshots, Recents,
+assist/autofill and view-state capture must remain protected. Background
+and return from a plain historical Git tree without selection; it must
+redraw rather than stay blank. Repeat with selected notes, pending
+publication and result/history, checking old confirmation controls cannot
+execute and a typed outcome is not replaced by stale Java callback data.

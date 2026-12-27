@@ -42,7 +42,7 @@ public class LayoutPolicyTest {
                 "Review authenticated access","Authenticated Git credential entry","Authenticated Git read",
                 "Review credentialed Git target","Review one-time Git read","One-time Git credential entry","Credentialed Git refs result",
                 "Credentialed Git tree result","Replacement commit details","Review offline replacement",
-                "Local replacement planned","Sync attempt journal","Review cancel planned attempt","Credentialed Git note review","Credentialed Git note reviewed","Sync readiness","Memory","Git conflict snapshot","Confirm keep private Git note","Credentialed Git note kept","Review historical checkout plan","Git tree result","Confirm isolated checkout publication","Private checkout publication pending","Private checkout publication result"};
+                "Local replacement planned","Sync attempt journal","Review cancel planned attempt","Credentialed Git note review","Credentialed Git note reviewed","Sync readiness","Memory","Git conflict snapshot","Confirm keep private Git note","Credentialed Git note kept","Review historical checkout plan","Git tree result","Confirm isolated checkout publication","Private checkout publication pending","Private checkout publication result","Private checkout attempt history"};
         for(String title:privateScreens){
             if(!LayoutPolicy.secureWindow(title))throw new AssertionError("private screen unprotected: "+title);
             checked++;
@@ -113,10 +113,19 @@ public class LayoutPolicyTest {
                 ||!LayoutPolicy.detachTransientReview("Confirm keep private Git note")
                 ||LayoutPolicy.transientCredentialedScreen("Review historical checkout plan")
                 ||LayoutPolicy.detachTransientReview("Read note")
+                ||LayoutPolicy.detachTransientReview("Private checkout attempt history")
                 ||LayoutPolicy.detachTransientReview("Vault source selection")
                 ||LayoutPolicy.detachTransientReview("Review private note export")
                 ||LayoutPolicy.detachTransientReview(null))
             throw new AssertionError("checkout lifecycle and independent picker workflows");
+        checked++;
+        if(LayoutPolicy.checkoutPendingScreen("Private checkout attempt history")
+                ||LayoutPolicy.checkoutPublicationScreen("Private checkout attempt history")
+                ||LayoutPolicy.reviewPageAnchor("Private checkout attempt history","Checkout attempts page 2 of 5",1)
+                ||LayoutPolicy.reviewPageAnchor("Private checkout attempt history","Attempts page 2 of 5",2)
+                ||LayoutPolicy.reviewPageAnchor("Private checkout attempt history","Checkout attempts page 0 of 5",2)
+                ||LayoutPolicy.reviewPageButton("Private checkout attempt history","Retry publication"))
+            throw new AssertionError("checkout history metadata-only paging");
         checked++;
         if(LayoutPolicy.reviewPageAnchor("Review historical checkout plan","Review page 2 of 4",1)
                 ||LayoutPolicy.reviewPageAnchor("Review historical checkout plan","Review page 0 of 4",2)
@@ -175,7 +184,8 @@ public class LayoutPolicyTest {
                 {"Credentialed Git note review","Next review page","Previous review page","Review page 2 of 4","1"},
                 {"Review historical checkout plan","Next review page","Previous review page","Review page 2 of 4","2"},
                 {"Review offline replacement","Next review page","Previous review page","Review page 2 of 4","2"},
-                {"Sync attempt journal","Next attempts","Previous attempts","Attempts page 2 of 5","1"}};
+                {"Sync attempt journal","Next attempts","Previous attempts","Attempts page 2 of 5","1"},
+                {"Private checkout attempt history","Next attempts","Previous attempts","Checkout attempts page 2 of 5","2"}};
         for(String[] page:pages){
             int role=Integer.parseInt(page[4]);
             if(!LayoutPolicy.pagedReview(page[0])

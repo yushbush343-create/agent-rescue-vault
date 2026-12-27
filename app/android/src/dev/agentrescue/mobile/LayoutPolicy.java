@@ -45,7 +45,7 @@ final class LayoutPolicy {
             case "Review offline replacement": case "Local replacement planned": case "Sync attempt journal":
             case "Review cancel planned attempt": case "Review historical checkout plan":
             case "Confirm isolated checkout publication": case "Private checkout publication pending":
-            case "Private checkout publication result":
+            case "Private checkout publication result": case "Private checkout attempt history":
                 return true;
             default:return false;
         }
@@ -73,6 +73,7 @@ final class LayoutPolicy {
         return "Confirm isolated checkout publication".equals(title)||checkoutPendingScreen(title)
                 ||"Private checkout publication result".equals(title);
     }
+    static boolean checkoutHistoryScreen(String title){return "Private checkout attempt history".equals(title);}
     static boolean detachTransientReview(String title){
         return transientCredentialedScreen(title)||historicalCheckoutReview(title)||"Git tree result".equals(title)
                 ||checkoutPublicationScreen(title);
@@ -118,7 +119,7 @@ final class LayoutPolicy {
                 ||"Context preparation history".equals(title)||"Review private note export".equals(title)
                 ||"Review local sync plan".equals(title)||"Credentialed Git refs result".equals(title)
                 ||"Credentialed Git tree result".equals(title)||"Credentialed Git note review".equals(title)||"Review offline replacement".equals(title)
-                ||"Sync attempt journal".equals(title)||historicalCheckoutReview(title);
+                ||"Sync attempt journal".equals(title)||historicalCheckoutReview(title)||checkoutHistoryScreen(title);
     }
     static boolean reviewPageButton(String screen,String button) {
         if("Review exact context".equals(screen)||"Review vault source".equals(screen)||"Review local sync plan".equals(screen)
@@ -136,7 +137,7 @@ final class LayoutPolicy {
             return "Next branches".equals(button)||"Previous branches".equals(button);
         if("Credentialed Git tree result".equals(screen))
             return "Next paths".equals(button)||"Previous paths".equals(button);
-        if("Sync attempt journal".equals(screen))
+        if("Sync attempt journal".equals(screen)||checkoutHistoryScreen(screen))
             return "Next attempts".equals(button)||"Previous attempts".equals(button);
         return false;
     }
@@ -166,6 +167,8 @@ final class LayoutPolicy {
             return role==2&&text.matches("Review page [1-9][0-9]* of [1-9][0-9]*");
         if("Sync attempt journal".equals(screen))
             return (role==1||role==2)&&text.matches("Attempts page [1-9][0-9]* of [1-9][0-9]*");
+        if(checkoutHistoryScreen(screen))
+            return role==2&&text.matches("Checkout attempts page [1-9][0-9]* of [1-9][0-9]*");
         return false;
     }
     static boolean jumpReviewPage(boolean pageAction,boolean sameDestination,String oldScreen,String newScreen) {
