@@ -59,3 +59,49 @@ fn dedicated_code_copy_is_owned_zeroized_and_bounded() {
     assert!(helper.find("contains(&len)").unwrap() < helper.find("get_region").unwrap());
     assert!(MANIFEST.contains("relay-pairing-client = [\"relay-catalog-client\", \"rescue-core/relay-pairing-client\", \"dep:zeroize\"]"));
 }
+
+#[test]
+fn pairing_generic_action_never_copies_java_string_and_picker_resume_checks_exact_token() {
+    let action = SOURCE
+        .split("fn Java_dev_agentrescue_mobile_RescueActivity_nativeAction")
+        .nth(1)
+        .unwrap()
+        .split("fn Java_dev_agentrescue_mobile_RescueActivity_nativeFetchPublicRemote")
+        .next()
+        .unwrap();
+    assert!(action.find("owns_activity").unwrap() < action.find("try_to_string").unwrap());
+    assert!(action.contains("pairing_action_without_value"));
+    assert!(action.contains("String::new()"));
+    assert!(action.contains("try_borrow_mut"));
+    let resume = SOURCE
+        .split("fn Java_dev_agentrescue_mobile_RescueActivity_nativeResume")
+        .nth(1)
+        .unwrap()
+        .split("fn Java_dev_agentrescue_mobile_RescueActivity_nativeDestroy")
+        .next()
+        .unwrap();
+    assert!(resume.contains("jni_sig!(\"(JJ)Z\")"));
+    assert!(resume.contains("JValue::Long(session)"));
+    assert!(resume.contains("JValue::Long(request)"));
+}
+#[test]
+fn dedicated_callbacks_fail_closed_on_render_or_reentry() {
+    for name in [
+        "nativeImportedRelayEnrollment",
+        "nativeSubmitRelayFingerprint",
+        "nativeSubmitRelayCode",
+    ] {
+        let source = callback(name);
+        assert!(source.contains("try_borrow_mut"));
+        assert!(source.contains("render_pairing"));
+    }
+    let helper = SOURCE
+        .split("fn render_pairing(")
+        .nth(1)
+        .unwrap()
+        .split("fn render(")
+        .next()
+        .unwrap();
+    assert!(helper.contains("close_profile_edit"));
+    assert!(helper.contains("commands.clear()"));
+}
