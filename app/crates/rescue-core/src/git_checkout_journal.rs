@@ -1,0 +1,500 @@
+//! Metadata-only local checkout dispatch reservation. No worker or publication
+//! route is exposed here. A lost authorization leaves a durable uncertain
+//! attempt; destination IDs are never recycled within this journal.
+//! The app-private root is trusted. This cannot detect rollback/deletion of
+//! both the key and journal by an attacker controlling that root.
+use crate::{
+    RescueError, Result,
+    git_checkout_rehearsal::{
+        ApprovedPrivateCheckout, MAX_CHECKOUT_BYTES, MAX_CHECKOUT_NOTES, PrivateCheckoutPlan,
+    },
+    open_regular,
+};
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+
+const SNAPSHOT: &str = ".checkout-attempts.json";
+const KEY: &str = ".checkout-attempts-key";
+const LOCK: &str = ".checkout-attempts.lock";
+pub const MAX_CHECKOUT_ATTEMPTS: usize = 128;
+const MAX_FILE: usize = 128 * 1024;
+
+fn invalid() -> RescueError {
+    RescueError::Invalid("invalid private checkout journal")
+}
+fn valid_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn valid_leaf(value: &str) -> bool {
+    value
+        .strip_prefix("subset-")
+        .is_some_and(|s| valid_hex(s, 32))
+}
+/// Generate an opaque, private destination leaf before preparing the plan.
+/// This alone reserves nothing, and confers no filesystem permission.
+pub fn generate_destination_id() -> Result<String> {
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random).map_err(|_| invalid())?;
+    Ok(format!(
+        "subset-{}",
+        random
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    ))
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckoutPublication {
+    Uncertain,
+    ReportedPublishedDurabilityUnknown,
+    ReportedPublishedDurabilityConfirmed,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckoutReadbackStatus {
+    NotObserved,
+    ExactSubsetObserved,
+    VerificationFailed,
+}
+/// Historical local metadata. A publication report and independent point-in-time
+/// readback are distinct. Neither grants reusable authority nor proves causality.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckoutAttempt {
+    destination_id: String,
+    digest: String,
+    note_count: usize,
+    byte_count: usize,
+    publication: CheckoutPublication,
+    readback: CheckoutReadbackStatus,
+}
+impl CheckoutAttempt {
+    pub fn destination_id(&self) -> &str {
+        &self.destination_id
+    }
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+    pub fn note_count(&self) -> usize {
+        self.note_count
+    }
+    pub fn byte_count(&self) -> usize {
+        self.byte_count
+    }
+    pub fn publication(&self) -> CheckoutPublication {
+        self.publication
+    }
+    pub fn readback(&self) -> CheckoutReadbackStatus {
+        self.readback
+    }
+    fn validate(&self) -> Result<()> {
+        if !valid_leaf(&self.destination_id)
+            || !valid_hex(&self.digest, 64)
+            || !(1..=MAX_CHECKOUT_NOTES).contains(&self.note_count)
+            || !(1..=MAX_CHECKOUT_BYTES).contains(&self.byte_count)
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+#[derive(PartialEq, Eq)]
+struct RootIdentity {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+impl RootIdentity {
+    fn capture(path: &Path) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+            {
+                return Err(invalid());
+            }
+            let normalized: PathBuf = path.components().collect();
+            let meta = fs::symlink_metadata(&normalized)?;
+            if !meta.is_dir()
+                || meta.mode() & 0o077 != 0
+                || meta.uid() != unsafe { libc::geteuid() }
+            {
+                return Err(invalid());
+            }
+            let canonical = fs::canonicalize(&normalized)?;
+            let resolved = fs::symlink_metadata(&canonical)?;
+            if meta.dev() != resolved.dev() || meta.ino() != resolved.ino() {
+                return Err(invalid());
+            }
+            Ok(Self {
+                path: canonical,
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Err(invalid())
+        }
+    }
+    fn mac(&self, key: &[u8; 32], attempts: &[CheckoutAttempt]) -> Result<String> {
+        let mut h = blake3::Hasher::new_keyed(key);
+        h.update(b"agent-rescue/checkout-attempts/v1\0");
+        let bytes = self.path.as_os_str().as_encoded_bytes();
+        h.update(&(bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+        h.update(&self.dev.to_le_bytes());
+        h.update(&self.ino.to_le_bytes());
+        h.update(&serde_json::to_vec(attempts)?);
+        Ok(h.finalize().to_hex().to_string())
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    version: u8,
+    attempts: Vec<CheckoutAttempt>,
+    mac: String,
+}
+fn private_file(file: &File) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata()?;
+        if m.nlink() != 1 || m.mode() & 0o077 != 0 || m.uid() != unsafe { libc::geteuid() } {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+fn read_file(root: &Path, name: &str, max: usize) -> Result<Option<Vec<u8>>> {
+    let file = match open_regular(OpenOptions::new().read(true), &root.join(name)) {
+        Ok(f) => f,
+        Err(RescueError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    private_file(&file)?;
+    let mut bytes = Vec::new();
+    file.take(max as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        return Err(invalid());
+    }
+    Ok(Some(bytes))
+}
+fn sync_root(root: &Path) -> Result<()> {
+    File::open(root)?.sync_all()?;
+    Ok(())
+}
+fn save_new_key(root: &Path) -> Result<[u8; 32]> {
+    let mut key = [0; 32];
+    getrandom::fill(&mut key).map_err(|_| invalid())?;
+    let mut file = tempfile::NamedTempFile::new_in(root)?;
+    file.write_all(&key)?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(root.join(KEY))
+        .map_err(|e| e.error)?;
+    sync_root(root)?;
+    Ok(key)
+}
+/// Opaque exact plan/root review; dropping it before begin writes nothing.
+pub struct CheckoutPublicationReview {
+    plan: PrivateCheckoutPlan,
+    identity: RootIdentity,
+}
+impl CheckoutPublicationReview {
+    pub fn plan(&self) -> &PrivateCheckoutPlan {
+        &self.plan
+    }
+}
+/// Opaque one-shot dispatch authority. W1 has no execution route. Future worker
+/// integration must consume it, revalidate the exact root, and record sealed
+/// outcome evidence. It cannot be reconstructed from persisted metadata.
+pub struct CheckoutDispatchAuthorization {
+    _approved: ApprovedPrivateCheckout,
+    _identity: RootIdentity,
+    attempt: CheckoutAttempt,
+}
+impl CheckoutDispatchAuthorization {
+    pub fn attempt(&self) -> &CheckoutAttempt {
+        &self.attempt
+    }
+}
+pub struct CheckoutJournal {
+    parent: PathBuf,
+}
+impl CheckoutJournal {
+    pub fn new(parent: impl AsRef<Path>) -> Self {
+        Self {
+            parent: parent.as_ref().into(),
+        }
+    }
+    pub fn prepare(&self, plan: PrivateCheckoutPlan) -> Result<CheckoutPublicationReview> {
+        if !valid_leaf(plan.manifest().destination_id()) {
+            return Err(invalid());
+        }
+        Ok(CheckoutPublicationReview {
+            plan,
+            identity: RootIdentity::capture(&self.parent)?,
+        })
+    }
+    /// Caller must have separately verified UI review consent, page visits and
+    /// current session. This consumes exact approval and persists uncertainty
+    /// before returning any authority. No operation is dispatched.
+    pub fn begin(
+        &self,
+        review: CheckoutPublicationReview,
+        retained_digest: &str,
+    ) -> Result<CheckoutDispatchAuthorization> {
+        let attempt = CheckoutAttempt {
+            destination_id: review.plan.manifest().destination_id().to_owned(),
+            digest: review.plan.digest().to_owned(),
+            note_count: review.plan.manifest().entries().len(),
+            byte_count: review
+                .plan
+                .manifest()
+                .entries()
+                .iter()
+                .map(|e| e.byte_count())
+                .sum(),
+            publication: CheckoutPublication::Uncertain,
+            readback: CheckoutReadbackStatus::NotObserved,
+        };
+        let approved = review.plan.confirm(retained_digest)?;
+        self.reserve(&review.identity, attempt.clone())?;
+        Ok(CheckoutDispatchAuthorization {
+            _approved: approved,
+            _identity: review.identity,
+            attempt,
+        })
+    }
+    fn lock(root: &Path) -> Result<File> {
+        let f = open_regular(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false),
+            &root.join(LOCK),
+        )?;
+        private_file(&f)?;
+        FileExt::lock_exclusive(&f)?;
+        Ok(f)
+    }
+    fn load(identity: &RootIdentity) -> Result<(Option<[u8; 32]>, Vec<CheckoutAttempt>)> {
+        let key = read_file(&identity.path, KEY, 32)?;
+        let bytes = read_file(&identity.path, SNAPSHOT, MAX_FILE)?;
+        match (key, bytes) {
+            (None, None) => Ok((None, vec![])),
+            (Some(key), Some(bytes)) => {
+                let key: [u8; 32] = key.try_into().map_err(|_| invalid())?;
+                let s: Snapshot = serde_json::from_slice(&bytes)?;
+                if s.version != 1
+                    || s.attempts.is_empty()
+                    || s.attempts.len() > MAX_CHECKOUT_ATTEMPTS
+                    || !valid_hex(&s.mac, 64)
+                    || s.mac != identity.mac(&key, &s.attempts)?
+                {
+                    return Err(invalid());
+                }
+                let mut leaves = std::collections::HashSet::new();
+                for a in &s.attempts {
+                    a.validate()?;
+                    if !leaves.insert(&a.destination_id) {
+                        return Err(invalid());
+                    }
+                }
+                Ok((Some(key), s.attempts))
+            }
+            // Interrupted initialization or deleted key/state is uncertain.
+            _ => Err(invalid()),
+        }
+    }
+    pub fn attempts(&self) -> Result<Vec<CheckoutAttempt>> {
+        let identity = RootIdentity::capture(&self.parent)?;
+        let _lock = Self::lock(&identity.path)?;
+        if RootIdentity::capture(&self.parent)? != identity {
+            return Err(invalid());
+        }
+        let (_, attempts) = Self::load(&identity)?;
+        Ok(attempts)
+    }
+    fn reserve(&self, identity: &RootIdentity, attempt: CheckoutAttempt) -> Result<()> {
+        attempt.validate()?;
+        if attempt.publication != CheckoutPublication::Uncertain
+            || attempt.readback != CheckoutReadbackStatus::NotObserved
+            || RootIdentity::capture(&self.parent)? != *identity
+        {
+            return Err(invalid());
+        }
+        let _lock = Self::lock(&identity.path)?;
+        if RootIdentity::capture(&self.parent)? != *identity {
+            return Err(invalid());
+        }
+        let (key, mut attempts) = Self::load(identity)?;
+        if attempts.len() >= MAX_CHECKOUT_ATTEMPTS
+            || attempts
+                .iter()
+                .any(|a| a.destination_id == attempt.destination_id || a.digest == attempt.digest)
+        {
+            return Err(invalid());
+        }
+        match fs::symlink_metadata(identity.path.join(&attempt.destination_id)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(invalid()),
+        }
+        let key = match key {
+            Some(key) => key,
+            None => save_new_key(&identity.path)?,
+        };
+        attempts.push(attempt);
+        let snapshot = Snapshot {
+            version: 1,
+            mac: identity.mac(&key, &attempts)?,
+            attempts,
+        };
+        let bytes = serde_json::to_vec(&snapshot)?;
+        if bytes.len() > MAX_FILE {
+            return Err(invalid());
+        }
+        let mut file = tempfile::NamedTempFile::new_in(&identity.path)?;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        if RootIdentity::capture(&self.parent)? != *identity {
+            return Err(invalid());
+        }
+        file.persist(identity.path.join(SNAPSHOT))
+            .map_err(|e| e.error)?;
+        sync_root(&identity.path)
+    }
+}
+#[cfg(all(test, unix))]
+fn make_private(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn attempt(leaf: String) -> CheckoutAttempt {
+        CheckoutAttempt {
+            destination_id: leaf,
+            digest: "1".repeat(64),
+            note_count: 1,
+            byte_count: 20,
+            publication: CheckoutPublication::Uncertain,
+            readback: CheckoutReadbackStatus::NotObserved,
+        }
+    }
+
+    #[test]
+    fn concurrent_reservation_is_durable_and_never_reuses_leaf() {
+        let root = tempfile::tempdir().unwrap();
+        make_private(root.path());
+        let journal = CheckoutJournal::new(root.path());
+        let identity = RootIdentity::capture(root.path()).unwrap();
+        let leaf = generate_destination_id().unwrap();
+        let result = std::thread::scope(|s| {
+            let jobs = (0..6)
+                .map(|_| s.spawn(|| journal.reserve(&identity, attempt(leaf.clone())).is_ok()))
+                .collect::<Vec<_>>();
+            jobs.into_iter()
+                .map(|j| j.join().unwrap())
+                .filter(|x| *x)
+                .count()
+        });
+        assert_eq!(result, 1);
+        let reopened = CheckoutJournal::new(root.path());
+        let records = reopened.attempts().unwrap();
+        assert_eq!(records, vec![attempt(leaf.clone())]);
+        assert!(reopened.reserve(&identity, attempt(leaf)).is_err());
+    }
+
+    #[test]
+    fn existing_leaf_and_full_retention_never_overwrite_or_evict() {
+        let root = tempfile::tempdir().unwrap();
+        make_private(root.path());
+        let journal = CheckoutJournal::new(root.path());
+        let identity = RootIdentity::capture(root.path()).unwrap();
+        let leaf = generate_destination_id().unwrap();
+        fs::write(root.path().join(&leaf), b"existing").unwrap();
+        assert!(journal.reserve(&identity, attempt(leaf.clone())).is_err());
+        assert_eq!(fs::read(root.path().join(&leaf)).unwrap(), b"existing");
+        assert!(!root.path().join(KEY).exists());
+        for i in 0..MAX_CHECKOUT_ATTEMPTS {
+            let mut record = attempt(generate_destination_id().unwrap());
+            record.digest = format!("{i:064x}");
+            journal.reserve(&identity, record).unwrap();
+        }
+        let before = fs::read(root.path().join(SNAPSHOT)).unwrap();
+        assert!(
+            journal
+                .reserve(&identity, attempt(generate_destination_id().unwrap()))
+                .is_err()
+        );
+        assert_eq!(journal.attempts().unwrap().len(), MAX_CHECKOUT_ATTEMPTS);
+        assert_eq!(fs::read(root.path().join(SNAPSHOT)).unwrap(), before);
+    }
+    #[test]
+    fn tampered_or_missing_state_with_existing_key_fails_closed() {
+        let root = tempfile::tempdir().unwrap();
+        make_private(root.path());
+        let journal = CheckoutJournal::new(root.path());
+        let identity = RootIdentity::capture(root.path()).unwrap();
+        journal
+            .reserve(&identity, attempt(generate_destination_id().unwrap()))
+            .unwrap();
+        let file = root.path().join(SNAPSHOT);
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        value["attempts"][0]["byte_count"] = 21.into();
+        fs::write(&file, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(journal.attempts().is_err());
+        fs::remove_file(&file).unwrap();
+        assert!(journal.attempts().is_err());
+        assert!(
+            journal
+                .reserve(&identity, attempt(generate_destination_id().unwrap()))
+                .is_err()
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod root_tests {
+    use super::*;
+    #[test]
+    fn copied_journal_and_key_cannot_validate_under_different_private_root() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        make_private(a.path());
+        make_private(b.path());
+        let journal = CheckoutJournal::new(a.path());
+        let identity = RootIdentity::capture(a.path()).unwrap();
+        let leaf = generate_destination_id().unwrap();
+        let attempt = CheckoutAttempt {
+            destination_id: leaf,
+            digest: "2".repeat(64),
+            note_count: 1,
+            byte_count: 1,
+            publication: CheckoutPublication::Uncertain,
+            readback: CheckoutReadbackStatus::NotObserved,
+        };
+        journal.reserve(&identity, attempt).unwrap();
+        fs::copy(a.path().join(KEY), b.path().join(KEY)).unwrap();
+        fs::copy(a.path().join(SNAPSHOT), b.path().join(SNAPSHOT)).unwrap();
+        assert!(CheckoutJournal::new(b.path()).attempts().is_err());
+    }
+}
