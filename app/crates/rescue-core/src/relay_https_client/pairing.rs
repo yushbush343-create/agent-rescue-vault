@@ -1,9 +1,11 @@
 use super::*;
 mod enrollment;
+mod native_staging;
 use crate::relay_pairing_protocol::{
     MAX_PAIRING_WIRE_BYTES, PairingCode, PairingRequest, PairingResponse,
 };
 pub use enrollment::*;
+pub use native_staging::*;
 
 /// Bounded non-secret configuration received from an untrusted enrollment
 /// source. This is not an approved endpoint: the expected fingerprint and

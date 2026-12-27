@@ -32,6 +32,8 @@ pub enum RelayClientError {
     ReviewMismatch,
     #[error("invalid scoped relay bearer")]
     InvalidBearer,
+    #[error("invalid one-time pairing code")]
+    InvalidPairingCode,
     #[error("relay request or endpoint contains the scoped credential")]
     CredentialEcho,
     #[error("relay catalog review expired")]

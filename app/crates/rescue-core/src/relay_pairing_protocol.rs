@@ -41,6 +41,25 @@ impl PairingCodeTransfer {
     }
 }
 impl PairingCode {
+    /// Consume a bounded native byte-array allocation. The owned buffer
+    /// is zeroized on every rejection; valid canonical ASCII transfers the
+    /// same allocation into a zeroized String without a second secret copy.
+    pub fn from_owned_bytes(value: Vec<u8>) -> Result<Self, PairingProtocolError> {
+        let mut bytes = Zeroizing::new(value);
+        if bytes.len() != 32
+            || !bytes
+                .iter()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+            || bytes.iter().all(|b| *b == b'0')
+        {
+            return Err(PairingProtocolError::Invalid);
+        }
+        let value = String::from_utf8(std::mem::take(&mut *bytes)).map_err(|error| {
+            let _discard = Zeroizing::new(error.into_bytes());
+            PairingProtocolError::Invalid
+        })?;
+        Ok(Self(Zeroizing::new(value)))
+    }
     pub fn from_transfer(value: String) -> Result<Self, PairingProtocolError> {
         let value = Zeroizing::new(value);
         if !hex(&value, 32) {

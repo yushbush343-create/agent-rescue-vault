@@ -22,7 +22,7 @@ struct WireEnrollment<'a> {
 pub struct RelayEnrollmentMetadata {
     address: SocketAddr,
     server_name: String,
-    ca: Vec<u8>,
+    ca: Zeroizing<Vec<u8>>,
     project: String,
 }
 impl RelayEnrollmentMetadata {
@@ -38,13 +38,13 @@ impl RelayEnrollmentMetadata {
         Ok(Self {
             address,
             server_name: server_name.into(),
-            ca: ca_der.to_vec(),
+            ca: Zeroizing::new(ca_der.to_vec()),
             project: project_id.into(),
         })
     }
     pub fn encode(&self) -> Result<Vec<u8>, RelayClientError> {
         let mut hex = String::with_capacity(self.ca.len() * 2);
-        for byte in &self.ca {
+        for byte in self.ca.iter() {
             write!(&mut hex, "{byte:02x}").map_err(|_| RelayClientError::InvalidEndpoint)?;
         }
         let address = self.address.to_string();
@@ -94,8 +94,51 @@ impl RelayEnrollmentMetadata {
         }
         Self::new(address, wire.server_name, &ca, wire.project_id)
     }
+    pub(super) fn config(&self) -> Result<RelayEnrollmentConfig, RelayClientError> {
+        RelayEnrollmentConfig::prepare(self.address, &self.server_name, &self.ca, &self.project)
+    }
+    // Public metadata can be maliciously crafted before the actual code is
+    // entered. Inspect both textual fields and decoded certificate bytes.
+    // This is an exact echo guard, not an arbitrary secret scanner.
+    pub(super) fn reject_pairing_code_echo(
+        &self,
+        code: &PairingCode,
+    ) -> Result<(), RelayClientError> {
+        code.rejects_metadata(&[&self.address.to_string(), &self.server_name, &self.project])
+            .map_err(|_| RelayClientError::CredentialEcho)?;
+        let raw = code.as_str().as_bytes();
+        if self
+            .ca
+            .windows(raw.len())
+            .any(|window| window.eq_ignore_ascii_case(raw))
+        {
+            return Err(RelayClientError::CredentialEcho);
+        }
+        Ok(())
+    }
     /// Still unreviewed; caller supplies separate operator trust information.
     pub fn into_config(self) -> Result<RelayEnrollmentConfig, RelayClientError> {
-        RelayEnrollmentConfig::prepare(self.address, &self.server_name, &self.ca, &self.project)
+        self.config()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn decoded_certificate_bytes_are_included_in_exact_code_echo_guard() {
+        // Synthetic decoded certificate bytes, not a valid trust anchor.
+        // The strict public parser separately refuses invalid certificates.
+        let code = PairingCode::from_owned_bytes(vec![b'a'; 32]).unwrap();
+        let metadata = RelayEnrollmentMetadata {
+            address: "127.0.0.1:9".parse().unwrap(),
+            server_name: "localhost".into(),
+            ca: Zeroizing::new([b"prefix".as_slice(), &[b'A'; 32], b"suffix"].concat()),
+            project: "project".into(),
+        };
+        assert!(matches!(
+            metadata.reject_pairing_code_echo(&code),
+            Err(RelayClientError::CredentialEcho)
+        ));
     }
 }
