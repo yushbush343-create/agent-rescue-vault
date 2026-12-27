@@ -41,7 +41,8 @@ pub enum AgentStatus {
 }
 
 /// Describes the source of a status, not the authority to use a provider.
-/// Provider observations must come from a verified connector, not a model claim.
+/// Historical provider observations are retained for compatibility only.
+/// No execution connector currently exists; this enum never grants authority.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceSource {
@@ -130,8 +131,9 @@ impl AgentRegistry {
         let a = self
             .agent(agent)
             .ok_or(RescueError::Invalid("unknown agent"))?;
-        if a.status != AgentStatus::Idle
-            || a.evidence == EvidenceSource::Unverified
+        if !matches!(a.kind, AgentKind::Simulated)
+            || a.status != AgentStatus::Idle
+            || a.evidence != EvidenceSource::LocalSimulation
             || self.has_assignment(agent)
         {
             return Err(RescueError::Invalid("agent unavailable"));
@@ -168,6 +170,11 @@ impl AgentRegistry {
         let source = self
             .agent(from)
             .ok_or(RescueError::Invalid("unknown agent"))?;
+        if !matches!(source.kind, AgentKind::Simulated) {
+            return Err(RescueError::Invalid(
+                "legacy provider assignment has no verified stopped execution",
+            ));
+        }
         if matches!(
             source.status,
             AgentStatus::Working | AgentStatus::Waiting | AgentStatus::Blocked
@@ -194,6 +201,11 @@ impl AgentRegistry {
         let source = self
             .agent(agent)
             .ok_or(RescueError::Invalid("unknown agent"))?;
+        if !matches!(source.kind, AgentKind::Simulated) {
+            return Err(RescueError::Invalid(
+                "legacy provider assignment has no verified stopped execution",
+            ));
+        }
         if matches!(
             source.status,
             AgentStatus::Working | AgentStatus::Waiting | AgentStatus::Blocked
@@ -205,20 +217,12 @@ impl AgentRegistry {
         Ok(())
     }
     fn clear_active_status(&mut self, id: &str) {
-        if let Some(a) = self
-            .agents
-            .iter_mut()
-            .find(|a| a.id == id && a.status == AgentStatus::Recovering)
-        {
-            // Only simulations are controlled here. Invalidate provider
-            // evidence on handoff rather than claiming a remote state.
-            match &a.kind {
-                AgentKind::Simulated => a.status = AgentStatus::Idle,
-                AgentKind::Provider { .. } => {
-                    a.status = AgentStatus::Disconnected;
-                    a.evidence = EvidenceSource::Unverified;
-                }
-            }
+        if let Some(a) = self.agents.iter_mut().find(|a| {
+            a.id == id
+                && a.status == AgentStatus::Recovering
+                && matches!(a.kind, AgentKind::Simulated)
+        }) {
+            a.status = AgentStatus::Idle;
         }
     }
     fn evidence_matches(kind: &AgentKind, status: AgentStatus, evidence: EvidenceSource) -> bool {
@@ -240,9 +244,9 @@ impl AgentRegistry {
                 | AgentStatus::Recovering
         )
     }
-    /// Record evidence supplied by a trusted application/connector caller. The
-    /// model does not authenticate provider evidence; provider adapters must do
-    /// this before calling this method. Observations may skip intermediate states.
+    /// Record local simulated status only. No provider execution connector is
+    /// implemented; a caller-supplied provider observation is never accepted.
+    /// Historical provider records can be reopened but not promoted to authority.
     pub fn record_status(
         &mut self,
         agent: &str,
@@ -255,7 +259,7 @@ impl AgentRegistry {
             .iter_mut()
             .find(|a| a.id == agent)
             .ok_or(RescueError::Invalid("unknown agent"))?;
-        if !Self::evidence_matches(&a.kind, status, evidence) {
+        if !matches!(a.kind, AgentKind::Simulated) || evidence != EvidenceSource::LocalSimulation {
             return Err(RescueError::Invalid(
                 "status evidence does not match agent kind",
             ));
@@ -309,9 +313,9 @@ impl AgentRegistry {
         let mut changed = false;
         for a in &mut self.agents {
             let next = match &a.kind {
-                AgentKind::Provider { .. } => {
-                    Some((AgentStatus::Disconnected, EvidenceSource::Unverified))
-                }
+                // Preserve legacy evidence and ownership as history; no
+                // connector exists to verify or resume remote execution.
+                AgentKind::Provider { .. } => None,
                 AgentKind::Simulated
                     if matches!(
                         a.status,
@@ -347,8 +351,19 @@ impl Agent {
     pub fn kind(&self) -> &AgentKind {
         &self.kind
     }
+    /// Effective execution status. Catalog registration and historical
+    /// records cannot prove provider connectivity or availability.
     pub fn status(&self) -> AgentStatus {
-        self.status
+        match self.kind {
+            AgentKind::Simulated => self.status,
+            AgentKind::Provider { .. } => AgentStatus::Disconnected,
+        }
+    }
+    /// Legacy stored observation only, never a current status or capability.
+    pub fn historical_provider_status(&self) -> Option<AgentStatus> {
+        (matches!(self.kind, AgentKind::Provider { .. })
+            && self.evidence == EvidenceSource::ProviderObservation)
+            .then_some(self.status)
     }
     pub fn evidence(&self) -> EvidenceSource {
         self.evidence
@@ -477,43 +492,81 @@ mod tests {
         r.assign(&p.tasks()[0], "a1").unwrap();
         r.record_status("a1", AgentStatus::Working, EvidenceSource::LocalSimulation)
             .unwrap();
-        r.record_status("p1", AgentStatus::Idle, EvidenceSource::ProviderObservation)
-            .unwrap();
-        r.assign(&p.tasks()[1], "p1").unwrap();
-        r.record_status(
-            "p1",
+        for status in [
+            AgentStatus::Idle,
             AgentStatus::Working,
-            EvidenceSource::ProviderObservation,
-        )
-        .unwrap();
-        assert_eq!(
-            r.agents()[2].evidence(),
-            EvidenceSource::ProviderObservation
+            AgentStatus::Waiting,
+            AgentStatus::Blocked,
+            AgentStatus::Failed,
+            AgentStatus::Disconnected,
+            AgentStatus::Recovering,
+            AgentStatus::Completed,
+        ] {
+            assert!(
+                r.record_status("p1", status, EvidenceSource::ProviderObservation)
+                    .is_err()
+            );
+        }
+        assert!(
+            r.record_status("p1", AgentStatus::Disconnected, EvidenceSource::Unverified)
+                .is_err()
         );
+        assert!(r.assign(&p.tasks()[1], "p1").is_err());
+        assert_eq!(r.agents()[2].status(), AgentStatus::Disconnected);
+        assert_eq!(r.agents()[2].evidence(), EvidenceSource::Unverified);
     }
 
     #[test]
-    fn recovery_discards_active_claims_without_resuming() {
+    fn legacy_observations_and_assignments_reopen_as_history_without_authority() {
         let (mut p, mut r) = fixture();
         r.assign(&p.tasks()[0], "a1").unwrap();
         r.record_status("a1", AgentStatus::Working, EvidenceSource::LocalSimulation)
             .unwrap();
         p.transition("t1", TaskState::Running).unwrap();
-        r.record_status("p1", AgentStatus::Idle, EvidenceSource::ProviderObservation)
-            .unwrap();
-        r.assign(&p.tasks()[1], "p1").unwrap();
-        r.record_status(
-            "p1",
-            AgentStatus::Working,
-            EvidenceSource::ProviderObservation,
-        )
-        .unwrap();
-        assert!(r.mark_interrupted());
-        assert_eq!(r.agents()[0].status(), AgentStatus::Recovering);
-        assert_eq!(r.agents()[2].status(), AgentStatus::Disconnected);
-        assert_eq!(r.agents()[2].evidence(), EvidenceSource::Unverified);
-        assert!(!r.mark_interrupted());
-        assert_eq!(r.assignments().len(), 2);
+        // Simulate existing persisted pre-connector observations without
+        // using today's denied public status recording path.
+        r.agents[2].status = AgentStatus::Idle;
+        r.agents[2].evidence = EvidenceSource::ProviderObservation;
+        let bytes = serde_json::to_vec(&r).unwrap();
+        let mut restored: AgentRegistry = serde_json::from_slice(&bytes).unwrap();
+        restored.validate_against(&p).unwrap();
+        assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
+        assert_eq!(restored.agents[2].status(), AgentStatus::Disconnected);
+        assert_eq!(
+            restored.agents[2].historical_provider_status(),
+            Some(AgentStatus::Idle)
+        );
+        assert!(restored.assign(&p.tasks()[1], "p1").is_err());
+        p.transition("t1", TaskState::Interrupted).unwrap();
+        assert!(restored.handoff(&p.tasks()[0], "a1", "p1").is_err());
+
+        // Already persisted ownership is not silently discarded or treated
+        // as stopped: retain history but require future trusted stopped proof.
+        restored.agents[2].status = AgentStatus::Working;
+        restored.assignments.push(Assignment {
+            task: "t2".into(),
+            agent: "p1".into(),
+        });
+        restored.validate_against(&p).unwrap();
+        assert!(restored.mark_interrupted());
+        assert_eq!(restored.agents[0].status(), AgentStatus::Recovering);
+        assert_eq!(restored.agents[2].status(), AgentStatus::Disconnected);
+        assert_eq!(
+            restored.agents[2].historical_provider_status(),
+            Some(AgentStatus::Working)
+        );
+        assert_eq!(
+            restored.agents[2].evidence(),
+            EvidenceSource::ProviderObservation
+        );
+        assert!(!restored.mark_interrupted());
+        assert_eq!(restored.assignments().len(), 2);
+        p.transition("t2", TaskState::Running).unwrap();
+        p.transition("t2", TaskState::Interrupted).unwrap();
+        assert!(restored.release(&p.tasks()[1], "p1").is_err());
+        assert!(restored.handoff(&p.tasks()[1], "p1", "a2").is_err());
+        assert_eq!(restored.assignee("t2"), Some("p1"));
+        restored.validate_against(&p).unwrap();
     }
 
     #[test]

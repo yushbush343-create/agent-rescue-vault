@@ -124,7 +124,9 @@ pub fn summarize(project: &Project) -> Result<DashboardSummary> {
                     EvidenceSource::ProviderObservation => s.agents.observed_providers += 1,
                     _ => s.agents.unverified_providers += 1,
                 }
-                s.agents.last_provider_statuses.increment(agent.status());
+                s.agents
+                    .last_provider_statuses
+                    .increment(agent.historical_provider_status().unwrap_or(agent.status()));
             }
         }
     }
@@ -199,6 +201,65 @@ mod tests {
         assert_eq!(s.assigned_tasks, 1);
         assert_eq!(s.tasks.running, 1);
         assert_eq!(s.ready_tasks, 0);
+    }
+
+    #[test]
+    fn legacy_provider_history_survives_store_reopen_without_current_availability() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let mut p = Project::new("legacy", "Legacy project").unwrap();
+        p.add_task("task", "Task").unwrap();
+        p.register_agent(
+            "provider",
+            "Legacy provider",
+            AgentRole::Developer,
+            AgentKind::Provider {
+                name: "Example".into(),
+            },
+        )
+        .unwrap();
+        p.register_agent(
+            "sim",
+            "Local simulation",
+            AgentRole::Developer,
+            AgentKind::Simulated,
+        )
+        .unwrap();
+        let mut legacy = serde_json::to_value(&p.agents).unwrap();
+        legacy["agents"][0]["status"] = "working".into();
+        legacy["agents"][0]["evidence"] = "provider_observation".into();
+        legacy["assignments"] = serde_json::json!([{"task":"task","agent":"provider"}]);
+        p.agents = serde_json::from_value(legacy).unwrap();
+        p.transition("task", TaskState::Running).unwrap();
+        let saved = store.save(&p, None).unwrap();
+        let raw_before = serde_json::to_value(saved.agents()).unwrap();
+        let reopened = store.load("legacy").unwrap();
+        assert_eq!(serde_json::to_value(reopened.agents()).unwrap(), raw_before);
+        let provider = reopened.agents().agent("provider").unwrap();
+        assert_eq!(provider.status(), AgentStatus::Disconnected);
+        assert_eq!(
+            provider.historical_provider_status(),
+            Some(AgentStatus::Working)
+        );
+        let summary = summarize(&reopened).unwrap();
+        assert_eq!(summary.agents.observed_providers, 1);
+        assert_eq!(summary.agents.last_provider_statuses.working, 1);
+        assert_eq!(summary.agents.simulated_statuses.working, 0);
+        assert_eq!(summary.assigned_tasks, 1);
+        let mut recovered = store.recover("legacy").unwrap();
+        assert_eq!(recovered.tasks()[0].state(), TaskState::Interrupted);
+        assert_eq!(
+            serde_json::to_value(recovered.agents()).unwrap(),
+            raw_before
+        );
+        assert!(
+            recovered
+                .handoff_stopped("task", "provider", "sim")
+                .is_err()
+        );
+        assert!(recovered.release_stopped("task", "provider").is_err());
+        assert!(simulation::start(&mut recovered, "task", "provider").is_err());
+        assert_eq!(recovered.agents().assignee("task"), Some("provider"));
     }
 
     #[test]

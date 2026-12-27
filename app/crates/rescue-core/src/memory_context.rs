@@ -230,7 +230,7 @@ impl ContextPreview {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agents::{AgentRole, AgentStatus, EvidenceSource};
+    use crate::agents::AgentRole;
 
     #[test]
     fn provider_even_with_synthetic_observation_is_never_a_local_recipient() {
@@ -248,17 +248,14 @@ mod tests {
                 },
             )
             .unwrap();
-        // A synthetic registry observation exercises the fail-closed boundary;
-        // this is not evidence of real connectivity.
-        project
-            .agents
-            .record_status(
-                "provider",
-                AgentStatus::Idle,
-                EvidenceSource::ProviderObservation,
-            )
-            .unwrap();
-        project.assign("task", "provider").unwrap();
+        // A formerly accepted persisted registry can still reopen. Its
+        // historical provider observation and ownership confer no authority.
+        let mut legacy = serde_json::to_value(&project.agents).unwrap();
+        legacy["agents"][0]["status"] = "idle".into();
+        legacy["agents"][0]["evidence"] = "provider_observation".into();
+        legacy["assignments"] = serde_json::json!([{"task":"task","agent":"provider"}]);
+        project.agents = serde_json::from_value(legacy).unwrap();
+        project.validate().unwrap();
         let note = library.import(b"Private test notes").unwrap().0;
         library
             .set_project_link(note, project.id(), false, true)
