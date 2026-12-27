@@ -88,6 +88,7 @@ enum Screen {
     NewAgent,
     ProviderReadiness,
     BackendRelayReadiness,
+    RelayScopeRehearsal,
     ProviderRegistration,
     ProviderProfileKind,
     ProviderProfileRegistration,
@@ -239,6 +240,8 @@ enum Command {
     OpenBackendRelayReadiness,
     RefreshBackendRelayReadiness,
     CloseBackendRelayReadiness,
+    OpenRelayScopeRehearsal(RelaySample),
+    CloseRelayScopeRehearsal,
     ChooseProvider(ProviderChoice),
     SaveProviderAgent,
     CancelProviderRegistration,
@@ -1418,6 +1421,55 @@ struct RelayReadinessPreview {
     project: Option<RelayProjectPreview>,
     profile_counts: Option<[usize; 6]>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelaySample {
+    Catalog,
+    TextPreview,
+}
+const RELAY_SAMPLE_PROJECT: &str = "synthetic-workspace";
+const RELAY_SAMPLE_CATALOG_ID: &str = "11111111111111111111111111111111";
+const RELAY_SAMPLE_TEXT_ID: &str = "22222222222222222222222222222222";
+const RELAY_SAMPLE_MODEL: &str = "mock-text-example";
+const RELAY_SAMPLE_PROMPT: &str = "Name one common color. This is synthetic sample text.";
+const RELAY_SAMPLE_OUTPUT_CAP: u32 = 32;
+struct RelayScopeRehearsal {
+    request: rescue_core::relay_protocol::RelayRequest,
+    encoded_bytes: usize,
+}
+impl RelayScopeRehearsal {
+    fn prepare(
+        sample: RelaySample,
+    ) -> Result<Self, rescue_core::relay_protocol::RelayProtocolError> {
+        use rescue_core::relay_protocol::{
+            RelayCatalogRequest, RelayProtocolError, RelayRequest, RelayTextPreview,
+        };
+        let request = match sample {
+            RelaySample::Catalog => RelayRequest::Catalog(RelayCatalogRequest::new(
+                RELAY_SAMPLE_PROJECT,
+                RELAY_SAMPLE_CATALOG_ID,
+            )?),
+            RelaySample::TextPreview => RelayRequest::TextPreview(RelayTextPreview::new(
+                RELAY_SAMPLE_PROJECT,
+                RELAY_SAMPLE_TEXT_ID,
+                RELAY_SAMPLE_MODEL,
+                RELAY_SAMPLE_PROMPT,
+                RELAY_SAMPLE_OUTPUT_CAP,
+            )?),
+        };
+        // Pure local round trip; no response is fabricated and no wire
+        // bytes are passed to a transport or persistent receipt.
+        let wire = request.encode()?;
+        let parsed = RelayRequest::parse(&wire)?;
+        if parsed.encode()? != wire {
+            return Err(RelayProtocolError::InvalidWire);
+        }
+        Ok(Self {
+            request: parsed,
+            encoded_bytes: wire.len(),
+        })
+    }
+}
+
 struct Controller {
     ui: Ui,
     screen: Screen,
@@ -1432,6 +1484,7 @@ struct Controller {
     provider_return: Screen,
     provider_notice: String,
     relay_preview: Option<RelayReadinessPreview>,
+    relay_rehearsal: Option<RelayScopeRehearsal>,
     profile_snapshot: Option<rescue_core::provider_catalog::ProviderProfileSnapshot>,
     profile_snapshot_root: Option<CheckoutRootStamp>,
     profile_page: usize,
@@ -1573,6 +1626,7 @@ impl Controller {
             provider_return: Screen::Main,
             provider_notice: String::new(),
             relay_preview: None,
+            relay_rehearsal: None,
             profile_snapshot: None,
             profile_snapshot_root: None,
             profile_page: 0,
@@ -1795,6 +1849,7 @@ impl Controller {
             Screen::Settings => Command::Screen(self.settings_return),
             Screen::ProviderReadiness => Command::LeaveProviderReadiness,
             Screen::BackendRelayReadiness => Command::CloseBackendRelayReadiness,
+            Screen::RelayScopeRehearsal => Command::CloseRelayScopeRehearsal,
             Screen::ProviderRegistration => Command::CancelProviderRegistration,
             Screen::ProviderProfileKind
             | Screen::ProviderProfileRegistration
@@ -1839,8 +1894,14 @@ impl Controller {
             .ok_or(rescue_core::RescueError::Invalid("no open project"))
     }
     fn choose_screen(&mut self, screen: Screen) {
-        if screen != Screen::BackendRelayReadiness {
+        if !matches!(
+            screen,
+            Screen::BackendRelayReadiness | Screen::RelayScopeRehearsal
+        ) {
             self.relay_preview = None;
+        }
+        if screen != Screen::RelayScopeRehearsal {
+            self.relay_rehearsal = None;
         }
         if screen != Screen::ProviderProfileRegistration {
             self.profile_registration = None;
@@ -5828,6 +5889,7 @@ impl Controller {
                     Screen::PrivateNoteExport
                         | Screen::ProviderReadiness
                         | Screen::BackendRelayReadiness
+                        | Screen::RelayScopeRehearsal
                         | Screen::ProviderRegistration
                         | Screen::ProviderProfileKind
                         | Screen::ProviderProfileRegistration
@@ -6006,6 +6068,63 @@ impl Controller {
                             "workspace or private read scope changed; preview discarded",
                         ));
                     }
+                }
+            }
+            Command::OpenRelayScopeRehearsal(sample) => {
+                if self.screen != Screen::BackendRelayReadiness {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "open backend relay readiness first",
+                    ));
+                }
+                if !self
+                    .relay_preview
+                    .as_ref()
+                    .is_some_and(|preview| self.relay_preview_current(preview))
+                {
+                    self.close_profile_edit();
+                    return Err(rescue_core::RescueError::Invalid(
+                        "local preview scope changed",
+                    ));
+                }
+                match self.build_relay_preview() {
+                    Ok(preview) => self.relay_preview = Some(preview),
+                    Err(_) => {
+                        self.ui.refresh();
+                        self.close_profile_edit();
+                        return Err(rescue_core::RescueError::Invalid(
+                            "workspace or local scope changed; preview discarded",
+                        ));
+                    }
+                }
+                self.relay_rehearsal =
+                    Some(RelayScopeRehearsal::prepare(sample).map_err(|_| {
+                        rescue_core::RescueError::Invalid(
+                            "local synthetic protocol rehearsal unavailable",
+                        )
+                    })?);
+                self.choose_screen(Screen::RelayScopeRehearsal);
+            }
+            Command::CloseRelayScopeRehearsal => {
+                if self.screen != Screen::RelayScopeRehearsal {
+                    return Err(rescue_core::RescueError::Invalid("relay rehearsal closed"));
+                }
+                if self
+                    .relay_preview
+                    .as_ref()
+                    .is_some_and(|r| self.relay_preview_current(r))
+                {
+                    match self.build_relay_preview() {
+                        Ok(preview) => {
+                            self.relay_preview = Some(preview);
+                            self.choose_screen(Screen::BackendRelayReadiness);
+                        }
+                        Err(_) => {
+                            self.ui.refresh();
+                            self.close_profile_edit();
+                        }
+                    }
+                } else {
+                    self.close_profile_edit();
                 }
             }
             Command::CloseBackendRelayReadiness => {
@@ -6528,6 +6647,7 @@ impl Controller {
             Screen::NewAgent => "Register agent",
             Screen::ProviderReadiness => "Provider readiness",
             Screen::BackendRelayReadiness => "Backend relay readiness",
+            Screen::RelayScopeRehearsal => "Local relay scope rehearsal",
             Screen::ProviderRegistration => "Register disconnected provider agent",
             Screen::ProviderProfileKind => "Choose provider profile kind",
             Screen::ProviderProfileRegistration => "Register disconnected provider profile",
@@ -9332,6 +9452,22 @@ impl Controller {
                 p.info("Catalog","Read-only capability discovery only. Local provider labels are not a server capability response.","Unavailable");
                 p.info("Paid execution","Requires independently verified relay permission and explicit reviewed request. No execution or spending is authorized.","Unavailable");
                 p.info("Usage receipts","Read-only historical provider-reported counters only after verified execution. No price, quota, balance or estimate is available.","Unavailable");
+                p.heading("Rehearse a synthetic protocol scope locally");
+                p.secondary("Choose a fixed non-sensitive example. This only constructs and validates protocol bytes on-device; no server, mock server, provider, account or task is contacted.");
+                if self
+                    .relay_preview
+                    .as_ref()
+                    .is_some_and(|r| self.relay_preview_current(r))
+                {
+                    p.button(
+                        "Preview synthetic catalog scope",
+                        Command::OpenRelayScopeRehearsal(RelaySample::Catalog),
+                    );
+                    p.button(
+                        "Preview synthetic text scope",
+                        Command::OpenRelayScopeRehearsal(RelaySample::TextPreview),
+                    );
+                }
                 p.secondary("No local task content, memory or agent context is transferred by inspecting this screen.");
                 p.button(
                     "Refresh local preview",
@@ -9341,6 +9477,63 @@ impl Controller {
                     "Back to Provider readiness",
                     Command::CloseBackendRelayReadiness,
                 );
+            }
+            Screen::RelayScopeRehearsal => {
+                use rescue_core::relay_protocol::{RELAY_PROTOCOL_VERSION, RelayRequest};
+                p.heading("Synthetic scope · preview only");
+                p.secondary("Pure local protocol encode/decode rehearsal. No server contact, mock request dispatch, provider request, credentials, paid execution, response or usage receipt. Actual relay connection remains unavailable.");
+                if let Some(r) = &self.relay_rehearsal
+                    && self
+                        .relay_preview
+                        .as_ref()
+                        .is_some_and(|preview| self.relay_preview_current(preview))
+                {
+                    p.secondary(format!(
+                        "Protocol version {RELAY_PROTOCOL_VERSION} · {} encoded bytes (not sent)",
+                        r.encoded_bytes
+                    ));
+                    match &r.request {
+                        RelayRequest::Catalog(request) => {
+                            p.heading("Catalog discovery scope");
+                            p.text(format!(
+                                "Fixed synthetic project label: {}",
+                                request.project_id()
+                            ));
+                            p.secondary(format!(
+                                "Fixed sample request ID: {}",
+                                request.request_id()
+                            ));
+                            p.text(format!("Exact review digest: {}", request.digest()));
+                            p.secondary("This sample would describe a catalog discovery request. It grants no server access, has no model catalog result and does not authorize paid execution.");
+                        }
+                        RelayRequest::TextPreview(preview) => {
+                            p.heading("Text preview scope");
+                            p.text(format!(
+                                "Fixed synthetic project label: {}",
+                                preview.project_id()
+                            ));
+                            p.secondary(format!(
+                                "Fixed sample request ID: {}",
+                                preview.request_id()
+                            ));
+                            p.text(format!(
+                                "Illustrative model label: {} (not a real model selection)",
+                                preview.model()
+                            ));
+                            p.text(format!("Fixed sample prompt: {}", preview.prompt()));
+                            p.secondary(format!("{} exact synthetic prompt bytes · requested output cap {} (not observed usage, quota or price)",preview.prompt().len(),preview.max_output_tokens()));
+                            p.text(format!("Exact review digest: {}", preview.digest()));
+                            p.secondary("Only preview bytes were validated. No text confirmation or execution grant was constructed.");
+                        }
+                        RelayRequest::TextConfirm(_) => {
+                            p.error("Unexpected scope; discard rehearsal.")
+                        }
+                    }
+                    p.secondary("Sample project/request labels are fixed examples, not your workspace ID, identity, session, endpoint or authorization. Nothing is stored or transferred.");
+                } else {
+                    p.error("Local rehearsal scope changed; discard and reopen readiness.");
+                }
+                p.button("Back to relay readiness", Command::CloseRelayScopeRehearsal);
             }
             Screen::ProviderProfileKind => {
                 p.heading("Choose a descriptive provider kind");
@@ -11063,6 +11256,7 @@ mod jni_bridge {
                             s.controller.screen,
                             Screen::ProviderRegistration
                                 | Screen::BackendRelayReadiness
+                                | Screen::RelayScopeRehearsal
                                 | Screen::ProviderProfileKind
                                 | Screen::ProviderProfileRegistration
                                 | Screen::ProviderProfileRemoval
@@ -11246,6 +11440,7 @@ mod jni_bridge {
                                 s.controller.screen,
                                 Screen::ProviderRegistration
                                     | Screen::BackendRelayReadiness
+                                    | Screen::RelayScopeRehearsal
                                     | Screen::ProviderProfileKind
                                     | Screen::ProviderProfileRegistration
                                     | Screen::ProviderProfileRemoval
@@ -12723,6 +12918,108 @@ mod tests {
             .unwrap();
         c.finish_typed_remote_tree(id, &json, Some(snapshot), 1);
         assert!(c.tree_snapshot.is_some());
+    }
+
+    #[test]
+    fn relay_scope_rehearsal_is_synthetic_exact_and_never_dispatches() {
+        use rescue_core::relay_protocol::{RelayCatalogRequest, RelayRequest, RelayTextPreview};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Actual private workspace");
+        command(&mut c, Command::Screen(Screen::NewTask), "");
+        command(&mut c, Command::CreateTask, "PRIVATE_TASK_CANARY");
+        command(&mut c, Command::Action(Action::Navigate(Route::Agents)), "");
+        command(&mut c, Command::OpenProviderReadiness, "");
+        command(&mut c, Command::ChooseProvider(ProviderChoice::OpenAi), "");
+        command(&mut c, Command::SaveProviderAgent, "Private provider agent");
+        let project = c.project().unwrap().id().to_owned();
+        let before = c.store().unwrap().load(&project).unwrap();
+        let library_before = c.memory_library().list().unwrap();
+        c.execute(
+            Command::OpenRelayScopeRehearsal(RelaySample::Catalog),
+            String::new(),
+        );
+        assert!(!c.error.is_empty());
+        command(&mut c, Command::OpenBackendRelayReadiness, "");
+        c.execute(Command::Screen(Screen::RelayScopeRehearsal), String::new());
+        assert!(!c.error.is_empty());
+        for sample in [RelaySample::Catalog, RelaySample::TextPreview] {
+            command(&mut c, Command::OpenRelayScopeRehearsal(sample), "");
+            let r = c.relay_rehearsal.as_ref().unwrap();
+            let wire = r.request.encode().unwrap();
+            assert_eq!(wire.len(), r.encoded_bytes);
+            match (&r.request, sample) {
+                (RelayRequest::Catalog(request), RelaySample::Catalog) => {
+                    let expected =
+                        RelayCatalogRequest::new(RELAY_SAMPLE_PROJECT, RELAY_SAMPLE_CATALOG_ID)
+                            .unwrap();
+                    assert_eq!(request.digest(), expected.digest());
+                    assert_ne!(request.project_id(), project);
+                }
+                (RelayRequest::TextPreview(preview), RelaySample::TextPreview) => {
+                    let expected = RelayTextPreview::new(
+                        RELAY_SAMPLE_PROJECT,
+                        RELAY_SAMPLE_TEXT_ID,
+                        RELAY_SAMPLE_MODEL,
+                        RELAY_SAMPLE_PROMPT,
+                        RELAY_SAMPLE_OUTPUT_CAP,
+                    )
+                    .unwrap();
+                    assert_eq!(preview.digest(), expected.digest());
+                    assert_eq!(preview.prompt(), RELAY_SAMPLE_PROMPT);
+                    assert_ne!(preview.project_id(), project);
+                }
+                _ => panic!("unexpected sample request"),
+            }
+            let widgets = c.presentation().widgets;
+            let rendered = format!("{widgets:?}");
+            assert!(
+                rendered.contains("preview only")
+                    && rendered.contains("not sent")
+                    && rendered.contains("Exact review digest")
+            );
+            assert!(
+                !rendered.contains("PRIVATE_TASK_CANARY")
+                    && !rendered.contains("Private provider agent")
+                    && !rendered.contains("Actual private workspace")
+            );
+            assert!(
+                !widgets
+                    .iter()
+                    .any(|w| matches!(w, Widget::Input { .. } | Widget::ContextInput(..)))
+            );
+            assert!(c.back());
+            assert_eq!(c.screen, Screen::BackendRelayReadiness);
+            assert!(c.relay_rehearsal.is_none());
+        }
+        assert_eq!(c.store().unwrap().load(&project).unwrap(), before);
+        assert!(c.profiles().load().unwrap().profiles().is_empty());
+        assert!(c.memory_library().list().unwrap() == library_before);
+        assert_eq!(available_agents(c.project().unwrap()).count(), 0);
+        assert!(
+            !tmp.path().join(".provider-profiles.json").exists()
+                && !tmp.path().join(".provider-usage.json").exists()
+        );
+        command(
+            &mut c,
+            Command::OpenRelayScopeRehearsal(RelaySample::TextPreview),
+            "",
+        );
+        c.close_profile_edit();
+        assert!(c.relay_rehearsal.is_none() && c.relay_preview.is_none());
+        c.execute(Command::CloseRelayScopeRehearsal, String::new());
+        assert!(!c.error.is_empty());
+        command(&mut c, Command::OpenBackendRelayReadiness, "");
+        let old = c.store().unwrap().load(&project).unwrap();
+        c.store().unwrap().save(&old, Some(old.revision())).unwrap();
+        c.execute(
+            Command::OpenRelayScopeRehearsal(RelaySample::Catalog),
+            String::new(),
+        );
+        assert!(!c.error.is_empty());
+        assert_eq!(c.screen, Screen::ProviderReadiness);
+        assert!(c.relay_rehearsal.is_none() && c.relay_preview.is_none());
     }
 
     #[test]
