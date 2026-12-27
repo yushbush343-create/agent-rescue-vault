@@ -1,19 +1,22 @@
 //! Host-only bridge preparation for an independently reviewed provider call.
-//! No network, credentials, provider dispatch or terminal outcome in W1.
+//! Explicit host-only paid execution is gated by separate exact cost consent.
+//! No public RPC/HTTP route, environment key discovery or automatic send.
 //! Wire confirmation, catalog/mock results and registration grant no paid
 //! authority. The process-local policy reserves conservative request/output
 //! caps, not billing or token measurements; it does not track account-wide
 //! spend or promise a monetary ceiling. No automatic reset, retry or fallback.
 use crate::{
     provider_openai_host::{
-        MAX_OPENAI_INPUT_BYTES, MAX_OPENAI_OUTPUT_TOKENS, MIN_OPENAI_OUTPUT_TOKENS,
-        OpenAiTextReview,
+        AuthorizedOpenAiText, MAX_OPENAI_INPUT_BYTES, MAX_OPENAI_OUTPUT_TOKENS,
+        MIN_OPENAI_OUTPUT_TOKENS, OpenAiHostCredential, OpenAiTextReview,
     },
-    relay_attempt_journal::{RelayAttempt, RelayAttemptJournal, RelayDispatchAuthorization},
+    relay_attempt_journal::{
+        ProviderDispatchObservation, RelayAttempt, RelayAttemptJournal, RelayDispatchAuthorization,
+    },
     relay_protocol::{RelayTextConfirmation, RelayTextPreview},
     relay_session::{RelayBearer, RelayScope, RelaySessionBinding, RelaySessionRegistry},
 };
-use std::{path::Path, sync::Mutex};
+use std::{path::Path, sync::Mutex, time::Instant};
 use thiserror::Error;
 
 const MAX_REQUESTS: u32 = 128;
@@ -31,6 +34,8 @@ pub enum ProviderBridgeError {
     JournalDenied,
     #[error("trusted server request/cap budget exhausted")]
     BudgetExhausted,
+    #[error("exact provider credential or request preparation denied")]
+    ProviderDenied,
 }
 type Result<T> = std::result::Result<T, ProviderBridgeError>;
 
@@ -240,7 +245,7 @@ impl<'a, 's> ProviderDispatchReview<'a, 's> {
 pub struct ApprovedProviderDispatch<'a, 's> {
     review: ProviderDispatchReview<'a, 's>,
 }
-impl ApprovedProviderDispatch<'_, '_> {
+impl<'a, 's> ApprovedProviderDispatch<'a, 's> {
     /// Consume exact client confirmation, live matching session and
     /// conservative server budget. Persist provider-specific uncertainty
     /// before returning the opaque prepared authority. No send occurs.
@@ -248,15 +253,15 @@ impl ApprovedProviderDispatch<'_, '_> {
         self,
         bearer: &RelayBearer,
         confirmation: RelayTextConfirmation,
-    ) -> Result<PreparedProviderDispatch> {
+    ) -> Result<PreparedProviderDispatch<'a, 's>> {
         let review = self.review;
         if !confirmation.matches_preview(&review.preview) {
             return Err(ProviderBridgeError::ReviewMismatch);
         }
         deny_bearer_echo(review.sessions, &review.preview)?;
-        let binding = review
+        let (binding, expires) = review
             .sessions
-            .binding_for(bearer, review.project_id(), RelayScope::TextApproval)
+            .binding_for_with_deadline(bearer, review.project_id(), RelayScope::TextApproval)
             .map_err(|_| ProviderBridgeError::SessionDenied)?;
         if binding != review.binding {
             return Err(ProviderBridgeError::SessionDenied);
@@ -283,20 +288,111 @@ impl ApprovedProviderDispatch<'_, '_> {
             .map_err(|_| ProviderBridgeError::JournalDenied)?;
         Ok(PreparedProviderDispatch {
             authorization: auth,
-            _provider: review.provider,
+            provider: review.provider,
+            journal: &review.bridge.journal,
+            sessions: review.sessions,
+            expires,
         })
     }
 }
-/// Inert sealed W1 preparation. Only metadata can be inspected. Cannot be
-/// converted to an OpenAI request, mock proof, or terminal provider receipt.
-/// A crash/drop conservatively leaves the request spent and uncertain.
-pub struct PreparedProviderDispatch {
+/// Sealed reserved preparation. There is no send path until a trusted
+/// operator separately acknowledges that the exact paid request may incur
+/// charges. Dropping this value leaves a spent uncertain reservation.
+pub struct PreparedProviderDispatch<'a, 's> {
     authorization: RelayDispatchAuthorization,
-    _provider: OpenAiTextReview,
+    provider: OpenAiTextReview,
+    journal: &'a RelayAttemptJournal,
+    sessions: &'s RelaySessionRegistry,
+    expires: Instant,
 }
-impl PreparedProviderDispatch {
+impl<'a, 's> PreparedProviderDispatch<'a, 's> {
     pub fn attempt(&self) -> &RelayAttempt {
         self.authorization.attempt()
+    }
+    /// Trusted operator-only cost acknowledgment, separate from wire/client
+    /// confirmation and earlier content approval. The caller must obtain
+    /// explicit consent for a potentially paid one-shot operation, and
+    /// provide the independently retained exact provider digest. No cost
+    /// estimate or monetary ceiling is implied by token caps.
+    pub fn acknowledge_paid_request(
+        self,
+        retained_provider_digest: &str,
+    ) -> Result<ReadyProviderDispatch<'a, 's>> {
+        if Instant::now() >= self.expires {
+            return Err(ProviderBridgeError::SessionDenied);
+        }
+        if self.provider.digest() != retained_provider_digest {
+            return Err(ProviderBridgeError::ReviewMismatch);
+        }
+        self.journal
+            .check_reserved(&self.authorization)
+            .map_err(|_| ProviderBridgeError::JournalDenied)?;
+        Ok(ReadyProviderDispatch {
+            prepared: self,
+            approved_digest: retained_provider_digest.to_owned(),
+        })
+    }
+}
+/// Consuming paid-request authority, unavailable from any wire type.
+/// No credential or environment access before an explicit host call.
+pub struct ReadyProviderDispatch<'a, 's> {
+    prepared: PreparedProviderDispatch<'a, 's>,
+    approved_digest: String,
+}
+impl<'a> ReadyProviderDispatch<'a, '_> {
+    /// The caller must independently supply its authorized scoped backend
+    /// credential. This method never discovers a key or retries. The journal
+    /// owns the fixed adapter invocation and proof from its exact outcome.
+    /// Unknown or any error is not permission to retry a spent request.
+    pub fn execute(self, credential: OpenAiHostCredential) -> Result<ProviderDispatchObservation> {
+        let (journal, authorization, grant) = self.into_authorized(credential)?;
+        journal
+            .execute_provider(authorization, grant)
+            .map_err(|_| ProviderBridgeError::JournalDenied)
+    }
+    fn into_authorized(
+        self,
+        credential: OpenAiHostCredential,
+    ) -> Result<(
+        &'a RelayAttemptJournal,
+        RelayDispatchAuthorization,
+        AuthorizedOpenAiText,
+    )> {
+        let prepared = self.prepared;
+        // The consumed grant cannot be revoked retroactively, but never
+        // begin a held ready request after its original server deadline.
+        if Instant::now() >= prepared.expires {
+            return Err(ProviderBridgeError::SessionDenied);
+        }
+        for field in [prepared.provider.model(), prepared.provider.input()] {
+            if prepared
+                .sessions
+                .contains_live_bearer(field)
+                .map_err(|_| ProviderBridgeError::SessionDenied)?
+            {
+                return Err(ProviderBridgeError::PolicyDenied);
+            }
+        }
+        prepared
+            .journal
+            .check_reserved(&prepared.authorization)
+            .map_err(|_| ProviderBridgeError::JournalDenied)?;
+        let grant = prepared
+            .provider
+            .confirm(&self.approved_digest, credential)
+            .map_err(|_| ProviderBridgeError::ProviderDenied)?;
+        Ok((prepared.journal, prepared.authorization, grant))
+    }
+    #[cfg(test)]
+    fn execute_fixture(
+        self,
+        credential: OpenAiHostCredential,
+        status: crate::provider_openai_host::OpenAiTextStatus,
+    ) -> Result<ProviderDispatchObservation> {
+        let (journal, authorization, grant) = self.into_authorized(credential)?;
+        journal
+            .execute_provider_fixture(authorization, grant, status)
+            .map_err(|_| ProviderBridgeError::JournalDenied)
     }
 }
 #[cfg(all(test, unix))]
@@ -353,6 +449,157 @@ mod dispatch_tests {
         let confirm =
             RelayTextConfirmation::new(review.project_id(), review.request_id(), &relay).unwrap();
         (review.approve(bearer, &relay, &provider).unwrap(), confirm)
+    }
+    #[test]
+    fn separate_paid_ack_then_exact_synthetic_execution_records_only_bound_observation() {
+        use crate::{
+            provider_openai_host::{OpenAiHostCredential, OpenAiTextStatus},
+            relay_attempt_journal::RelayAttemptState,
+        };
+        let r = root();
+        let bridge = ProviderDispatchBridge::new(
+            r.path(),
+            ProviderBudgetPolicy::new("fixture", 64, 32, 2, 32).unwrap(),
+        )
+        .unwrap();
+        let sessions = RelaySessionRegistry::new().unwrap();
+        let bearer = sessions
+            .issue("project", RelayScope::TextApproval, Duration::from_secs(60))
+            .unwrap();
+        let review = bridge
+            .prepare(&sessions, &bearer, preview(1, "synthetic review text"))
+            .unwrap();
+        let digest = review.provider_digest().to_owned();
+        let relay = review.relay_digest().to_owned();
+        let confirm =
+            RelayTextConfirmation::new(review.project_id(), review.request_id(), &relay).unwrap();
+        let prepared = review
+            .approve(&bearer, &relay, &digest)
+            .unwrap()
+            .reserve(&bearer, confirm)
+            .unwrap();
+        assert_eq!(
+            prepared.attempt().state(),
+            RelayAttemptState::ProviderUncertain
+        );
+        let ready = prepared.acknowledge_paid_request(&digest).unwrap();
+        let credential = OpenAiHostCredential::new("fixture-only-not-real-key".into()).unwrap();
+        let observed = ready
+            .execute_fixture(credential, OpenAiTextStatus::Completed)
+            .unwrap();
+        assert_eq!(
+            observed.state(),
+            RelayAttemptState::ProviderObservedCompleted
+        );
+        assert_eq!(
+            RelayAttemptJournal::new(r.path()).list().unwrap()[0].state(),
+            RelayAttemptState::ProviderObservedCompleted
+        );
+        let disk = fs::read_to_string(r.path().join(".relay-attempts.json")).unwrap();
+        assert!(
+            !disk.contains("synthetic review text") && !disk.contains("fixture-only-not-real-key")
+        );
+    }
+    #[test]
+    fn held_paid_authority_expires_before_any_synthetic_send() {
+        use crate::{
+            provider_openai_host::{OpenAiHostCredential, OpenAiTextStatus},
+            relay_attempt_journal::RelayAttemptState,
+        };
+        let r = root();
+        let bridge = ProviderDispatchBridge::new(
+            r.path(),
+            ProviderBudgetPolicy::new("fixture", 64, 32, 1, 16).unwrap(),
+        )
+        .unwrap();
+        let sessions = RelaySessionRegistry::new().unwrap();
+        let bearer = sessions
+            .issue("project", RelayScope::TextApproval, Duration::from_secs(60))
+            .unwrap();
+        let review = bridge
+            .prepare(&sessions, &bearer, preview(1, "synthetic text"))
+            .unwrap();
+        let digest = review.provider_digest().to_owned();
+        let relay = review.relay_digest().to_owned();
+        let confirm =
+            RelayTextConfirmation::new(review.project_id(), review.request_id(), &relay).unwrap();
+        let prepared = review
+            .approve(&bearer, &relay, &digest)
+            .unwrap()
+            .reserve(&bearer, confirm)
+            .unwrap();
+        let mut ready = prepared.acknowledge_paid_request(&digest).unwrap();
+        ready.prepared.expires = Instant::now();
+        let credential = OpenAiHostCredential::new("fixture-only-not-real-key".into()).unwrap();
+        assert!(matches!(
+            ready.execute_fixture(credential, OpenAiTextStatus::Completed),
+            Err(ProviderBridgeError::SessionDenied)
+        ));
+        assert_eq!(
+            RelayAttemptJournal::new(r.path()).list().unwrap()[0].state(),
+            RelayAttemptState::ProviderUncertain
+        );
+    }
+    #[test]
+    fn wrong_cost_ack_unknown_and_lost_journal_stay_uncertain() {
+        use crate::{
+            provider_openai_host::{OpenAiHostCredential, OpenAiTextStatus},
+            relay_attempt_journal::RelayAttemptState,
+        };
+        let r = root();
+        let bridge = ProviderDispatchBridge::new(
+            r.path(),
+            ProviderBudgetPolicy::new("fixture", 64, 32, 3, 48).unwrap(),
+        )
+        .unwrap();
+        let sessions = RelaySessionRegistry::new().unwrap();
+        let bearer = sessions
+            .issue("project", RelayScope::TextApproval, Duration::from_secs(60))
+            .unwrap();
+        let credential = || OpenAiHostCredential::new("fixture-only-not-real-key".into()).unwrap();
+        let prepare = |id| {
+            let review = bridge
+                .prepare(&sessions, &bearer, preview(id, "synthetic text"))
+                .unwrap();
+            let digest = review.provider_digest().to_owned();
+            let relay = review.relay_digest().to_owned();
+            let confirm =
+                RelayTextConfirmation::new(review.project_id(), review.request_id(), &relay)
+                    .unwrap();
+            (
+                review
+                    .approve(&bearer, &relay, &digest)
+                    .unwrap()
+                    .reserve(&bearer, confirm)
+                    .unwrap(),
+                digest,
+            )
+        };
+        let (prepared, _) = prepare(1);
+        assert!(matches!(
+            prepared.acknowledge_paid_request("wrong"),
+            Err(ProviderBridgeError::ReviewMismatch)
+        ));
+        let (prepared, digest) = prepare(2);
+        let observed = prepared
+            .acknowledge_paid_request(&digest)
+            .unwrap()
+            .execute_fixture(credential(), OpenAiTextStatus::Unknown)
+            .unwrap();
+        assert_eq!(observed.state(), RelayAttemptState::ProviderUncertain);
+        let (prepared, digest) = prepare(3);
+        let ready = prepared.acknowledge_paid_request(&digest).unwrap();
+        let before = fs::read(r.path().join(".relay-attempts.json")).unwrap();
+        fs::remove_file(r.path().join(".relay-attempts.lock")).unwrap();
+        assert!(matches!(
+            ready.execute_fixture(credential(), OpenAiTextStatus::Completed),
+            Err(ProviderBridgeError::JournalDenied)
+        ));
+        assert!(!r.path().join(".relay-attempts.lock").exists());
+        assert_eq!(
+            fs::read(r.path().join(".relay-attempts.json")).unwrap(),
+            before
+        );
     }
     #[test]
     fn exact_operator_and_wire_confirmation_preserve_provider_uncertainty_without_send() {
