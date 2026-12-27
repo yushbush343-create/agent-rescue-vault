@@ -190,3 +190,123 @@ fn credential_like_selected_note_path_and_branch_are_rejected_by_preflight() {
     };
     assert!(prepare_public_fetch_request(OWNER, REPO, &refs, branch, oid()).is_err());
 }
+
+#[test]
+fn genuine_multinote_history_exact_selection_rejects_visually_hidden_and_case_aliases() {
+    use std::{
+        fs,
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(temp.path())
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        output.stdout
+    };
+    git(&["init", "-q", "-b", "main", "--object-format=sha1"]);
+    git(&["config", "user.name", "Fixture"]);
+    git(&["config", "user.email", "fixture@example.invalid"]);
+    fs::create_dir(temp.path().join("Docs")).unwrap();
+    fs::create_dir(temp.path().join("Folder.md")).unwrap();
+    fs::write(temp.path().join("Note.md"), "old body\n").unwrap();
+    fs::write(temp.path().join("Docs/Other.md"), "other body\n").unwrap();
+    fs::write(temp.path().join("Folder.md/Child.md"), "child body\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "first"]);
+    let text = |args: &[&str]| String::from_utf8(git(args)).unwrap().trim().to_owned();
+    let old = text(&["rev-parse", "HEAD:Note.md"]);
+    fs::write(temp.path().join("Note.md"), "new body\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "second"]);
+    let snapshot = || {
+        let ad = git(&["upload-pack", "--stateless-rpc", "--advertise-refs", "."]);
+        let ad = [b"001e# service=git-upload-pack\n0000".as_slice(), &ad].concat();
+        let request = prepare_shallow_branch_fetch(&ad, BRANCH).unwrap();
+        let mut process = Command::new("git")
+            .current_dir(temp.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["upload-pack", "--stateless-rpc", "."])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        process
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(request.as_bytes())
+            .unwrap();
+        let output = process.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let pack = decode_fetch_pack(
+            &request,
+            &verify_fetch_envelope(&request, &output.stdout).unwrap(),
+        )
+        .unwrap();
+        VerifiedPublicGitSnapshot::from_local_snapshot(
+            pack,
+            OWNER,
+            REPO,
+            BRANCH,
+            request.object_id(),
+        )
+    };
+    let current = snapshot().unwrap();
+    let candidates = current.snapshot().markdown();
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>(),
+        ["Docs/Other.md", "Folder.md/Child.md", "Note.md"]
+    );
+    let current_blob = candidates[2].object_id().to_owned();
+    let other_blob = candidates[0].object_id().to_owned();
+    assert!(snapshot().unwrap().select_note("Note.md", &old).is_err());
+    assert!(
+        snapshot()
+            .unwrap()
+            .select_note("Note.md", &other_blob)
+            .is_err()
+    );
+    assert!(
+        snapshot()
+            .unwrap()
+            .select_note("Folder.md", &current_blob)
+            .is_err()
+    );
+    assert_eq!(
+        snapshot()
+            .unwrap()
+            .select_note("Note.md", &current_blob)
+            .unwrap()
+            .review()
+            .body(),
+        "new body\n"
+    );
+
+    // Git accepts a file and differently cased directory with the same label.
+    fs::create_dir(temp.path().join("note.md")).unwrap();
+    fs::write(temp.path().join("note.md/Child.md"), "collision\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "case collision"]);
+    assert!(snapshot().is_err());
+    fs::remove_dir_all(temp.path().join("note.md")).unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "remove collision"]);
+    // Soft hyphen is usually invisible in unbroken text, making a second
+    // filename indistinguishable from the existing exact review label.
+    fs::write(temp.path().join("No\u{00ad}te.md"), "ambiguous\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "invisible alias"]);
+    assert!(snapshot().is_err());
+}

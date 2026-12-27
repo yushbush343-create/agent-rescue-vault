@@ -225,8 +225,9 @@ fn safe_name(bytes: &[u8]) -> io::Result<&str> {
             c.is_control()
                 || matches!(c,
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' |
-            '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' |
-            '\u{2060}'..='\u{206f}' | '\u{feff}')
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' |
+            '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' |
+            '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
         })
     {
         return Err(invalid("unsafe Git tree name"));
