@@ -7400,6 +7400,17 @@ impl Controller {
         } else {
             0
         };
+        // Fresh local stage tokens distinguish a canceled/reopened enrollment
+        // even when screen title and project are unchanged. No credential or
+        // imported metadata is part of the native destination identity.
+        #[cfg(feature = "relay-pairing-client")]
+        if let Some(stage) = &self.pairing_provision {
+            return format!(
+                "{:?}:{project}:{route}:{task}:{page}:{note}:enrollment:{}",
+                self.screen,
+                stage.request()
+            );
+        }
         format!("{:?}:{project}:{route}:{task}:{page}:{note}", self.screen)
     }
     fn recovery_pages(&self) -> usize {
@@ -10371,7 +10382,7 @@ impl Controller {
                     #[cfg(feature = "relay-pairing-client")]
                     if let Some(r) = typed {
                         let endpoint = r.endpoint();
-                        p.heading("Trusted operator enrollment review");
+                        p.heading("Step 4 of 4 · Review pairing request");
                         p.text(format!("Socket address: {}", endpoint.address()));
                         p.text(format!(
                             "Expected TLS server name: {}",
@@ -10380,6 +10391,10 @@ impl Controller {
                         p.text(format!(
                             "CA fingerprint (BLAKE3 DER): {}",
                             endpoint.ca_digest()
+                        ));
+                        p.text(format!(
+                            "Operator endpoint fingerprint: {}",
+                            endpoint.digest()
                         ));
                         p.text(format!("Project ID: {}", safe_context_text(r.project_id())));
                         p.text(format!("Request ID: {}", r.request_id()));
@@ -10405,9 +10420,12 @@ impl Controller {
                     #[cfg(not(feature = "relay-pairing-client"))]
                     {
                         let _ = review;
-                        p.info("Trusted operator enrollment", "No trusted enrollment metadata is available or current. A numeric socket, verified TLS SAN, exact CA fingerprint and project must be provisioned independently.", "Unavailable");
+                        p.info("Trusted operator enrollment", "No trusted enrollment metadata is available or current. Pairing is not enabled in this build.", "Unavailable");
                     }
+                    #[cfg(feature = "relay-pairing-client")]
                     p.info("One-time pairing code", "Code entry is separate and masked, only after independent fingerprint verification. Never enter a provider key here.", "Not displayed");
+                    #[cfg(not(feature = "relay-pairing-client"))]
+                    p.info("One-time pairing code", "Dedicated masked pairing entry is disabled in this build. Never enter a provider key.", "Unavailable");
                     p.info("Catalog discovery only", "No task or note content, paid run, account connection, usage, or provider authority is granted.", "Not granted");
                     p.secondary("No network request or session. Discarding or backgrounding clears this review; a fresh operator enrollment is required.");
                 } else {
@@ -10417,17 +10435,23 @@ impl Controller {
             }
             #[cfg(feature = "relay-pairing-client")]
             Screen::RelayPairingMetadataSelection => {
-                p.heading("Select public enrollment metadata");
-                p.text("Choose the operator's nonsecret enrollment JSON file. Do not choose a code or token file. No network request is sent.");
-                p.secondary(
-                    "Only bounded metadata is read. No URI, filename, or content is stored.",
-                );
+                p.heading("Step 1 of 4 · Select public metadata");
+                if self.pairing_scope_current()
+                    && matches!(self.pairing_provision.as_ref(),Some(PairingProvisionState::Metadata{deadline,..}) if std::time::Instant::now() < *deadline)
+                {
+                    p.text("Choose the operator's nonsecret enrollment JSON file. Do not choose a code or token file.");
+                    p.secondary("Only bounded metadata is read. No URI, filename, or content is persisted. No network request is sent.");
+                } else {
+                    p.error(
+                        "Enrollment picker expired or workspace changed. Cancel and begin fresh.",
+                    );
+                }
                 p.button("Cancel enrollment", Command::CancelPairingProvisioning);
             }
             #[cfg(feature = "relay-pairing-client")]
             Screen::RelayPairingFingerprint => {
-                p.heading("Independently verify operator fingerprint");
-                p.text("Obtain the endpoint fingerprint directly from your trusted operator using a separate trusted channel, not from the imported file.");
+                p.heading("Step 2 of 4 · Verify operator fingerprint");
+                p.text("Obtain the 64-character endpoint fingerprint directly from your trusted operator using a separate channel, not from the imported file or CA fingerprint.");
                 p.secondary("Match the current workspace to the operator's intended project. No metadata contents are displayed or sent until independently verified.");
                 if self.pairing_scope_current()
                     && let Some(PairingProvisionState::Fingerprint {
@@ -10451,8 +10475,8 @@ impl Controller {
             }
             #[cfg(feature = "relay-pairing-client")]
             Screen::RelayPairingCode => {
-                p.heading("Enter one-time pairing code");
-                p.secondary("The independent endpoint fingerprint and current project matched. Enter the separately issued one-time code in the masked field. No network request is sent.");
+                p.heading("Step 3 of 4 · Enter one-time code");
+                p.secondary("The independent endpoint fingerprint and current project matched. Enter the separately issued 32-character one-time code in the masked field. Review comes next; no network request is sent.");
                 if self.pairing_scope_current()
                     && let Some(PairingProvisionState::Code { request, staging }) =
                         &self.pairing_provision
@@ -10516,6 +10540,10 @@ impl Controller {
                     p.text(format!(
                         "CA fingerprint (BLAKE3 DER): {}",
                         endpoint.ca_digest()
+                    ));
+                    p.text(format!(
+                        "Operator endpoint fingerprint: {}",
+                        endpoint.digest()
                     ));
                     p.text(format!(
                         "Project ID: {}",
@@ -11125,6 +11153,16 @@ fn activity_label(kind: &rescue_core::tasks::ActivityKind) -> String {
 }
 #[cfg(any(test, target_os = "android"))]
 fn primary_action(cmd: &Command) -> bool {
+    #[cfg(feature = "relay-pairing-client")]
+    if matches!(
+        cmd,
+        Command::BeginPairingMetadataSelection
+            | Command::ConfirmRelayPairing(_)
+            | Command::ReviewPairedCatalog
+            | Command::ConfirmPairedCatalog(_)
+    ) {
+        return true;
+    }
     matches!(
         cmd,
         Command::CreateProject
@@ -14760,6 +14798,138 @@ mod tests {
     }
 
     #[cfg(feature = "relay-pairing-client")]
+    fn pairing_action_snapshot(c: &Controller) -> String {
+        let view = c.presentation();
+        // Serialize the controller-visible destination, labels and commands
+        // only. The real renderer passes dedicated widgets by request token;
+        // no opaque stage or secret value is serializable here.
+        serde_json::json!({
+            "title": view.title,
+            "destination": c.destination_key(),
+            "widgets": format!("{:?}", view.widgets),
+        })
+        .to_string()
+    }
+
+    #[cfg(feature = "relay-pairing-client")]
+    #[test]
+    fn pairing_stage_identity_and_expiry_are_fail_closed() {
+        use rescue_core::{
+            relay_https_client::{
+                NativePairingStaging, RelayEndpointReview, RelayEnrollmentMetadata,
+            },
+            relay_pairing_protocol::PairingCode,
+        };
+        use std::time::{Duration, Instant};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Pairing guards fixture");
+        let project = c.project().unwrap().id().to_owned();
+        let baseline = c.store().unwrap().load(&project).unwrap();
+        command(&mut c, Command::Screen(Screen::Settings), "");
+        command(&mut c, Command::OpenProviderReadiness, "");
+        let ca = include_bytes!("../../../rescue-relay/tests/fixtures/tls/fixture-ca.der");
+        let address = "127.0.0.1:9443".parse().unwrap();
+        let metadata = RelayEnrollmentMetadata::new(address, "127.0.0.1", ca, &project)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let fingerprint = RelayEndpointReview::prepare(address, "127.0.0.1", ca)
+            .unwrap()
+            .digest()
+            .to_owned();
+        let code = || PairingCode::from_transfer("f".repeat(32)).unwrap();
+        fn open(c: &mut Controller) -> i64 {
+            command(c, Command::OpenBackendRelayReadiness, "");
+            command(c, Command::OpenRelayPairingReview, "");
+            command(c, Command::BeginPairingMetadataSelection, "");
+            c.pairing_metadata_request().unwrap()
+        }
+        let pick = open(&mut c);
+        let old_destination = c.destination_key();
+        c.submit_pairing_fingerprint(pick, &fingerprint);
+        c.submit_pairing_code(pick, code());
+        assert_eq!(c.pairing_metadata_request(), Some(pick));
+        assert!(c.back());
+        let pick = open(&mut c);
+        assert_ne!(
+            c.destination_key(),
+            old_destination,
+            "fresh same-screen picker must have distinct mount identity"
+        );
+        if let Some(PairingProvisionState::Metadata { deadline, .. }) = c.pairing_provision.as_mut()
+        {
+            *deadline = Instant::now();
+        }
+        assert!(format!("{:?}", c.presentation().widgets).contains("expired"));
+        c.finish_pairing_metadata_selection(pick, &metadata, 1);
+        assert!(c.pairing_provision.is_none() && !c.error.is_empty());
+        let pick = open(&mut c);
+        c.finish_pairing_metadata_selection(pick, &metadata, 1);
+        let finger = c.pairing_fingerprint_request().unwrap();
+        c.finish_pairing_metadata_selection(pick, &metadata, 2);
+        c.submit_pairing_code(finger, code()); // same token, wrong stage
+        assert_eq!(c.pairing_fingerprint_request(), Some(finger));
+        if let Some(PairingProvisionState::Fingerprint { deadline, .. }) =
+            c.pairing_provision.as_mut()
+        {
+            *deadline = Instant::now();
+        }
+        assert!(
+            !c.presentation()
+                .widgets
+                .iter()
+                .any(|w| matches!(w, Widget::PairingFingerprintField { .. }))
+        );
+        c.submit_pairing_fingerprint(finger, &fingerprint);
+        assert!(c.pairing_provision.is_none() && !c.error.is_empty());
+        let pick = open(&mut c);
+        c.finish_pairing_metadata_selection(pick, &metadata, 1);
+        let finger = c.pairing_fingerprint_request().unwrap();
+        c.submit_pairing_fingerprint(finger, &fingerprint);
+        let code_token = c.pairing_code_request().unwrap();
+        c.submit_pairing_fingerprint(code_token, &fingerprint);
+        assert_eq!(c.pairing_code_request(), Some(code_token));
+        let short = NativePairingStaging::review(
+            &metadata,
+            &fingerprint,
+            &project,
+            Duration::from_millis(250),
+        )
+        .unwrap();
+        c.pairing_provision = Some(PairingProvisionState::Code {
+            request: code_token,
+            staging: Box::new(short),
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            !c.presentation()
+                .widgets
+                .iter()
+                .any(|w| matches!(w, Widget::PairingCodeField { .. }))
+        );
+        c.submit_pairing_code(code_token, code());
+        assert!(c.pairing_provision.is_none() && c.relay_pairing_observation.is_none());
+        let pick = open(&mut c);
+        c.finish_pairing_metadata_selection(pick, &metadata, 1);
+        let finger = c.pairing_fingerprint_request().unwrap();
+        c.submit_pairing_fingerprint(finger, &fingerprint);
+        let token = c.pairing_code_request().unwrap();
+        let replacement = tempfile::tempdir().unwrap();
+        let old_root = c.root.clone();
+        c.root = replacement.path().to_owned();
+        c.submit_pairing_code(token, code());
+        assert!(
+            c.pairing_provision.is_none()
+                && c.relay_pairing_review.is_none()
+                && !c.error.is_empty()
+        );
+        c.root = old_root;
+        assert_eq!(c.store().unwrap().load(&project).unwrap(), baseline);
+    }
+
+    #[cfg(feature = "relay-pairing-client")]
     #[test]
     fn production_pairing_provisioning_requires_independent_fingerprint_and_opaque_code() {
         use rescue_core::{
@@ -14788,10 +14958,12 @@ mod tests {
             .to_owned();
         command(&mut c, Command::BeginPairingMetadataSelection, "");
         let pick = c.pairing_metadata_request().unwrap();
+        let mut snapshots = vec![pairing_action_snapshot(&c)];
         c.finish_pairing_metadata_selection(pick + 1, &metadata, 1);
         assert_eq!(c.pairing_metadata_request(), Some(pick));
         c.finish_pairing_metadata_selection(pick, &metadata, 1);
         let finger = c.pairing_fingerprint_request().unwrap();
+        snapshots.push(pairing_action_snapshot(&c));
         assert_ne!(pick, finger);
         assert!(c.presentation().widgets.iter().any(
             |w| matches!(w,Widget::PairingFingerprintField{request_id} if *request_id==finger)
@@ -14800,6 +14972,10 @@ mod tests {
         assert_eq!(c.pairing_fingerprint_request(), Some(finger));
         c.submit_pairing_fingerprint(finger, &fingerprint);
         let code = c.pairing_code_request().unwrap();
+        snapshots.push(pairing_action_snapshot(&c));
+        assert!(snapshots.iter().all(|s| !s.contains(&fingerprint)
+            && !s.contains(&"f".repeat(32))
+            && !s.contains("ca_der_hex")));
         assert_ne!(finger, code);
         assert!(
             c.presentation()
@@ -14809,10 +14985,12 @@ mod tests {
         );
         c.submit_pairing_code(code, PairingCode::from_transfer("f".repeat(32)).unwrap());
         assert_eq!(c.screen, Screen::RelayPairingReview);
-        let rendered = format!("{:?}", c.presentation().widgets);
+        let rendered = pairing_action_snapshot(&c);
         assert!(
             rendered.contains("Authorize one pairing request")
+                && rendered.contains(&fingerprint)
                 && !rendered.contains(&"f".repeat(32))
+                && !rendered.contains("ca_der_hex")
         );
         assert!(c.relay_pairing_observation.is_none());
         assert!(c.pairing_code_request().is_none());
@@ -14849,6 +15027,54 @@ mod tests {
             .unwrap();
         c.finish_pairing_metadata_selection(pick, &metadata, 1);
         assert!(c.pairing_provision.is_none() && !c.error.is_empty());
+    }
+
+    #[cfg(feature = "relay-pairing-client")]
+    #[test]
+    fn enrollment_code_echo_in_certificate_never_reaches_final_review() {
+        use rescue_core::{
+            relay_https_client::{RelayEndpointReview, RelayEnrollmentMetadata},
+            relay_pairing_protocol::PairingCode,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Echo fixture");
+        let project = c.project().unwrap().id().to_owned();
+        command(&mut c, Command::Screen(Screen::Settings), "");
+        command(&mut c, Command::OpenProviderReadiness, "");
+        command(&mut c, Command::OpenBackendRelayReadiness, "");
+        command(&mut c, Command::OpenRelayPairingReview, "");
+        let ca = include_bytes!("../../../rescue-relay/tests/fixtures/tls/fixture-ca.der");
+        let address = "127.0.0.1:9443".parse().unwrap();
+        let metadata = RelayEnrollmentMetadata::new(address, "127.0.0.1", ca, &project)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let fingerprint = RelayEndpointReview::prepare(address, "127.0.0.1", ca)
+            .unwrap()
+            .digest()
+            .to_owned();
+        let wire: serde_json::Value = serde_json::from_slice(&metadata).unwrap();
+        let code = &wire["ca_der_hex"].as_str().unwrap()[1..33]; // unaligned encoded echo
+        command(&mut c, Command::BeginPairingMetadataSelection, "");
+        let request = c.pairing_metadata_request().unwrap();
+        c.finish_pairing_metadata_selection(request, &metadata, 1);
+        assert!(!pairing_action_snapshot(&c).contains(code));
+        let request = c.pairing_fingerprint_request().unwrap();
+        c.submit_pairing_fingerprint(request, &fingerprint);
+        assert!(!pairing_action_snapshot(&c).contains(code));
+        let request = c.pairing_code_request().unwrap();
+        c.submit_pairing_code(
+            request,
+            PairingCode::from_transfer(code.to_owned()).unwrap(),
+        );
+        assert!(
+            c.relay_pairing_review.is_none()
+                && c.relay_pairing_observation.is_none()
+                && !c.error.is_empty()
+        );
+        assert!(!pairing_action_snapshot(&c).contains(code));
     }
 
     #[cfg(all(
