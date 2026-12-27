@@ -9322,7 +9322,7 @@ impl Controller {
                     "Named project records; only local simulators can run",
                     "Local records",
                 );
-                p.info("3 · Server execution capability","OpenAI text adapter and historical usage receipt foundation tested with host mocks only. No Android relay connection or live authentication is configured.","Unavailable");
+                p.info("3 · Server execution capability","Host mock relay tested (not this device or live server). The text adapter and receipt foundation have host evidence only; no Android connection or live authentication is configured.","Unavailable");
                 p.info("Provider usage","Unavailable in this app. Missing evidence is not zero tokens, a quota, pricing or an account estimate.","Not observed");
                 p.secondary("A separately authorized server relay and verified execution capability are required before any provider agent can run. No API key entry, request, account connection, model selection, automatic fallback, account switching or limit bypass.");
                 p.row(
@@ -9397,12 +9397,14 @@ impl Controller {
             Screen::BackendRelayReadiness => {
                 p.heading("Backend relay · Not connected");
                 p.secondary("Read-only offline preview. No session, endpoint, credentials, requests, task context or provider authority exists in this app. This checklist is information, not a connection wizard.");
-                p.heading("Local setup checklist");
-                p.info("1 · Choose an approved backend","Server deployment and trusted endpoint provisioning belong to a separately authorized environment.","Not configured");
-                p.info("2 · Establish scoped authentication","Server-held provider credentials and a separately scoped relay identity are required; no token is entered or retained here.","Unavailable");
+                p.info("Software milestone","Host mock relay tested (not this device or live server). This is development evidence, not a result of opening this screen.","Host tests only");
+                p.heading("Next requirements before real use");
+                p.info("1 · Choose an approved backend","Deploy a user-controlled, separately authorized server with a verified TLS endpoint. No endpoint is provisioned here.","Not configured");
+                p.info("2 · Establish scoped authentication","Keep provider credentials on the authorized server. A scoped, expiring relay session is required; no token is entered or retained here.","Unavailable");
                 p.info("3 · Verify capabilities","A verified relay session must advertise exact allowed provider actions before any request.","No session");
                 p.info("4 · Confirm each paid execution","Explicit task, data, recipient, token budget and cost consent; no automatic context transfer or fallback.","Unavailable");
                 p.info("5 · Review returned evidence","Provider-reported usage and sealed receipts require actual authorized execution. Missing evidence is not zero.","Not observed");
+                p.info("6 · Independently verify live and device behavior","Authorized live-server and physical Android QA remain required, including disconnect, expiry, and usage evidence checks.","Not verified");
                 if let Some(r) = &self.relay_preview
                     && self.relay_preview_current(r)
                 {
@@ -9481,7 +9483,7 @@ impl Controller {
             Screen::RelayScopeRehearsal => {
                 use rescue_core::relay_protocol::{RELAY_PROTOCOL_VERSION, RelayRequest};
                 p.heading("Synthetic scope · preview only");
-                p.secondary("Pure local protocol encode/decode rehearsal. No server contact, mock request dispatch, provider request, credentials, paid execution, response or usage receipt. Actual relay connection remains unavailable.");
+                p.secondary("Pure local protocol encode/decode rehearsal, separate from development host mock tests. No server contact, mock request dispatch, provider request, credentials, paid execution, response or usage receipt. Actual relay connection remains unavailable.");
                 if let Some(r) = &self.relay_rehearsal
                     && self
                         .relay_preview
@@ -12936,6 +12938,15 @@ mod tests {
         let project = c.project().unwrap().id().to_owned();
         let before = c.store().unwrap().load(&project).unwrap();
         let library_before = c.memory_library().list().unwrap();
+        fn local_entries(path: &std::path::Path) -> Vec<std::ffi::OsString> {
+            let mut entries: Vec<_> = std::fs::read_dir(path)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            entries.sort();
+            entries
+        }
+        let entries_before = local_entries(tmp.path());
         c.execute(
             Command::OpenRelayScopeRehearsal(RelaySample::Catalog),
             String::new(),
@@ -12978,17 +12989,18 @@ mod tests {
                 rendered.contains("preview only")
                     && rendered.contains("not sent")
                     && rendered.contains("Exact review digest")
+                    && rendered.contains("separate from development host mock tests")
+                    && rendered.contains("No server contact, mock request dispatch")
             );
             assert!(
                 !rendered.contains("PRIVATE_TASK_CANARY")
                     && !rendered.contains("Private provider agent")
                     && !rendered.contains("Actual private workspace")
             );
-            assert!(
-                !widgets
-                    .iter()
-                    .any(|w| matches!(w, Widget::Input { .. } | Widget::ContextInput(..)))
-            );
+            assert!(widgets.iter().all(|w| matches!(
+                w,
+                Widget::Text(..) | Widget::Button(_, Command::CloseRelayScopeRehearsal)
+            )));
             assert!(c.back());
             assert_eq!(c.screen, Screen::BackendRelayReadiness);
             assert!(c.relay_rehearsal.is_none());
@@ -12997,10 +13009,7 @@ mod tests {
         assert!(c.profiles().load().unwrap().profiles().is_empty());
         assert!(c.memory_library().list().unwrap() == library_before);
         assert_eq!(available_agents(c.project().unwrap()).count(), 0);
-        assert!(
-            !tmp.path().join(".provider-profiles.json").exists()
-                && !tmp.path().join(".provider-usage.json").exists()
-        );
+        assert_eq!(local_entries(tmp.path()), entries_before);
         command(
             &mut c,
             Command::OpenRelayScopeRehearsal(RelaySample::TextPreview),
@@ -13054,12 +13063,26 @@ mod tests {
                 && display.contains("Paid execution")
                 && display.contains("Usage receipts")
                 && display.contains("No workspace open")
+                && display.contains("Host mock relay tested (not this device or live server)")
+                && display.contains("user-controlled")
+                && display.contains("TLS endpoint")
+                && display.contains("scoped, expiring relay session")
+                && display
+                    .contains("Explicit task, data, recipient, token budget and cost consent")
+                && display.contains("physical Android QA remain required")
+                && display.contains("No price, quota, balance or estimate is available")
         );
-        assert!(
-            !widgets
-                .iter()
-                .any(|w| matches!(w, Widget::Input { .. } | Widget::ContextInput(..)))
-        );
+        assert!(widgets.iter().all(|w| matches!(
+            w,
+            Widget::Text(..)
+                | Widget::InfoRow(..)
+                | Widget::Button(
+                    _,
+                    Command::OpenRelayScopeRehearsal(_)
+                        | Command::RefreshBackendRelayReadiness
+                        | Command::CloseBackendRelayReadiness
+                )
+        )));
         assert!(c.back());
         assert!(c.relay_preview.is_none());
         command(&mut c, Command::LeaveProviderReadiness, "");
@@ -13163,7 +13186,7 @@ mod tests {
                 && first.contains("Profiles page 1 of 3")
         );
         assert!(
-            first.contains("host mocks only")
+            first.contains("Host mock relay tested (not this device or live server)")
                 && first.contains("Unavailable in this app")
                 && first.contains("not zero tokens")
         );
