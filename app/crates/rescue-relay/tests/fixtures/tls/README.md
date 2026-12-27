@@ -12,3 +12,10 @@ The server API requires explicit provided DER chain/key; it never includes
 or discovers these test files at runtime.
 The unrelated CA fixture is a second self-signed synthetic P-256 root; its
 signing key was destroyed. This tests wrong trust anchor (not just no trust).
+
+The local demo-tls CLI accepts only this exact synthetic CA/leaf/key trio,
+using SHA-256 fingerprints from the already-pinned rustls hash provider.
+The unrelated CA is intentionally rejected. Regenerating fixtures requires
+explicitly updating those fingerprints and re-running the certificate and
+local socket tests. No DER key bytes are embedded in the runtime binary;
+the explicit local-only library constructor remains separately configurable.

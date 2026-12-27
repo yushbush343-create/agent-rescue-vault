@@ -91,3 +91,44 @@ fn explicit_fixture_tls_demo_prints_counts_only_and_cleans_up() {
     assert!(!bad.status.success());
     assert!(!String::from_utf8_lossy(&bad.stderr).contains("private-synthetic-marker"));
 }
+
+#[test]
+fn tls_cli_rejects_non_fixture_der_before_runtime_setup_without_echo() {
+    // Valid synthetic but unrelated CA DER is intentionally not the exact
+    // approved demo fixture. No external endpoint or alternate trust path.
+    for (ca, cert, key) in [
+        (
+            "fixture-unrelated-ca.der",
+            "fixture-server.der",
+            "fixture-server-key.der",
+        ),
+        (
+            "fixture-ca.der",
+            "fixture-unrelated-ca.der",
+            "fixture-server-key.der",
+        ),
+        (
+            "fixture-ca.der",
+            "fixture-server.der",
+            "fixture-unrelated-ca.der",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rescue-relay"))
+            .arg("demo-tls")
+            .arg("--test-ca-der")
+            .arg(fixture(ca))
+            .arg("--test-cert-der")
+            .arg(fixture(cert))
+            .arg("--test-key-der")
+            .arg(fixture(key))
+            .env_remove("OPENAI_API_KEY")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "TLS mock CLI requires exact synthetic DER fixtures\n"
+        );
+    }
+}
