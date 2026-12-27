@@ -2,7 +2,7 @@
 //! public listen, provider connection, certificate discovery, or deployment.
 use crate::transport::{
     BoundedStream, HttpRelayRequest, HttpRelayResponse, HttpRoute, IO_DEADLINE,
-    RelayTransportError, RoutePolicy, ServeOutcome, accept_loopback, io_error, mock_response,
+    RelayTransportError, RoutePolicy, ServeOutcome, accept_loopback_until, io_error, mock_response,
     read_request, remaining,
 };
 use rescue_core::relay_mock_backend::MockRelayBackend;
@@ -13,7 +13,10 @@ use rustls::{
 use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -74,31 +77,55 @@ impl TlsLoopbackRelay {
         &self,
         backend: &MockRelayBackend,
     ) -> Result<ServeOutcome, RelayTransportError> {
-        self.serve_routed(RoutePolicy::RelayOnly { require_auth: true }, |request| {
-            mock_response(backend, request)
-        })
+        self.serve_routed(
+            RoutePolicy::RelayOnly { require_auth: true },
+            None,
+            |request| mock_response(backend, request),
+        )
     }
 
     /// Pairing route is TLS-only and the supplied handler stays crate-private.
     /// No HTTP operator enrollment or approval authority is exposed.
-    pub(crate) fn serve_operator_once(
+    pub(crate) fn serve_operator_once_until(
         &self,
         backend: &MockRelayBackend,
+        limit: Option<(Instant, Arc<AtomicBool>)>,
         pairing: impl FnOnce(HttpRelayRequest) -> (HttpRelayResponse, ServeOutcome),
     ) -> Result<ServeOutcome, RelayTransportError> {
-        self.serve_routed(RoutePolicy::OperatorTls, |request| match request.route() {
-            HttpRoute::Relay => mock_response(backend, request),
-            HttpRoute::Pair => pairing(request),
+        self.serve_routed(RoutePolicy::OperatorTls, limit, |request| {
+            match request.route() {
+                HttpRoute::Relay => mock_response(backend, request),
+                HttpRoute::Pair => pairing(request),
+            }
         })
     }
 
     fn serve_routed(
         &self,
         policy: RoutePolicy,
+        limit: Option<(Instant, Arc<AtomicBool>)>,
         handler: impl FnOnce(HttpRelayRequest) -> (HttpRelayResponse, ServeOutcome),
     ) -> Result<ServeOutcome, RelayTransportError> {
         let local = self.local_addr()?;
-        let Some(stream) = accept_loopback(&self.listener, local)? else {
+        let cap = |deadline: Instant| {
+            limit
+                .as_ref()
+                .map_or(deadline, |(end, _)| deadline.min(*end))
+        };
+        let cancelled = || {
+            limit
+                .as_ref()
+                .is_some_and(|(_, cancel)| cancel.load(Ordering::Acquire))
+        };
+        let Some(stream) = accept_loopback_until(
+            &self.listener,
+            local,
+            limit
+                .as_ref()
+                .map_or_else(|| Instant::now() + IO_DEADLINE, |(end, _)| *end),
+            cancelled,
+        )?
+        else {
             return Ok(ServeOutcome::Rejected);
         };
         let conn = ServerConnection::new(Arc::clone(&self.config))
@@ -107,7 +134,8 @@ impl TlsLoopbackRelay {
             conn,
             DeadlineSocket {
                 stream,
-                deadline: Instant::now() + IO_DEADLINE,
+                deadline: cap(Instant::now() + IO_DEADLINE),
+                limit: limit.clone(),
             },
         ));
         while tls.0.conn.is_handshaking() {
@@ -124,6 +152,13 @@ impl TlsLoopbackRelay {
             let _ = tls.close();
             return Ok(ServeOutcome::Rejected);
         };
+        if cancelled()
+            || limit
+                .as_ref()
+                .is_some_and(|(end, _)| Instant::now() >= *end)
+        {
+            return Err(RelayTransportError::Deadline);
+        }
         let (response, outcome) = handler(request);
         let result = response.write(&mut tls);
         let close_result = tls.close();
@@ -141,9 +176,20 @@ impl TlsLoopbackRelay {
 struct DeadlineSocket {
     stream: TcpStream,
     deadline: Instant,
+    limit: Option<(Instant, Arc<AtomicBool>)>,
 }
 impl DeadlineSocket {
     fn timeout(&self) -> io::Result<std::time::Duration> {
+        if self
+            .limit
+            .as_ref()
+            .is_some_and(|(_, cancel)| cancel.load(Ordering::Acquire))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "loopback cancelled",
+            ));
+        }
         remaining(self.deadline)
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "loopback deadline exceeded"))
     }
@@ -181,7 +227,12 @@ impl Write for TlsStream {
 impl BoundedStream for TlsStream {
     fn set_io_deadline(&mut self, deadline: Instant) -> Result<(), RelayTransportError> {
         remaining(deadline)?;
-        self.0.sock.deadline = deadline;
+        self.0.sock.deadline = self
+            .0
+            .sock
+            .limit
+            .as_ref()
+            .map_or(deadline, |(end, _)| deadline.min(*end));
         Ok(())
     }
 }

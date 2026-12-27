@@ -1244,6 +1244,7 @@ dependencies = [
 name = "rescue-relay"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "rescue-core",
  "rustls",
  "tempfile",

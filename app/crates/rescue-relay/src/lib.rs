@@ -55,3 +55,17 @@ mod operator_demo;
     any(target_os = "linux", target_os = "macos")
 ))]
 pub use operator_demo::{OperatorMockSummary, exercise_operator_tls_fixture};
+
+#[cfg(all(
+    feature = "provider-openai-host",
+    any(target_os = "linux", target_os = "macos")
+))]
+mod operator_run;
+#[cfg(all(
+    feature = "provider-openai-host",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub use operator_run::{
+    AuthorizedOperatorRun, OperatorRunCancellation, OperatorRunLimits, OperatorRunReview,
+    OperatorRunStop, OperatorRunSummary,
+};

@@ -391,8 +391,19 @@ pub(crate) fn accept_loopback(
     listener: &TcpListener,
     local: SocketAddr,
 ) -> Result<Option<TcpStream>, RelayTransportError> {
-    let deadline = Instant::now() + IO_DEADLINE;
+    accept_loopback_until(listener, local, Instant::now() + IO_DEADLINE, || false)
+}
+
+pub(crate) fn accept_loopback_until(
+    listener: &TcpListener,
+    local: SocketAddr,
+    deadline: Instant,
+    cancelled: impl Fn() -> bool,
+) -> Result<Option<TcpStream>, RelayTransportError> {
     let (stream, peer) = loop {
+        if cancelled() {
+            return Err(RelayTransportError::Deadline);
+        }
         remaining(deadline)?;
         match listener.accept() {
             Ok(pair) => break pair,

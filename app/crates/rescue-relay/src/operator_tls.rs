@@ -18,7 +18,12 @@ use rustls::{
     client::{WebPkiServerVerifier, danger::ServerCertVerifier},
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
 };
-use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    path::Path,
+    sync::{Arc, atomic::AtomicBool},
+    time::{Duration, Instant},
+};
 
 /// One request's result, with a separate consuming local revocation handle
 /// only on successful pairing response delivery. A socket write is not
@@ -132,10 +137,25 @@ impl OperatorTlsRelay {
             .map_err(|_| RelayTransportError::Transport)
     }
     pub fn serve_once(&self) -> Result<OperatorServeOutcome, RelayTransportError> {
+        self.serve_once_until(None)
+    }
+    pub(crate) fn serve_once_until(
+        &self,
+        limit: Option<(Instant, Arc<AtomicBool>)>,
+    ) -> Result<OperatorServeOutcome, RelayTransportError> {
         let mut revocation = None;
-        let result = self.tls.serve_operator_once(&self.backend, |request| {
-            self.pair_response(request, &mut revocation)
-        });
+        let result = self
+            .tls
+            .serve_operator_once_until(&self.backend, limit, |request| {
+                self.pair_response(request, &mut revocation)
+            });
+        self.finish_delivery(result, revocation)
+    }
+    fn finish_delivery(
+        &self,
+        result: Result<ServeOutcome, RelayTransportError>,
+        revocation: Option<PairingSessionRevocation>,
+    ) -> Result<OperatorServeOutcome, RelayTransportError> {
         match result {
             Ok(outcome) => Ok(OperatorServeOutcome {
                 outcome,
@@ -184,5 +204,122 @@ impl OperatorTlsRelay {
                 deny()
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod delivery_tests {
+    use super::*;
+    use rescue_core::{
+        relay_enrollment_journal::{EnrollmentAction, EnrollmentObservation},
+        relay_pairing_protocol::PairingCode,
+    };
+    use rustls::{ClientConfig, ClientConnection, StreamOwned, pki_types::PrivatePkcs8KeyDer};
+    use std::{
+        io::Write,
+        net::{Shutdown, TcpStream},
+        os::unix::fs::PermissionsExt,
+        sync::{atomic::Ordering, mpsc},
+        thread,
+    };
+    #[test]
+    fn actual_tls_aborted_delivery_revokes_after_mint() {
+        // Deterministically abort after actual TLS request has minted a session,
+        // before response write. Cancellation prevents any buffered reply.
+        let ca = include_bytes!("../tests/fixtures/tls/fixture-ca.der");
+        let cert = include_bytes!("../tests/fixtures/tls/fixture-server.der");
+        let key = include_bytes!("../tests/fixtures/tls/fixture-server-key.der");
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let server = OperatorTlsRelay::bind(
+            root.path(),
+            ca,
+            vec![CertificateDer::from(cert.to_vec())],
+            PrivatePkcs8KeyDer::from(key.to_vec()).into(),
+        )
+        .unwrap();
+        let (code, _) = server
+            .issue_pairing(
+                "fixture-project",
+                server.endpoint_digest(),
+                Duration::from_secs(30),
+            )
+            .unwrap()
+            .into_parts();
+        let transfer = code.into_transfer();
+        let request = PairingRequest::new(
+            "fixture-project",
+            "11111111111111111111111111111111",
+            server.endpoint_digest(),
+            PairingCode::from_transfer(transfer.as_str().to_owned()).unwrap(),
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        let addr = server.local_addr().unwrap();
+        let (minted_tx, minted_rx) = mpsc::sync_channel(0);
+        let (abort_tx, abort_rx) = mpsc::sync_channel(0);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        thread::scope(|scope| {
+            let server_ref = &server;
+            let cancel_ref = cancelled.clone();
+            let server_task = scope.spawn(move || {
+                let server = server_ref;
+                let mut revocation = None;
+                let result = server.tls.serve_operator_once_until(
+                    &server.backend,
+                    Some((Instant::now() + Duration::from_secs(5), cancel_ref.clone())),
+                    |request| {
+                        let response = server.pair_response(request, &mut revocation);
+                        assert!(revocation.is_some());
+                        minted_tx.send(()).unwrap();
+                        abort_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        response
+                    },
+                );
+                assert!(result.is_err());
+                assert!(server.finish_delivery(result, revocation).is_err());
+            });
+            let mut trust = RootCertStore::empty();
+            trust.add(CertificateDer::from(ca.to_vec())).unwrap();
+            let config = ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(trust)
+            .with_no_client_auth();
+            let conn =
+                ClientConnection::new(Arc::new(config), ServerName::try_from("127.0.0.1").unwrap())
+                    .unwrap();
+            let socket = TcpStream::connect(addr).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut peer = StreamOwned::new(conn, socket);
+            let head = format!(
+                "POST /v1/pair HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                request.len()
+            );
+            peer.write_all(head.as_bytes()).unwrap();
+            peer.write_all(&request).unwrap();
+            peer.flush().unwrap();
+            minted_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            cancelled.store(true, Ordering::Release);
+            let _ = peer.sock.shutdown(Shutdown::Both);
+            drop(peer);
+            abort_tx.send(()).unwrap();
+            server_task.join().unwrap();
+        });
+        let rows = server.enrollment_history().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.last().unwrap().action(), EnrollmentAction::Revoke);
+        assert_eq!(
+            rows.last().unwrap().observation(),
+            EnrollmentObservation::LocalActionObserved
+        );
     }
 }
