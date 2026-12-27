@@ -39,6 +39,7 @@ enum Screen {
     CheckoutConsent,
     CheckoutPending,
     CheckoutResult,
+    CheckoutHistory,
     AssociationAnchor,
     AssociationReview,
     AssociationSaved,
@@ -178,6 +179,8 @@ enum Command {
     PrepareCheckoutPublication,
     ConfirmCheckoutPublication,
     LeaveCheckoutPublication,
+    OpenCheckoutHistory,
+    CheckoutHistoryPage(usize),
     BeginPublicNote,
     CancelPublicNote,
     GitNotePage(usize),
@@ -1350,6 +1353,8 @@ struct Controller {
     checkout_work: Option<CheckoutWork>,
     checkout_expected: Option<CheckoutExpected>,
     checkout_outcome: Option<CheckoutOutcome>,
+    checkout_history: Option<Vec<rescue_core::git_checkout_journal::CheckoutAttempt>>,
+    checkout_history_page: usize,
     checkout_selection: Option<CheckoutSelectionDraft>,
     tree_report: Option<PublicTreeReport>,
     tree_notice: String,
@@ -1475,6 +1480,8 @@ impl Controller {
             checkout_work: None,
             checkout_expected: None,
             checkout_outcome: None,
+            checkout_history: None,
+            checkout_history_page: 0,
             checkout_selection: None,
             tree_report: None,
             tree_notice: String::new(),
@@ -1539,6 +1546,7 @@ impl Controller {
                     Command::Screen(Screen::Memory)
                 }
             }
+            Screen::CheckoutHistory => Command::Screen(Screen::SyncReadiness),
             Screen::HistoricalCheckoutReview => Command::CancelHistoricalCheckout,
             Screen::CheckoutConsent | Screen::CheckoutPending | Screen::CheckoutResult => {
                 Command::LeaveCheckoutPublication
@@ -1746,6 +1754,11 @@ impl Controller {
         if screen != Screen::CheckoutResult {
             self.checkout_outcome = None;
         }
+        if screen != Screen::CheckoutHistory {
+            self.checkout_history = None;
+            self.checkout_history_page = 0;
+        }
+
         if screen != Screen::VaultSourceReview {
             self.vault_review = None;
         }
@@ -4516,6 +4529,31 @@ impl Controller {
                 self.checkout_pending = Some(id);
                 self.choose_screen(Screen::CheckoutPending);
             }
+            Command::OpenCheckoutHistory => {
+                if !matches!(
+                    self.screen,
+                    Screen::SyncReadiness | Screen::CheckoutResult | Screen::CheckoutHistory
+                ) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "open checkout history from Sync readiness or publication result",
+                    ));
+                }
+                self.checkout_history =
+                    rescue_core::git_checkout_journal::read_private_checkout_attempts(&self.root)
+                        .ok();
+                self.checkout_history_page = 0;
+                self.choose_screen(Screen::CheckoutHistory);
+            }
+            Command::CheckoutHistoryPage(page) => {
+                if self.screen != Screen::CheckoutHistory {
+                    return Err(rescue_core::RescueError::Invalid("checkout history closed"));
+                }
+                self.checkout_history_page = page.min(
+                    self.checkout_history
+                        .as_ref()
+                        .map_or(0, |rows| rows.len().div_ceil(4).saturating_sub(1)),
+                );
+            }
             Command::LeaveCheckoutPublication => {
                 if !matches!(
                     self.screen,
@@ -5455,6 +5493,7 @@ impl Controller {
                         | Screen::CheckoutConsent
                         | Screen::CheckoutPending
                         | Screen::CheckoutResult
+                        | Screen::CheckoutHistory
                         | Screen::AssociationAnchor
                         | Screen::AssociationReview
                         | Screen::AssociationSaved
@@ -5669,6 +5708,7 @@ impl Controller {
             Screen::ReplacementDetails => self.replacement.as_ref().map_or(0, |r| r.fields.len()),
             Screen::ReplacementReview => self.replacement.as_ref().map_or(0, |r| r.page),
             Screen::AttemptJournal => self.attempt_page,
+            Screen::CheckoutHistory => self.checkout_history_page,
             Screen::AssociationAnchor => self
                 .association_review
                 .as_ref()
@@ -5732,6 +5772,7 @@ impl Controller {
             Screen::CheckoutConsent => "Confirm isolated checkout publication",
             Screen::CheckoutPending => "Private checkout publication pending",
             Screen::CheckoutResult => "Private checkout publication result",
+            Screen::CheckoutHistory => "Private checkout attempt history",
             Screen::AssociationAnchor => "Choose vault association anchor",
             Screen::AssociationReview => "Review vault association",
             Screen::AssociationSaved => "Vault association saved",
@@ -6642,10 +6683,47 @@ impl Controller {
                     Some(CheckoutOutcome::NotStarted) => {
                         p.text("Worker did not execute publication. Nothing dispatched.")
                     }
-                    _ => p.text("Publication status unknown; check local journal history when available. Do not retry automatically."),
+                    _ => p.text("Publication status unknown; check local checkout attempt history. Do not retry automatically."),
                 }
                 p.secondary("Historical private evidence only. Not a live Git worktree, remote update or sync.");
+                p.button(
+                    "Open private checkout attempt history",
+                    Command::OpenCheckoutHistory,
+                );
                 p.button("Back to Sync readiness", Command::LeaveCheckoutPublication);
+            }
+            Screen::CheckoutHistory => {
+                use rescue_core::git_checkout_journal::{
+                    CheckoutPublication as P, CheckoutReadbackStatus as R,
+                };
+                p.heading("Historical private checkout evidence");
+                p.secondary("Local journal snapshot, not a new verification or proof of a live folder. Another confirmed worker may still be running. No automatic retry or publication from this screen.");
+                match &self.checkout_history{
+                    Some(rows)=>{
+                        let uncertain=rows.iter().filter(|r|r.publication()==P::Uncertain).count();
+                        let observed=rows.iter().filter(|r|r.readback()==R::ExactSubsetObserved).count();
+                        p.heading(format!("{} recorded attempts",rows.len()));
+                        p.secondary(format!("{uncertain} uncertain publication · {observed} exact readback observed historically"));
+                        if rows.is_empty(){p.text("No recorded attempts in this private history. This is not proof of current filesystem state.");}
+                        let pages=rows.len().div_ceil(4).max(1);
+                        p.heading(format!("Checkout attempts page {} of {pages}",self.checkout_history_page+1));
+                        for row in rows.iter().rev().skip(self.checkout_history_page*4).take(4){
+                            p.heading(format!("Destination ID: {}",row.destination_id()));
+                            p.secondary(format!("{} notes · {} bytes",row.note_count(),row.byte_count()));
+                            p.secondary(format!("Reviewed plan digest: {}",row.digest()));
+                            p.text(match row.publication(){P::Uncertain=>"Publication uncertain",P::ReportedPublishedDurabilityUnknown=>"Publication reported; durability unknown",P::ReportedPublishedDurabilityConfirmed=>"Publication reported; durability confirmed"});
+                            p.secondary(match row.readback(){R::NotObserved=>"Readback not observed",R::ExactSubsetObserved=>"Exact subset independently observed (historical)",R::VerificationFailed=>"Readback verification failed"});
+                        }
+                        if self.checkout_history_page>0{p.button("Previous attempts",Command::CheckoutHistoryPage(self.checkout_history_page-1));}
+                        if self.checkout_history_page+1<pages{p.button("Next attempts",Command::CheckoutHistoryPage(self.checkout_history_page+1));}
+                    }
+                    None=>p.error("Checkout history unavailable or invalid. No counts or outcomes can be verified; existing files were not changed."),
+                }
+                p.button("Refresh historical journal", Command::OpenCheckoutHistory);
+                p.button(
+                    "Back to Sync readiness",
+                    Command::Screen(Screen::SyncReadiness),
+                );
             }
             Screen::AssociationAnchor | Screen::AssociationReview | Screen::AssociationSaved => {
                 p.heading("Vault association assertion");
@@ -7739,6 +7817,12 @@ impl Controller {
                     p.error("Private library inventory unavailable. Counts cannot be verified; existing copies were not reset.");
                 }
                 p.button("Refresh local evidence", Command::RefreshSyncReadiness);
+                p.row(
+                    "Private checkout attempt history",
+                    "Read historical count-only local publication and readback evidence",
+                    "Local",
+                    Command::OpenCheckoutHistory,
+                );
                 if self.ui.project.is_some() {
                     p.row(
                         "Local plan history",
@@ -9277,7 +9361,7 @@ mod jni_bridge {
                             return Err(error);
                         }
                         if checkout_was_pending.is_some()&&s.controller.checkout_pending.is_none(){env.call_method(&activity,jni_str!("discardPrivateCheckout"),jni_sig!("()V"),&[])?.v()?;}
-                        if checkout_launch&&let Some(id)=s.controller.checkout_pending{if let Err(error)=env.call_method(&activity,jni_str!("beginPrivateCheckout"),jni_sig!("(J)V"),&[JValue::Long(id)]).and_then(|v|v.v()){if let Ok(mut registry)=CHECKOUT_WORKER.lock(){registry.cancel(NoteWorkerToken{session,request:id});}s.controller.finish_checkout_publication(id,None);return Err(error);}}
+                        if checkout_launch&&let Some(id)=s.controller.checkout_pending&&let Err(error)=env.call_method(&activity,jni_str!("beginPrivateCheckout"),jni_sig!("(J)V"),&[JValue::Long(id)]).and_then(|v|v.v()){if let Ok(mut registry)=CHECKOUT_WORKER.lock(){registry.cancel(NoteWorkerToken{session,request:id});}s.controller.finish_checkout_publication(id,None);return Err(error);}
                         if note_was_pending.is_some() && s.controller.public_note_pending.is_none() {
                             env.call_method(&activity, jni_str!("discardPublicNoteFetch"), jni_sig!("()V"), &[])?.v()?;
                         }
@@ -10177,6 +10261,7 @@ mod jni_bridge {
                                 | Screen::Recovery
                                 | Screen::Memory
                                 | Screen::SyncReadiness
+                                | Screen::RemoteTreeResult
                                 | Screen::Notes
                         ))
                         && !s.controller.import_pending
@@ -11637,6 +11722,106 @@ mod tests {
     }
 
     #[test]
+    fn checkout_attempt_history_reopens_verified_uncertain_and_fails_closed_without_mutation() {
+        use rescue_core::{
+            checkout_private_root::{PRIVATE_CHECKOUT_DIRECTORY, PrivateCheckoutRoot},
+            git_checkout_journal::{
+                self, CheckoutJournal, CheckoutPublication as P, CheckoutReadbackStatus as R,
+            },
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::SyncReadiness), "");
+        c.execute(Command::Screen(Screen::CheckoutHistory), String::new());
+        assert!(!c.error.is_empty());
+        command(&mut c, Command::OpenCheckoutHistory, "");
+        assert!(c.checkout_history.as_ref().unwrap().is_empty());
+        assert!(!tmp.path().join(PRIVATE_CHECKOUT_DIRECTORY).exists());
+        assert!(
+            format!("{:?}", c.presentation().widgets)
+                .contains("No recorded attempts in this private history")
+        );
+        assert!(c.back());
+        assert!(c.checkout_history.is_none());
+        let root = PrivateCheckoutRoot::prepare(tmp.path()).unwrap();
+        let parent = root.verified_path().unwrap();
+        let journal = CheckoutJournal::new(&parent);
+        let (request, snapshot) = typed_tree_fixture();
+        let item = &snapshot.snapshot().markdown()[0];
+        let plan = || {
+            rescue_core::git_checkout_rehearsal::prepare_private_checkout(
+                &snapshot,
+                &request.reviewed_oid,
+                &git_checkout_journal::generate_destination_id().unwrap(),
+                &[rescue_core::git_checkout_rehearsal::CheckoutSelection {
+                    path: item.path(),
+                    blob_id: item.object_id(),
+                }],
+            )
+            .unwrap()
+        };
+        let p = plan();
+        let d = p.digest().to_owned();
+        let result = git_checkout_journal::execute_private_checkout(&root, p, &d).unwrap();
+        assert_eq!(result.readback(), R::ExactSubsetObserved);
+        for _ in 0..5 {
+            let p = plan();
+            let d = p.digest().to_owned();
+            let review = journal.prepare(p).unwrap();
+            drop(journal.begin(review, &d).unwrap());
+        }
+        // Controller/process restart; no in-memory worker outcomes.
+        let mut reopened = Controller::new(tmp.path(), true);
+        command(&mut reopened, Command::Screen(Screen::SyncReadiness), "");
+        command(&mut reopened, Command::OpenCheckoutHistory, "");
+        let rows = reopened.checkout_history.as_ref().unwrap();
+        assert_eq!(rows.len(), 6);
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.publication() == P::Uncertain)
+                .count(),
+            5
+        );
+        let first = format!("{:?}", reopened.presentation().widgets);
+        assert!(first.contains("6 recorded attempts") && first.contains("5 uncertain publication"));
+        assert!(!first.contains("fixture note") && !first.contains(parent.to_str().unwrap()));
+        command(&mut reopened, Command::CheckoutHistoryPage(usize::MAX), "");
+        assert_eq!(reopened.checkout_history_page, 1);
+        let second = format!("{:?}", reopened.presentation().widgets);
+        assert!(
+            second.contains(result.destination_id())
+                && second.contains(result.digest())
+                && second.contains("historical")
+        );
+        // Deleting synthetic published body does not retroactively turn historical
+        // readback into fresh evidence. Tampering journal fails closed.
+        std::fs::remove_file(parent.join(result.destination_id()).join("Note.md")).unwrap();
+        command(&mut reopened, Command::OpenCheckoutHistory, "");
+        assert_eq!(
+            reopened.checkout_history.as_ref().unwrap()[0].readback(),
+            R::ExactSubsetObserved
+        );
+        std::fs::write(parent.join(".checkout-attempts.json"), b"invalid fixture").unwrap();
+        command(&mut reopened, Command::OpenCheckoutHistory, "");
+        assert!(reopened.checkout_history.is_none());
+        assert!(
+            format!("{:?}", reopened.presentation().widgets).contains("unavailable or invalid")
+        );
+        assert_eq!(
+            std::fs::read(parent.join(".checkout-attempts.json")).unwrap(),
+            b"invalid fixture"
+        );
+        assert!(reopened.back());
+        reopened.execute(Command::CheckoutHistoryPage(1), String::new());
+        assert!(!reopened.error.is_empty());
+    }
+
+    #[test]
     fn isolated_checkout_publication_requires_consent_and_exact_worker_token() {
         use rescue_core::git_checkout_journal::{CheckoutPublication, CheckoutReadbackStatus};
         let tmp = tempfile::tempdir().unwrap();
@@ -11717,8 +11902,11 @@ mod tests {
         );
         assert!(c.memory_library().list().unwrap().is_empty());
         assert!(registry.claim(token).is_none());
-        command(&mut c, Command::LeaveCheckoutPublication, "");
+        command(&mut c, Command::OpenCheckoutHistory, "");
+        assert_eq!(c.screen, Screen::CheckoutHistory);
+        assert_eq!(c.checkout_history.as_ref().unwrap().len(), 1);
         assert!(c.checkout_outcome.is_none() && c.checkout_expected.is_none());
+        assert!(c.back());
         let (request, snapshot) = typed_tree_fixture();
         set_typed_tree(&mut c, request, snapshot);
         let pick = c.current_note_pick("Note.md").unwrap();
