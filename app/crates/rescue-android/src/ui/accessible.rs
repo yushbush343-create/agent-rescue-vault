@@ -1411,6 +1411,32 @@ fn provider_label_credential_like(value: &str) -> bool {
             .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|part| part.len() > 24)
 }
+// Display-only address classification; it never grants network authority.
+// The reviewed endpoint/client and operator enforce the actual TLS scope.
+#[cfg(feature = "relay-catalog-client")]
+fn relay_endpoint_reachability(address: std::net::SocketAddr) -> (&'static str, &'static str) {
+    use std::net::IpAddr;
+    match address.ip() {
+        IpAddr::V4(ip) if ip.is_loopback() => (
+            "Loopback stays on this device",
+            "A loopback address refers to this phone. It cannot reach a separate host. Review only; this does not prove a local listener exists.",
+        ),
+        IpAddr::V4(ip) if ip.is_private() => (
+            "Private IPv4 endpoint (RFC1918)",
+            "May be reachable only when the phone is on the same trusted private network and the operator authorizes the exact phone peer. Reachability is not guaranteed; this is not public service access.",
+        ),
+        _ => (
+            "Outside the private IPv4 acceptance path",
+            "This address is not an RFC1918 private IPv4 or IPv4 loopback endpoint. This screen cannot establish approved reachability; no public service is authorized.",
+        ),
+    }
+}
+#[cfg(feature = "relay-catalog-client")]
+fn describe_relay_endpoint_reachability(p: &mut Presentation, address: std::net::SocketAddr) {
+    let (title, detail) = relay_endpoint_reachability(address);
+    p.info(title, detail, "Not verified");
+}
+
 fn valid_provider_display_name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -10259,15 +10285,20 @@ impl Controller {
             }
             Screen::BackendRelayReadiness => {
                 p.heading("Backend relay · Not connected");
-                p.secondary("Read-only offline preview. No session, endpoint, credentials, requests, task context or provider authority exists in this app. This checklist is information, not a connection wizard.");
+                p.secondary("Read-only status. Opening readiness does not contact a backend, grant a session, or send task context. No provider execution is available.");
+                #[cfg(feature = "relay-pairing-client")]
+                p.secondary("This opt-in build can review independently supplied private enrollment metadata and a one-time code.");
+                #[cfg(not(feature = "relay-pairing-client"))]
+                p.secondary("Native pairing is disabled in this build; no backend enrollment or code entry is available.");
                 p.info("Software milestone","Host mock relay tested (not this device or live server). This is development evidence, not a result of opening this screen.","Host tests only");
-                p.heading("Next requirements before real use");
-                p.info("1 · Choose an approved backend","Deploy a user-controlled, separately authorized server with a verified TLS endpoint. No endpoint is provisioned here.","Not configured");
-                p.info("2 · Establish scoped authentication","Keep provider credentials on the authorized server. A scoped, expiring relay session is required; no token is entered or retained here.","Unavailable");
-                p.info("3 · Verify capabilities","A verified relay session must advertise exact allowed provider actions before any request.","No session");
+                p.heading("Private catalog pairing prerequisites");
+                p.info("1 · Choose an approved backend","Use a user-controlled, separately authorized private operator service with a verified TLS endpoint. No public service is provisioned here.","Not configured");
+                p.info("Private network reachability","Phone loopback cannot reach a separate host. A reviewed RFC1918 address may be reachable only on the same trusted private network with the operator authorizing the exact phone peer. Reachability is not guaranteed.","Not verified");
+                p.info("2 · Establish scoped authentication","A separately supplied endpoint fingerprint and one-time pairing code are required for a scoped, expiring relay session. Provider keys are never entered here.","Unavailable");
+                p.info("3 · Verify capabilities","Catalog only. Pairing does not establish any provider or paid execution authority.","No session");
                 p.info("4 · Confirm each paid execution","Explicit task, data, recipient, token budget and cost consent; no automatic context transfer or fallback.","Unavailable");
                 p.info("5 · Review returned evidence","Provider-reported usage and sealed receipts require actual authorized execution. Missing evidence is not zero.","Not observed");
-                p.info("6 · Independently verify live and device behavior","Authorized live-server and physical Android QA remain required, including disconnect, expiry, and usage evidence checks.","Not verified");
+                p.info("6 · Independently verify live and device behavior","Private operator-side and physical Android QA remain required, including exact peer reachability, disconnect and expiry checks. No live provider is available.","Not verified");
                 if let Some(r) = &self.relay_preview
                     && self.relay_preview_current(r)
                 {
@@ -10313,7 +10344,7 @@ impl Controller {
                 } else {
                     p.error("Local scope preview changed or unavailable; reopen readiness.");
                 }
-                p.heading("Separate relay scopes · all unavailable");
+                p.heading("Separate relay scopes · not granted here");
                 p.info("Catalog","Read-only capability discovery only. Local provider labels are not a server capability response.","Unavailable");
                 p.info("Paid execution","Requires independently verified relay permission and explicit reviewed request. No execution or spending is authorized.","Unavailable");
                 p.info("Usage receipts","Read-only historical provider-reported counters only after verified execution. No price, quota, balance or estimate is available.","Unavailable");
@@ -10350,7 +10381,7 @@ impl Controller {
             }
             Screen::RelayPairingReview => {
                 p.heading("Pairing review · Not connected");
-                p.secondary("Separate enrollment from provider execution. Pairing, when available, will only request a short-lived catalog session.");
+                p.secondary("Separate enrollment from provider execution. Pairing only requests a short-lived catalog session from the reviewed private operator, never a public provider.");
                 if let Some(review) = &self.relay_pairing_review
                     && self
                         .relay_preview
@@ -10384,6 +10415,7 @@ impl Controller {
                         let endpoint = r.endpoint();
                         p.heading("Step 4 of 4 · Review pairing request");
                         p.text(format!("Socket address: {}", endpoint.address()));
+                        describe_relay_endpoint_reachability(&mut p, endpoint.address());
                         p.text(format!(
                             "Expected TLS server name: {}",
                             safe_context_text(endpoint.server_name())
@@ -10409,7 +10441,7 @@ impl Controller {
                             Command::ConfirmRelayPairing(r.digest().to_owned()),
                         );
                     } else {
-                        p.info("Trusted operator enrollment", "No trusted enrollment metadata is available or current. A numeric socket, verified TLS SAN, exact CA fingerprint and project must be provisioned independently.", "Unavailable");
+                        p.info("Trusted operator enrollment", "No trusted enrollment metadata is available or current. Obtain the exact private operator invitation, independently verified endpoint fingerprint, and one-time code. Loopback is local to the phone; a separate host needs an authorized private peer.", "Unavailable");
                         if self.pairing_scope_current() {
                             p.button(
                                 "Choose public enrollment metadata",
@@ -10439,7 +10471,7 @@ impl Controller {
                 if self.pairing_scope_current()
                     && matches!(self.pairing_provision.as_ref(),Some(PairingProvisionState::Metadata{deadline,..}) if std::time::Instant::now() < *deadline)
                 {
-                    p.text("Choose the operator's nonsecret enrollment JSON file. Do not choose a code or token file.");
+                    p.text("Choose the private operator's nonsecret enrollment JSON file. Do not choose a code or token file.");
                     p.secondary("Only bounded metadata is read. No URI, filename, or content is persisted. No network request is sent.");
                 } else {
                     p.error(
@@ -10533,6 +10565,7 @@ impl Controller {
                 {
                     let endpoint = review.endpoint();
                     p.text(format!("Socket address: {}", endpoint.address()));
+                    describe_relay_endpoint_reachability(&mut p, endpoint.address());
                     p.text(format!(
                         "Expected TLS server name: {}",
                         safe_context_text(endpoint.server_name())
@@ -10604,6 +10637,7 @@ impl Controller {
                         let endpoint = provisioned.review.endpoint();
                         p.heading("Exact typed catalog request review");
                         p.text(format!("Socket address: {}", endpoint.address()));
+                        describe_relay_endpoint_reachability(&mut p, endpoint.address());
                         p.text(format!(
                             "TLS server name: {}",
                             safe_context_text(endpoint.server_name())
@@ -14811,6 +14845,49 @@ mod tests {
         .to_string()
     }
 
+    #[cfg(feature = "relay-catalog-client")]
+    #[test]
+    fn relay_reachability_labels_distinguish_loopback_rfc1918_and_other_addresses() {
+        for address in ["127.0.0.1:9443", "127.12.34.56:9443"] {
+            let (title, detail) = relay_endpoint_reachability(address.parse().unwrap());
+            assert!(
+                title.contains("Loopback")
+                    && detail.contains("this phone")
+                    && detail.contains("cannot reach a separate host")
+            );
+        }
+        for address in [
+            "10.0.0.1:9443",
+            "10.255.255.254:9443",
+            "172.16.0.1:9443",
+            "172.31.255.254:9443",
+            "192.168.0.1:9443",
+            "192.168.255.254:9443",
+        ] {
+            let (title, detail) = relay_endpoint_reachability(address.parse().unwrap());
+            assert!(
+                title.contains("RFC1918")
+                    && detail.contains("same trusted private network")
+                    && detail.contains("exact phone peer")
+                    && detail.contains("Reachability is not guaranteed")
+            );
+        }
+        for address in [
+            "172.15.0.1:9443",
+            "172.32.0.1:9443",
+            "100.64.0.1:9443",
+            "169.254.1.1:9443",
+            "192.0.2.1:9443",
+            "[::1]:9443",
+            "[fd00::1]:9443",
+        ] {
+            let (title, detail) = relay_endpoint_reachability(address.parse().unwrap());
+            assert!(
+                title.contains("Outside") && detail.contains("no public service is authorized")
+            );
+        }
+    }
+
     #[cfg(feature = "relay-pairing-client")]
     #[test]
     fn pairing_stage_identity_and_expiry_are_fail_closed() {
@@ -15597,10 +15674,10 @@ mod tests {
         command(&mut c, Command::OpenBackendRelayReadiness, "");
         command(&mut c, Command::OpenRelayPairingReview, "");
         let code_value = "f".repeat(32);
-        let make_review = |scope: &str, ttl| {
+        let make_review = |address: &str, scope: &str, ttl| {
             let endpoint = RelayEndpointReview::prepare(
-                "127.0.0.1:9443".parse().unwrap(),
-                "127.0.0.1",
+                address.parse().unwrap(),
+                address.split_once(':').unwrap().0,
                 include_bytes!("../../../rescue-relay/tests/fixtures/tls/fixture-ca.der"),
             )
             .unwrap();
@@ -15620,7 +15697,7 @@ mod tests {
             )
             .unwrap()
         };
-        let review = make_review(&project, Duration::from_secs(30));
+        let review = make_review("127.0.0.1:9443", &project, Duration::from_secs(30));
         let digest = review.digest().to_owned();
         let ca = review.endpoint().ca_digest().to_owned();
         c.relay_pairing_review.as_mut().unwrap().review = Some(review);
@@ -15633,6 +15710,8 @@ mod tests {
                 && rendered.contains(&project)
                 && rendered.contains("Review expires")
                 && rendered.contains("Authorize one pairing request")
+                && rendered.contains("Loopback stays on this device")
+                && rendered.contains("cannot reach a separate host")
         );
         assert!(
             !rendered.contains(&code_value) && !rendered.contains("No trusted enrollment metadata")
@@ -15646,14 +15725,38 @@ mod tests {
                     Command::CloseRelayPairingReview | Command::ConfirmRelayPairing(_)
                 )
         )));
-        c.relay_pairing_review.as_mut().unwrap().review =
-            Some(make_review("different-workspace", Duration::from_secs(30)));
+        // Pure typed private address fixture. No connection, network
+        // discovery or TLS handshake is started by displaying this review.
+        c.relay_pairing_review.as_mut().unwrap().review = Some(make_review(
+            "192.168.1.22:9443",
+            &project,
+            Duration::from_secs(30),
+        ));
+        let private = format!("{:?}", c.presentation().widgets);
+        assert!(
+            private.contains("192.168.1.22:9443")
+                && private.contains("RFC1918")
+                && private.contains("same trusted private network")
+                && private.contains("exact phone peer")
+                && private.contains("Reachability is not guaranteed")
+                && !private.contains("Loopback stays on this device")
+                && !private.contains(&code_value)
+        );
+        assert!(c.relay_pairing_observation.is_none());
+        c.relay_pairing_review.as_mut().unwrap().review = Some(make_review(
+            "127.0.0.1:9443",
+            "different-workspace",
+            Duration::from_secs(30),
+        ));
         let wrong_scope = format!("{:?}", c.presentation().widgets);
         assert!(
             wrong_scope.contains("No trusted enrollment metadata") && !wrong_scope.contains(&ca)
         );
-        c.relay_pairing_review.as_mut().unwrap().review =
-            Some(make_review(&project, Duration::from_nanos(1)));
+        c.relay_pairing_review.as_mut().unwrap().review = Some(make_review(
+            "127.0.0.1:9443",
+            &project,
+            Duration::from_nanos(1),
+        ));
         std::thread::sleep(Duration::from_millis(2));
         let expired = format!("{:?}", c.presentation().widgets);
         assert!(
@@ -15925,6 +16028,10 @@ mod tests {
                     .contains("Explicit task, data, recipient, token budget and cost consent")
                 && display.contains("physical Android QA remain required")
                 && display.contains("No price, quota, balance or estimate is available")
+                && display.contains("loopback cannot reach a separate host")
+                && display.contains("same trusted private network")
+                && display.contains("exact phone peer")
+                && display.contains("Reachability is not guaranteed")
         );
         assert!(widgets.iter().all(|w| matches!(
             w,
