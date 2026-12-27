@@ -1,10 +1,13 @@
 //! Host-only durable metadata for one-time relay attempts. A persisted
 //! Uncertain row is written before any possible dispatch, and never implies
-//! that a provider request was sent, accepted or charged. Only sealed local
-//! mock completion can finalize a row. The trusted private root and MAC
+//! that a provider request was sent, accepted or charged. Production mock
+//! finalization accepts only sealed local mock proof. Provider reservations
+//! persist keyed opaque tags; terminal provider proof is test-only until
+//! a transport can bind a unique actual dispatch, never a digest-only claim. The trusted private root and MAC
 //! cannot prevent a hostile same-UID actor rolling back/deleting both files.
 use crate::{
     RescueError, Result, open_regular,
+    provider_openai_host::OpenAiTextStatus,
     relay_mock_backend::RelayMockCompletion,
     relay_protocol::{RelayMockTextStatus, catalog_review_digest},
     relay_session::{ConsumedRelayGrant, RelayScope},
@@ -36,6 +39,8 @@ fn hex(value: &str, n: usize) -> bool {
 pub enum RelayAttemptOperation {
     Catalog,
     Text,
+    /// Separately sealed paid-provider intent; not a mock operation.
+    ProviderText,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,6 +48,12 @@ pub enum RelayAttemptState {
     Uncertain,
     /// The isolated deterministic mock ran; never a provider completion.
     MockCompleted,
+    /// Reserved provider dispatch; no claim that a request was sent.
+    ProviderUncertain,
+    /// Exact provider observation; not billing, usage or availability evidence.
+    ProviderObservedCompleted,
+    ProviderObservedIncomplete,
+    ProviderObservedRejected,
 }
 /// Bounded historical counts only: no per-request scope or usage metadata.
 /// Uncertain does not imply a request was sent; MockCompleted never denotes
@@ -51,6 +62,8 @@ pub enum RelayAttemptState {
 pub struct RelayAttemptSummary {
     uncertain: usize,
     mock_completed: usize,
+    provider_uncertain: usize,
+    provider_observed: usize,
 }
 impl RelayAttemptSummary {
     pub fn uncertain_count(&self) -> usize {
@@ -59,8 +72,14 @@ impl RelayAttemptSummary {
     pub fn mock_completed_count(&self) -> usize {
         self.mock_completed
     }
+    pub fn provider_uncertain_count(&self) -> usize {
+        self.provider_uncertain
+    }
+    pub fn provider_observed_count(&self) -> usize {
+        self.provider_observed
+    }
     pub fn total_count(&self) -> usize {
-        self.uncertain + self.mock_completed
+        self.uncertain + self.mock_completed + self.provider_uncertain + self.provider_observed
     }
     pub fn remaining_capacity(&self) -> usize {
         MAX_RELAY_ATTEMPTS - self.total_count()
@@ -84,9 +103,11 @@ impl RelayAttempt {
     pub fn sequence(&self) -> u64 {
         self.data.sequence
     }
+    /// Mock request ID; provider attempts expose only an opaque replay tag.
     pub fn request_id(&self) -> &str {
         &self.data.binding.request_id
     }
+    /// Mock review digest; provider attempts expose only a combined binding tag.
     pub fn review_digest(&self) -> &str {
         &self.data.binding.review_digest
     }
@@ -114,6 +135,27 @@ impl AttemptBinding {
         }
         Ok(())
     }
+    fn replay_tag(&self, key: &[u8; 32]) -> String {
+        if self.operation == RelayAttemptOperation::ProviderText {
+            self.request_id.clone()
+        } else {
+            provider_request_tag(&self.request_id, key)
+        }
+    }
+    fn from_provider(relay: Self, provider_digest: &str, key: &[u8; 32]) -> Result<Self> {
+        if relay.operation != RelayAttemptOperation::Text || !hex(provider_digest, 64) {
+            return Err(invalid());
+        }
+        let mut hash = blake3::Hasher::new_keyed(key);
+        hash.update(b"agent-rescue/relay-provider-binding/v1\0");
+        hash.update(relay.review_digest.as_bytes());
+        hash.update(provider_digest.as_bytes());
+        Ok(Self {
+            request_id: provider_request_tag(&relay.request_id, key),
+            review_digest: hash.finalize().to_hex().to_string(),
+            operation: RelayAttemptOperation::ProviderText,
+        })
+    }
     fn from_grant(grant: &ConsumedRelayGrant) -> Result<Self> {
         let (operation, review_digest) = match grant.scope() {
             RelayScope::CatalogRead => {
@@ -140,6 +182,12 @@ impl AttemptBinding {
         Ok(binding)
     }
 }
+fn provider_request_tag(id: &str, key: &[u8; 32]) -> String {
+    let mut hash = blake3::Hasher::new_keyed(key);
+    hash.update(b"agent-rescue/relay-provider-replay/v1\0");
+    hash.update(id.as_bytes());
+    hash.finalize().to_hex()[..32].to_owned()
+}
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AttemptData {
@@ -152,7 +200,19 @@ impl AttemptData {
         if self.sequence == 0 {
             return Err(invalid());
         }
-        self.binding.validate()
+        self.binding.validate()?;
+        let provider = self.binding.operation == RelayAttemptOperation::ProviderText;
+        let provider_state = matches!(
+            self.state,
+            RelayAttemptState::ProviderUncertain
+                | RelayAttemptState::ProviderObservedCompleted
+                | RelayAttemptState::ProviderObservedIncomplete
+                | RelayAttemptState::ProviderObservedRejected
+        );
+        if provider != provider_state {
+            return Err(invalid());
+        }
+        Ok(())
     }
 }
 #[derive(Serialize, Deserialize)]
@@ -162,6 +222,7 @@ struct Envelope {
     attempts: Vec<AttemptData>,
     mac: String,
 }
+#[derive(Clone)]
 struct RootIdentity {
     path: PathBuf,
     dev: u64,
@@ -332,7 +393,7 @@ fn load(identity: &RootIdentity) -> Result<(Option<[u8; 32]>, Vec<AttemptData>)>
             let mut ids = std::collections::HashSet::new();
             for (i, r) in e.attempts.iter().enumerate() {
                 r.validate()?;
-                if r.sequence != i as u64 + 1 || !ids.insert(&r.binding.request_id) {
+                if r.sequence != i as u64 + 1 || !ids.insert(r.binding.replay_tag(&key)) {
                     return Err(invalid());
                 }
             }
@@ -363,10 +424,30 @@ pub struct RelayDispatchAuthorization {
     grant: ConsumedRelayGrant,
     identity: RootIdentity,
     attempt: RelayAttempt,
+    provider_digest: Option<String>,
 }
 impl RelayDispatchAuthorization {
     pub fn attempt(&self) -> &RelayAttempt {
         &self.attempt
+    }
+}
+/// Future transport must issue this sealed, exact dispatch-bound proof at
+/// the execution boundary. A digest-only provider outcome cannot identify
+/// a unique invocation. No production constructor exists in this wave.
+#[allow(dead_code)]
+pub(crate) struct ProviderVerifiedOutcome {
+    identity: RootIdentity,
+    attempt: AttemptData,
+    status: OpenAiTextStatus,
+}
+#[cfg(test)]
+impl ProviderVerifiedOutcome {
+    fn fixture(auth: &RelayDispatchAuthorization, status: OpenAiTextStatus) -> Self {
+        Self {
+            identity: auth.identity.clone(),
+            attempt: auth.attempt.data.clone(),
+            status,
+        }
     }
 }
 /// Existing owner-only Unix root. Listing never initializes lock, key or
@@ -423,11 +504,17 @@ impl RelayAttemptJournal {
         let mut counts = RelayAttemptSummary {
             uncertain: 0,
             mock_completed: 0,
+            provider_uncertain: 0,
+            provider_observed: 0,
         };
         for attempt in self.list()? {
             match attempt.state() {
                 RelayAttemptState::Uncertain => counts.uncertain += 1,
                 RelayAttemptState::MockCompleted => counts.mock_completed += 1,
+                RelayAttemptState::ProviderUncertain => counts.provider_uncertain += 1,
+                RelayAttemptState::ProviderObservedCompleted
+                | RelayAttemptState::ProviderObservedIncomplete
+                | RelayAttemptState::ProviderObservedRejected => counts.provider_observed += 1,
             }
         }
         Ok(counts)
@@ -442,6 +529,26 @@ impl RelayAttemptJournal {
             grant,
             identity,
             attempt,
+            provider_digest: None,
+        })
+    }
+    /// Consumes a separately confirmed exact provider review and relay grant.
+    /// Only opaque domain-separated binding tags are persisted.
+    pub(crate) fn reserve_provider(
+        &self,
+        grant: ConsumedRelayGrant,
+        provider_digest: &str,
+    ) -> Result<RelayDispatchAuthorization> {
+        let binding = AttemptBinding::from_grant(&grant)?;
+        if binding.operation != RelayAttemptOperation::Text || !hex(provider_digest, 64) {
+            return Err(invalid());
+        }
+        let (identity, attempt) = self.reserve_binding_mode(binding, Some(provider_digest))?;
+        Ok(RelayDispatchAuthorization {
+            grant,
+            identity,
+            attempt,
+            provider_digest: Some(provider_digest.to_owned()),
         })
     }
     /// Recheck exact write-ahead Uncertain state before local mock work.
@@ -471,7 +578,8 @@ impl RelayAttemptJournal {
         proof: &RelayMockCompletion,
     ) -> Result<RelayAttempt> {
         let expected = &authorization.attempt.data;
-        if proof.request_id() != expected.binding.request_id
+        if authorization.provider_digest.is_some()
+            || proof.request_id() != expected.binding.request_id
             || proof.review_digest() != expected.binding.review_digest
             || proof.operation() != expected.binding.operation
             || proof.status() != RelayMockTextStatus::MockCompleted
@@ -493,17 +601,57 @@ impl RelayAttemptJournal {
         self.save(identity, &lock, &key.ok_or_else(invalid)?, attempts)?;
         Ok(RelayAttempt { data: updated })
     }
+    /// Metadata-only transition requiring a sealed proof tied to the exact
+    /// root and reserved attempt. Unknown transport outcomes remain uncertain.
+    /// Deliberately unavailable to a production caller until a transport
+    /// boundary can issue the proof without accepting caller-provided claims.
+    #[allow(dead_code)]
+    pub(crate) fn finish_provider(
+        &self,
+        authorization: RelayDispatchAuthorization,
+        proof: ProviderVerifiedOutcome,
+    ) -> Result<RelayAttempt> {
+        let expected = &authorization.attempt.data;
+        if authorization.provider_digest.is_none()
+            || proof.identity != authorization.identity
+            || &proof.attempt != expected
+            || expected.state != RelayAttemptState::ProviderUncertain
+        {
+            return Err(invalid());
+        }
+        let state = match proof.status {
+            OpenAiTextStatus::Completed => RelayAttemptState::ProviderObservedCompleted,
+            OpenAiTextStatus::Incomplete => RelayAttemptState::ProviderObservedIncomplete,
+            OpenAiTextStatus::Rejected => RelayAttemptState::ProviderObservedRejected,
+            OpenAiTextStatus::Unknown => return Err(invalid()),
+        };
+        let lock = self.lock_authorized(&authorization, true)?;
+        let identity = &authorization.identity;
+        let (key, mut attempts) = load(identity)?;
+        let record = attempts
+            .iter_mut()
+            .find(|r| r.sequence == expected.sequence)
+            .ok_or_else(invalid)?;
+        if record != expected {
+            return Err(invalid());
+        }
+        record.state = state;
+        let updated = record.clone();
+        self.save(identity, &lock, &key.ok_or_else(invalid)?, attempts)?;
+        Ok(RelayAttempt { data: updated })
+    }
     fn lock_authorized(
         &self,
         authorization: &RelayDispatchAuthorization,
         write: bool,
     ) -> Result<File> {
         let identity = &authorization.identity;
-        if self.current_identity()? != *identity
-            || authorization.attempt.data.state != RelayAttemptState::Uncertain
-            || AttemptBinding::from_grant(&authorization.grant)?
-                != authorization.attempt.data.binding
-        {
+        let state = if authorization.provider_digest.is_some() {
+            RelayAttemptState::ProviderUncertain
+        } else {
+            RelayAttemptState::Uncertain
+        };
+        if self.current_identity()? != *identity || authorization.attempt.data.state != state {
             return Err(invalid());
         }
         // A previously reserved request must not recreate a deleted lock or
@@ -518,9 +666,27 @@ impl RelayAttemptJournal {
         if self.current_identity()? != *identity {
             return Err(invalid());
         }
+        let raw = AttemptBinding::from_grant(&authorization.grant)?;
+        let binding = match authorization.provider_digest.as_deref() {
+            Some(digest) => {
+                let key = load(identity)?.0.ok_or_else(invalid)?;
+                AttemptBinding::from_provider(raw, digest, &key)?
+            }
+            None => raw,
+        };
+        if binding != authorization.attempt.data.binding {
+            return Err(invalid());
+        }
         Ok(lock)
     }
     fn reserve_binding(&self, binding: AttemptBinding) -> Result<(RootIdentity, RelayAttempt)> {
+        self.reserve_binding_mode(binding, None)
+    }
+    fn reserve_binding_mode(
+        &self,
+        binding: AttemptBinding,
+        provider_digest: Option<&str>,
+    ) -> Result<(RootIdentity, RelayAttempt)> {
         binding.validate()?;
         let identity = self.current_identity()?;
         let lock = lock(&identity.path, true)?.ok_or_else(invalid)?;
@@ -528,23 +694,34 @@ impl RelayAttemptJournal {
             return Err(invalid());
         }
         let (key, mut attempts) = load(&identity)?;
-        if attempts.len() >= MAX_RELAY_ATTEMPTS
-            || attempts
-                .iter()
-                .any(|a| a.binding.request_id == binding.request_id)
-        {
+        if attempts.len() >= MAX_RELAY_ATTEMPTS {
             return Err(invalid());
         }
-        let data = AttemptData {
-            sequence: attempts.len() as u64 + 1,
-            binding,
-            state: RelayAttemptState::Uncertain,
-        };
-        attempts.push(data.clone());
         let key = match key {
             Some(k) => k,
             None => new_key(&identity.path)?,
         };
+        let binding = match provider_digest {
+            Some(digest) => AttemptBinding::from_provider(binding, digest, &key)?,
+            None => binding,
+        };
+        if attempts
+            .iter()
+            .any(|a| a.binding.replay_tag(&key) == binding.replay_tag(&key))
+        {
+            return Err(invalid());
+        }
+        let state = if binding.operation == RelayAttemptOperation::ProviderText {
+            RelayAttemptState::ProviderUncertain
+        } else {
+            RelayAttemptState::Uncertain
+        };
+        let data = AttemptData {
+            sequence: attempts.len() as u64 + 1,
+            binding,
+            state,
+        };
+        attempts.push(data.clone());
         self.save(&identity, &lock, &key, attempts)?;
         Ok((identity, RelayAttempt { data }))
     }
@@ -1077,5 +1254,185 @@ mod grant_tests {
         fs::write(dir.path().join(KEY), [0u8; 32]).unwrap();
         assert!(store.list().is_err());
         assert!(!dir.path().join(LOCK).exists());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod provider_tests {
+    use super::*;
+    use crate::relay_session::RelaySessionRegistry;
+    use std::time::Duration;
+    fn private_temp() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+    fn grant(id: &str) -> ConsumedRelayGrant {
+        let registry = RelaySessionRegistry::new().unwrap();
+        let bearer = registry
+            .issue(
+                "private-project-label",
+                RelayScope::TextApproval,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let digest = "a".repeat(64);
+        registry
+            .approve_text(&bearer, "private-project-label", id, &digest)
+            .unwrap();
+        registry
+            .consume_text(&bearer, "private-project-label", id, &digest)
+            .unwrap()
+    }
+    #[test]
+    fn provider_crash_restart_cross_mode_replay_and_private_binding() {
+        let dir = private_temp();
+        let journal = RelayAttemptJournal::new(dir.path());
+        let id = "1".repeat(32);
+        let digest = "b".repeat(64);
+        let auth = journal.reserve_provider(grant(&id), &digest).unwrap();
+        journal.check_reserved(&auth).unwrap();
+        assert_eq!(auth.attempt().state(), RelayAttemptState::ProviderUncertain);
+        let stored = fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        assert!(
+            !stored.contains(&id)
+                && !stored.contains(&digest)
+                && !stored.contains(&"a".repeat(64))
+                && !stored.contains("private-project-label")
+        );
+        drop(auth);
+        let reopened = RelayAttemptJournal::new(dir.path());
+        assert_eq!(reopened.summary().unwrap().provider_uncertain_count(), 1);
+        assert_eq!(reopened.summary().unwrap().total_count(), 1);
+        assert!(reopened.reserve_provider(grant(&id), &digest).is_err());
+        assert!(reopened.reserve(grant(&id)).is_err());
+        let id2 = "2".repeat(32);
+        drop(reopened.reserve(grant(&id2)).unwrap());
+        assert!(reopened.reserve_provider(grant(&id2), &digest).is_err());
+    }
+    #[test]
+    fn provider_fixture_terminal_proof_is_exact_and_metadata_only() {
+        let dir = private_temp();
+        let journal = RelayAttemptJournal::new(dir.path());
+        let digest = "b".repeat(64);
+        for (number, status, state) in [
+            (
+                1,
+                OpenAiTextStatus::Completed,
+                RelayAttemptState::ProviderObservedCompleted,
+            ),
+            (
+                2,
+                OpenAiTextStatus::Incomplete,
+                RelayAttemptState::ProviderObservedIncomplete,
+            ),
+            (
+                3,
+                OpenAiTextStatus::Rejected,
+                RelayAttemptState::ProviderObservedRejected,
+            ),
+        ] {
+            let id = format!("{number:032x}");
+            let auth = journal.reserve_provider(grant(&id), &digest).unwrap();
+            let proof = ProviderVerifiedOutcome::fixture(&auth, status);
+            let result = journal.finish_provider(auth, proof).unwrap();
+            assert_eq!(result.state(), state);
+            assert!(journal.reserve_provider(grant(&id), &digest).is_err());
+        }
+        let summary = RelayAttemptJournal::new(dir.path()).summary().unwrap();
+        assert_eq!(summary.provider_observed_count(), 3);
+        assert_eq!(summary.mock_completed_count(), 0);
+        let stored = fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        assert!(
+            !stored.contains("usage") && !stored.contains("model") && !stored.contains("prompt")
+        );
+    }
+    #[test]
+    fn keyed_provider_binding_detects_wrong_review_and_rejects_mock_proof() {
+        use crate::relay_mock_backend::fixture_mock_completion;
+        let dir = private_temp();
+        let other = private_temp();
+        let journal = RelayAttemptJournal::new(dir.path());
+        let other_journal = RelayAttemptJournal::new(other.path());
+        let id = "1".repeat(32);
+        let digest = "b".repeat(64);
+        let mut a = journal.reserve_provider(grant(&id), &digest).unwrap();
+        let b = other_journal.reserve_provider(grant(&id), &digest).unwrap();
+        assert_ne!(a.attempt().request_id(), b.attempt().request_id());
+        assert_ne!(a.attempt().review_digest(), b.attempt().review_digest());
+        a.provider_digest = Some("c".repeat(64));
+        assert!(journal.check_reserved(&a).is_err());
+        a.provider_digest = Some(digest.clone());
+        journal.check_reserved(&a).unwrap();
+        let cross = ProviderVerifiedOutcome::fixture(&b, OpenAiTextStatus::Completed);
+        assert!(journal.finish_provider(a, cross).is_err());
+        let mock = fixture_mock_completion(
+            b.attempt().request_id(),
+            b.attempt().review_digest(),
+            RelayAttemptOperation::ProviderText,
+        );
+        assert!(other_journal.finish_mock(b, &mock).is_err());
+        assert_eq!(journal.summary().unwrap().provider_uncertain_count(), 1);
+        assert_eq!(
+            other_journal.summary().unwrap().provider_uncertain_count(),
+            1
+        );
+    }
+    #[test]
+    fn invalid_provider_scope_and_malformed_digest_do_not_initialize() {
+        let dir = private_temp();
+        let journal = RelayAttemptJournal::new(dir.path());
+        let registry = RelaySessionRegistry::new().unwrap();
+        let bearer = registry
+            .issue(
+                "private-project-label",
+                RelayScope::CatalogRead,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let catalog = registry
+            .consume_catalog(&bearer, "private-project-label", &"1".repeat(32))
+            .unwrap();
+        assert!(journal.reserve_provider(catalog, &"b".repeat(64)).is_err());
+        assert!(
+            journal
+                .reserve_provider(grant(&"2".repeat(32)), "not-a-digest")
+                .is_err()
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn provider_unknown_wrong_root_wrong_attempt_and_corruption_never_complete() {
+        let dir = private_temp();
+        let other = private_temp();
+        let journal = RelayAttemptJournal::new(dir.path());
+        let digest = "b".repeat(64);
+        let id1 = "1".repeat(32);
+        let id2 = "2".repeat(32);
+        let a = journal.reserve_provider(grant(&id1), &digest).unwrap();
+        let b = journal.reserve_provider(grant(&id2), &digest).unwrap();
+        let proof = ProviderVerifiedOutcome::fixture(&a, OpenAiTextStatus::Completed);
+        assert!(journal.finish_provider(b, proof).is_err());
+        let proof = ProviderVerifiedOutcome::fixture(&a, OpenAiTextStatus::Completed);
+        assert!(
+            RelayAttemptJournal::new(other.path())
+                .finish_provider(a, proof)
+                .is_err()
+        );
+        let c = journal
+            .reserve_provider(grant(&"3".repeat(32)), &digest)
+            .unwrap();
+        let unknown = ProviderVerifiedOutcome::fixture(&c, OpenAiTextStatus::Unknown);
+        assert!(journal.finish_provider(c, unknown).is_err());
+        assert_eq!(journal.summary().unwrap().provider_uncertain_count(), 3);
+        let d = journal
+            .reserve_provider(grant(&"4".repeat(32)), &digest)
+            .unwrap();
+        let proof = ProviderVerifiedOutcome::fixture(&d, OpenAiTextStatus::Completed);
+        fs::write(dir.path().join(FILE_NAME), b"corrupt").unwrap();
+        assert!(journal.finish_provider(d, proof).is_err());
+        assert!(journal.list().is_err());
     }
 }
