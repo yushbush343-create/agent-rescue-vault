@@ -57,7 +57,7 @@ fn read_der(path: &Path) -> Result<Vec<u8>, &'static str> {
     }
     Ok(bytes)
 }
-pub fn run(ca: &Path, cert: &Path, key: &Path) -> Result<(), &'static str> {
+pub fn run(ca: &Path, cert: &Path, key: &Path, pairing: bool) -> Result<(), &'static str> {
     let ca = read_der(ca)?;
     require_fixture(&ca, &CA_SHA256)?;
     let cert = read_der(cert)?;
@@ -70,6 +70,23 @@ pub fn run(ca: &Path, cert: &Path, key: &Path) -> Result<(), &'static str> {
     let root = tempfile::tempdir().map_err(|_| "TLS mock temporary fixture unavailable")?;
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))
         .map_err(|_| "TLS mock private fixture unavailable")?;
+    if pairing {
+        let result = rescue_relay::exercise_operator_tls_fixture(root.path(), &ca, cert, key);
+        root.close()
+            .map_err(|_| "TLS mock fixture cleanup failed")?;
+        let summary = result?;
+        println!("Reviewed HTTPS numeric-loopback synthetic pairing demo");
+        println!("Pairing responses: {}", summary.pairing_responses);
+        println!("Mock catalog responses: {}", summary.catalog_responses);
+        println!("Rejected requests: {}", summary.denied_requests);
+        println!(
+            "Observed local enrollment actions: {}",
+            summary.observed_enrollment_actions
+        );
+        println!("Temporary fixture removed");
+        println!("No live provider request, actual usage, or production connection.");
+        return Ok(());
+    }
     let result = rescue_relay::exercise_tls_mock_fixture(root.path(), &ca, cert, key);
     root.close()
         .map_err(|_| "TLS mock fixture cleanup failed")?;

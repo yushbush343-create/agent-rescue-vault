@@ -70,3 +70,60 @@ fn enabled_demo_executes_only_mock_and_removes_private_fixture() {
     }
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
+
+#[test]
+#[cfg(all(
+    feature = "provider-openai-host",
+    any(target_os = "linux", target_os = "macos")
+))]
+fn pairing_cli_prints_counts_only_and_requires_exact_synthetic_certificates() {
+    use std::path::Path;
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls");
+    let work = tempfile::tempdir().unwrap();
+    let run = |ca: &str| {
+        Command::new(env!("CARGO_BIN_EXE_rescue-relay"))
+            .current_dir(work.path())
+            .env("TMPDIR", work.path())
+            .env("OPENAI_API_KEY", "synthetic-invalid-secret-fixture")
+            .arg("demo-pairing-tls")
+            .arg("--test-ca-der")
+            .arg(fixtures.join(ca))
+            .arg("--test-cert-der")
+            .arg(fixtures.join("fixture-server.der"))
+            .arg("--test-key-der")
+            .arg(fixtures.join("fixture-server-key.der"))
+            .output()
+            .unwrap()
+    };
+    let accepted = run("fixture-ca.der");
+    assert!(accepted.status.success());
+    assert!(accepted.stderr.is_empty());
+    let stdout = String::from_utf8(accepted.stdout).unwrap();
+    for expected in [
+        "Pairing responses: 2",
+        "Mock catalog responses: 1",
+        "Rejected requests: 2",
+        "Observed local enrollment actions: 6",
+        "No live provider",
+    ] {
+        assert!(stdout.contains(expected));
+    }
+    for forbidden in [
+        "Bearer ",
+        "fixture-project",
+        "127.0.0.1:",
+        "synthetic-invalid-secret-fixture",
+        work.path().to_str().unwrap(),
+    ] {
+        assert!(!stdout.contains(forbidden));
+    }
+    let rejected = run("fixture-unrelated-ca.der");
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    assert!(
+        String::from_utf8(rejected.stderr)
+            .unwrap()
+            .contains("requires exact synthetic DER")
+    );
+    assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
+}

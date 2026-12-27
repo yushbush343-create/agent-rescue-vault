@@ -80,8 +80,7 @@ impl TlsLoopbackRelay {
     }
 
     /// Pairing route is TLS-only and the supplied handler stays crate-private.
-    /// In W1 the operator fixture always rejects pairing until a sealed
-    /// registry is integrated; no public bearer mint/approval route exists.
+    /// No HTTP operator enrollment or approval authority is exposed.
     pub(crate) fn serve_operator_once(
         &self,
         backend: &MockRelayBackend,
@@ -122,13 +121,16 @@ impl TlsLoopbackRelay {
         }
         let Some(request) = read_request(&mut tls, local, policy) else {
             let _ = HttpRelayResponse::bad_request().write(&mut tls);
-            tls.close();
+            let _ = tls.close();
             return Ok(ServeOutcome::Rejected);
         };
         let (response, outcome) = handler(request);
         let result = response.write(&mut tls);
-        tls.close();
+        let close_result = tls.close();
         result?;
+        if matches!(policy, RoutePolicy::OperatorTls) {
+            close_result?;
+        }
         Ok(outcome)
     }
 }
@@ -184,9 +186,10 @@ impl BoundedStream for TlsStream {
     }
 }
 impl TlsStream {
-    fn close(&mut self) {
+    fn close(&mut self) -> Result<(), RelayTransportError> {
         self.0.conn.send_close_notify();
-        let _ = self.0.flush();
+        let flushed = self.0.flush().map_err(io_error);
         let _ = self.0.sock.stream.shutdown(Shutdown::Both);
+        flushed
     }
 }

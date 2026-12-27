@@ -430,11 +430,12 @@ fn actual_tls_peer_close_and_pipelining_do_not_duplicate_dispatch() {
 }
 
 #[test]
-fn pairing_route_is_operator_tls_only_denied_until_registry_and_never_echoes_body() {
+fn pairing_route_is_operator_tls_only_and_invalid_wire_never_echoes_body() {
     use rescue_relay::{LoopbackRelay, OperatorTlsRelay};
     let dir = private_root();
     let operator = OperatorTlsRelay::bind(
         dir.path(),
+        CA,
         vec![CertificateDer::from(SERVER.to_vec())],
         key(),
     )
@@ -448,8 +449,7 @@ fn pairing_route_is_operator_tls_only_denied_until_registry_and_never_echoes_bod
         body.len()
     );
     let bad_auth=wire.replace("Connection: close\r\n","Authorization: Bearer 1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef\r\n");
-    // Exact pair route is statically denied (not dispatched) until the
-    // one-time registry is wired. Framing/auth/path violations reject earlier.
+    // Invalid pairing JSON is denied without dispatch; framing/auth/path violations reject earlier.
     for (message, expected) in [
         (wire.clone(), b"HTTP/1.1 403 Forbidden\r\n".as_slice()),
         (bad_auth, b"HTTP/1.1 400 Bad Request\r\n".as_slice()),
@@ -490,7 +490,7 @@ fn pairing_route_is_operator_tls_only_denied_until_registry_and_never_echoes_bod
                     .windows(marker.len())
                     .any(|w| w == marker.as_bytes())
             );
-            assert_eq!(server.join().unwrap(), ServeOutcome::Rejected);
+            assert_eq!(server.join().unwrap().outcome(), ServeOutcome::Rejected);
         });
     }
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
@@ -525,4 +525,84 @@ fn pairing_route_is_operator_tls_only_denied_until_registry_and_never_echoes_bod
         assert!(response.starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
         assert_eq!(server.join().unwrap(), ServeOutcome::Rejected);
     });
+}
+
+#[test]
+fn real_operator_pairing_catalog_replay_and_revoke() {
+    let dir = private_root();
+    let summary = rescue_relay::exercise_operator_tls_fixture(
+        dir.path(),
+        CA,
+        CertificateDer::from(SERVER.to_vec()),
+        key(),
+    )
+    .unwrap();
+    assert_eq!(summary.pairing_responses, 2);
+    assert_eq!(summary.catalog_responses, 1);
+    assert_eq!(summary.denied_requests, 2);
+    assert_eq!(summary.observed_enrollment_actions, 6);
+    // No secret authority can be recovered from reopened durable metadata.
+    let journal =
+        rescue_core::relay_enrollment_journal::RelayEnrollmentJournal::open(dir.path()).unwrap();
+    assert_eq!(journal.list().unwrap().len(), 6);
+}
+#[test]
+fn operator_rejects_ca_not_signing_numeric_loopback_leaf() {
+    let dir = private_root();
+    assert!(
+        rescue_relay::OperatorTlsRelay::bind(
+            dir.path(),
+            WRONG_CA,
+            vec![CertificateDer::from(SERVER.to_vec())],
+            key()
+        )
+        .is_err()
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn syntactically_valid_unknown_pair_codes_never_create_durable_history() {
+    use rescue_core::relay_pairing_protocol::{PairingCode, PairingRequest};
+    let root = private_root();
+    let operator = rescue_relay::OperatorTlsRelay::bind(
+        root.path(),
+        CA,
+        vec![CertificateDer::from(SERVER.to_vec())],
+        key(),
+    )
+    .unwrap();
+    let addr = operator.local_addr().unwrap();
+    for i in 1..=17 {
+        let code = "0123456789abcdef0123456789abcdef";
+        let body = PairingRequest::new(
+            PROJECT,
+            &format!("{i:032x}"),
+            operator.endpoint_digest(),
+            PairingCode::from_transfer(code.to_owned()).unwrap(),
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        std::thread::scope(|scope| {
+            let server = scope.spawn(|| operator.serve_once().unwrap());
+            let mut peer = client(addr, true, "127.0.0.1", &rustls::version::TLS13);
+            let header = format!(
+                "POST /v1/pair HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            peer.write_all(header.as_bytes()).unwrap();
+            peer.write_all(&body).unwrap();
+            peer.flush().unwrap();
+            let mut response = Vec::new();
+            peer.read_to_end(&mut response).unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
+            assert!(!response.windows(code.len()).any(|w| w == code.as_bytes()));
+            let result = server.join().unwrap();
+            assert_eq!(result.outcome(), ServeOutcome::Rejected);
+            assert!(result.into_revocation().is_none());
+        });
+    }
+    assert!(operator.enrollment_history().unwrap().is_empty());
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
 }

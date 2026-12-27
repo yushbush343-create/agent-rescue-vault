@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [features]
-provider-openai-host = ["dep:rescue-core", "rescue-core/provider-openai-host", "rescue-core/relay-https-client", "dep:zeroize", "dep:tempfile", "dep:rustls"]
+provider-openai-host = ["dep:rescue-core", "rescue-core/provider-openai-host", "rescue-core/relay-https-client", "rescue-core/relay-pairing-client", "dep:zeroize", "dep:tempfile", "dep:rustls"]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
 rescue-core = { path = "../rescue-core", optional = true }

@@ -43,4 +43,15 @@ mod operator_tls;
     feature = "provider-openai-host",
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
-pub use operator_tls::OperatorTlsRelay;
+pub use operator_tls::{OperatorServeOutcome, OperatorTlsRelay};
+
+#[cfg(all(
+    feature = "provider-openai-host",
+    any(target_os = "linux", target_os = "macos")
+))]
+mod operator_demo;
+#[cfg(all(
+    feature = "provider-openai-host",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub use operator_demo::{OperatorMockSummary, exercise_operator_tls_fixture};
