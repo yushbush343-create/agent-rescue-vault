@@ -1,6 +1,8 @@
 #![cfg(feature = "relay-pairing-client")]
 use rescue_core::{
-    relay_https_client::{RelayClientError, RelayEndpointReview, RelayPairingReview},
+    relay_https_client::{
+        RelayClientError, RelayEndpointReview, RelayEnrollmentConfig, RelayPairingReview,
+    },
     relay_pairing_protocol::{PairingCode, PairingRequest, PairingResponse},
 };
 use rustls::{
@@ -22,6 +24,19 @@ const CODE: &str = "22222222222222222222222222222222";
 fn code() -> PairingCode {
     PairingCode::from_transfer(CODE.into()).unwrap()
 }
+fn reviewed_fixture(
+    addr: std::net::SocketAddr,
+    project: &str,
+    ttl: Duration,
+) -> Result<RelayPairingReview, RelayClientError> {
+    // Synthetic test operator independently computes its expected fingerprint.
+    let expected = RelayEndpointReview::prepare(addr, "127.0.0.1", CA)?
+        .digest()
+        .to_owned();
+    RelayEnrollmentConfig::prepare(addr, "127.0.0.1", CA, project)?
+        .review(&expected, project)?
+        .prepare_pairing(ID, code(), ttl)
+}
 #[test]
 fn strict_pairing_wire_metadata_and_echo_validation() {
     let backend = "3".repeat(64);
@@ -33,6 +48,17 @@ fn strict_pairing_wire_metadata_and_echo_validation() {
     assert_eq!(parsed.backend_digest(), backend);
     assert_eq!(parsed.into_code().into_transfer().as_str(), CODE);
     assert!(PairingRequest::new(CODE, ID, &backend, code()).is_err());
+    assert!(PairingRequest::new("sk-fixture", ID, &backend, code()).is_err());
+    assert!(
+        PairingResponse::new(
+            "sk-fixture",
+            ID,
+            &backend,
+            format!("Bearer {}", "4".repeat(64)),
+            60
+        )
+        .is_err()
+    );
     let raw = std::str::from_utf8(&bytes).unwrap();
     for bad in [
         raw.replace("\"version\":1", "\"version\":1,\"version\":1"),
@@ -68,15 +94,7 @@ fn pairing_review_cancel_stale_and_echo_before_connection() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
-    let build = |project: &str| {
-        RelayPairingReview::prepare(
-            RelayEndpointReview::prepare(addr, "127.0.0.1", CA).unwrap(),
-            project,
-            ID,
-            code(),
-            Duration::from_secs(30),
-        )
-    };
+    let build = |project: &str| reviewed_fixture(addr, project, Duration::from_secs(30));
     assert!(build(CODE).is_err());
     let review = build("fixture").unwrap();
     let digest = review.digest().to_owned();
@@ -152,7 +170,7 @@ fn actual_pairing(mode: u8) {
                     "4".repeat(64)
                 }
             ),
-            60,
+            if mode == 3 { 1 } else { 60 },
         )
         .unwrap();
         assert_eq!(req.into_code().into_transfer().as_str(), CODE);
@@ -162,17 +180,10 @@ fn actual_pairing(mode: u8) {
         stream.conn.send_close_notify();
         stream.flush().unwrap();
     });
-    let review = RelayPairingReview::prepare(
-        RelayEndpointReview::prepare(addr, "127.0.0.1", CA).unwrap(),
-        "fixture",
-        ID,
-        code(),
-        Duration::from_secs(30),
-    )
-    .unwrap();
+    let review = reviewed_fixture(addr, "fixture", Duration::from_secs(30)).unwrap();
     let digest = review.digest().to_owned();
     let result = review.confirm(&digest).unwrap().send();
-    if mode != 0 {
+    if matches!(mode, 1 | 2) {
         assert!(matches!(
             result,
             Err(RelayClientError::Response | RelayClientError::CredentialEcho)
@@ -183,17 +194,59 @@ fn actual_pairing(mode: u8) {
     let session = result.unwrap();
     assert_eq!(session.project_id(), "fixture");
     assert!(session.remaining() <= Duration::from_secs(60));
-    let (catalog, bearer) = session
-        .prepare_catalog("55555555555555555555555555555555", Duration::from_secs(30))
-        .unwrap();
-    assert_eq!(catalog.project_id(), "fixture");
-    assert!(catalog.validate_bearer_for_review(&bearer).is_ok());
+    if mode == 3 {
+        thread::sleep(Duration::from_millis(1100));
+        assert!(matches!(
+            session.review_fresh_catalog(Duration::from_secs(30)),
+            Err(RelayClientError::Expired)
+        ));
+    } else if mode == 4 {
+        session.disconnect();
+    } else {
+        let catalog = session
+            .review_fresh_catalog(Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(catalog.project_id(), "fixture");
+        assert_eq!(catalog.request_id().len(), 32);
+        assert_ne!(catalog.request_id(), ID);
+        assert!(catalog.remaining() <= Duration::from_secs(30));
+        assert!(matches!(
+            catalog.confirm(&"a".repeat(64)),
+            Err(RelayClientError::ReviewMismatch)
+        ));
+    }
     worker.join().unwrap();
 }
 
 #[test]
 fn actual_synthetic_tls_pairing_returns_only_scoped_session_and_rejects_echo_or_wrong_binding() {
-    for mode in 0..3 {
+    for mode in 0..5 {
         actual_pairing(mode);
     }
+}
+
+#[test]
+fn independently_reviewed_enrollment_rejects_wrong_fingerprint_and_project() {
+    let address = "127.0.0.1:12345".parse().unwrap();
+    let expected = RelayEndpointReview::prepare(address, "127.0.0.1", CA)
+        .unwrap()
+        .digest()
+        .to_owned();
+    assert!(RelayEnrollmentConfig::prepare(address, "127.0.0.1", CA, "sk-fixture").is_err());
+    let build = || RelayEnrollmentConfig::prepare(address, "127.0.0.1", CA, "fixture").unwrap();
+    assert!(matches!(
+        build().review(&"a".repeat(64), "fixture"),
+        Err(RelayClientError::ReviewMismatch)
+    ));
+    assert!(matches!(
+        build().review(&expected, "other"),
+        Err(RelayClientError::ReviewMismatch)
+    ));
+    let review = build()
+        .review(&expected, "fixture")
+        .unwrap()
+        .prepare_pairing(ID, code(), Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(review.endpoint().digest(), expected);
+    assert_eq!(review.project_id(), "fixture");
 }

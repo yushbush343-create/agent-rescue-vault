@@ -25,12 +25,7 @@ fn hex(value: &str, len: usize) -> bool {
         && value.bytes().any(|b| b != b'0')
 }
 fn scope(project: &str, request: &str, backend: &str) -> bool {
-    (1..=64).contains(&project.len())
-        && project
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        && hex(request, 32)
-        && hex(backend, 64)
+    crate::relay_protocol::catalog_review_digest(project, request).is_ok() && hex(backend, 64)
 }
 fn contains(value: &str, secret: &str) -> bool {
     value

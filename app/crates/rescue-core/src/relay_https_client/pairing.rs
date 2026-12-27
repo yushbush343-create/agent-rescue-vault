@@ -3,8 +3,67 @@ use crate::relay_pairing_protocol::{
     MAX_PAIRING_WIRE_BYTES, PairingCode, PairingRequest, PairingResponse,
 };
 
+/// Bounded non-secret configuration received from an untrusted enrollment
+/// source. This is not an approved endpoint: the expected fingerprint and
+/// project must come from a separately trusted operator/channel. The input
+/// carries no expected fingerprint, secret, or authority to self-certify.
+pub struct RelayEnrollmentConfig {
+    endpoint: RelayEndpointReview,
+    project: String,
+}
+impl RelayEnrollmentConfig {
+    pub fn prepare(
+        address: SocketAddr,
+        server_name: &str,
+        ca_der: &[u8],
+        project_id: &str,
+    ) -> Result<Self, RelayClientError> {
+        let endpoint = RelayEndpointReview::prepare(address, server_name, ca_der)?;
+        RelayCatalogRequest::new(project_id, "11111111111111111111111111111111")
+            .map_err(|_| RelayClientError::ReviewUnavailable)?;
+        Ok(Self {
+            endpoint,
+            project: project_id.into(),
+        })
+    }
+    /// The caller must obtain both expected values independently from its
+    /// trusted operator. Equality verifies binding, not channel provenance.
+    pub fn review(
+        self,
+        expected_endpoint_digest: &str,
+        expected_project: &str,
+    ) -> Result<ReviewedRelayEnrollment, RelayClientError> {
+        if self.endpoint.digest() != expected_endpoint_digest || self.project != expected_project {
+            return Err(RelayClientError::ReviewMismatch);
+        }
+        Ok(ReviewedRelayEnrollment(self))
+    }
+}
+
+/// Consumed only for one exact pairing review; no raw code or network yet.
+pub struct ReviewedRelayEnrollment(RelayEnrollmentConfig);
+impl ReviewedRelayEnrollment {
+    pub fn prepare_pairing(
+        self,
+        request_id: &str,
+        code: PairingCode,
+        ttl: Duration,
+    ) -> Result<RelayPairingReview, RelayClientError> {
+        RelayPairingReview::prepare(self.0.endpoint, &self.0.project, request_id, code, ttl)
+    }
+}
+
 /// One explicit pairing review. Secret code has no accessor, is never shown
 /// or persisted, and is consumed at dispatch. No provider or text permission.
+/// Created only from independently reviewed enrollment.
+///
+/// ```compile_fail
+/// use rescue_core::relay_https_client::{RelayEndpointReview, RelayPairingReview};
+/// use rescue_core::relay_pairing_protocol::PairingCode;
+/// fn bypass(endpoint: RelayEndpointReview, code: PairingCode) {
+///     let _ = RelayPairingReview::prepare(endpoint, "project", "11111111111111111111111111111111", code, std::time::Duration::from_secs(30));
+/// }
+/// ```
 pub struct RelayPairingReview {
     endpoint: RelayEndpointReview,
     request: PairingRequest,
@@ -12,7 +71,7 @@ pub struct RelayPairingReview {
     digest: String,
 }
 impl RelayPairingReview {
-    pub fn prepare(
+    fn prepare(
         endpoint: RelayEndpointReview,
         project_id: &str,
         request_id: &str,
@@ -177,6 +236,12 @@ impl AuthorizedRelayPairing {
 
 /// Opaque in-memory pairing result, fixed catalog scope and single-use local
 /// transfer. Server session expiry/authority remains independently enforced.
+/// No public path extracts the session bearer.
+///
+/// ```compile_fail
+/// use rescue_core::relay_https_client::PairedCatalogSession;
+/// fn extract(session: PairedCatalogSession) { let _ = session.bearer; }
+/// ```
 pub struct PairedCatalogSession {
     endpoint: RelayEndpointReview,
     project: String,
@@ -190,11 +255,29 @@ impl PairedCatalogSession {
     pub fn remaining(&self) -> Duration {
         self.expires.saturating_duration_since(Instant::now())
     }
-    pub fn prepare_catalog(
+    /// Locally discard this ephemeral session. No remote revocation is
+    /// attempted or claimed; server expiry remains authoritative.
+    pub fn disconnect(self) {}
+
+    pub fn review_fresh_catalog(
+        self,
+        ttl: Duration,
+    ) -> Result<PairedCatalogReview, RelayClientError> {
+        use std::fmt::Write;
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(|_| RelayClientError::ReviewUnavailable)?;
+        let mut request_id = String::with_capacity(32);
+        for byte in random {
+            write!(&mut request_id, "{byte:02x}")
+                .map_err(|_| RelayClientError::ReviewUnavailable)?;
+        }
+        self.review_catalog(&request_id, ttl)
+    }
+    pub fn review_catalog(
         self,
         request_id: &str,
         ttl: Duration,
-    ) -> Result<(RelayCatalogReview, RelayClientBearer), RelayClientError> {
+    ) -> Result<PairedCatalogReview, RelayClientError> {
         let remaining = self.remaining();
         if remaining.is_zero() || ttl.is_zero() {
             return Err(RelayClientError::Expired);
@@ -207,6 +290,37 @@ impl PairedCatalogSession {
         )?;
         review.expires = review.expires.min(self.expires);
         review.validate_bearer_for_review(&self.bearer)?;
-        Ok((review, self.bearer))
+        Ok(PairedCatalogReview {
+            review,
+            bearer: self.bearer,
+        })
+    }
+}
+
+/// Scoped catalog review retains the bearer privately. No transfer accessor,
+/// text operation, automatic renewal, retry, or durable storage.
+pub struct PairedCatalogReview {
+    review: RelayCatalogReview,
+    bearer: RelayClientBearer,
+}
+impl PairedCatalogReview {
+    pub fn endpoint(&self) -> &RelayEndpointReview {
+        self.review.endpoint()
+    }
+    pub fn project_id(&self) -> &str {
+        self.review.project_id()
+    }
+    pub fn request_id(&self) -> &str {
+        self.review.request_id()
+    }
+    pub fn digest(&self) -> &str {
+        self.review.digest()
+    }
+    pub fn remaining(&self) -> Duration {
+        self.review.remaining()
+    }
+    pub fn disconnect(self) {}
+    pub fn confirm(self, digest: &str) -> Result<AuthorizedRelayCatalog, RelayClientError> {
+        self.review.confirm(digest, self.bearer)
     }
 }
