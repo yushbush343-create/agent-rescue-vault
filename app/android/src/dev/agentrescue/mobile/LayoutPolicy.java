@@ -28,7 +28,7 @@ final class LayoutPolicy {
             case "Sync readiness": case "Memory": case "Git conflict snapshot": case "Git tree result":
             case "Provider readiness": case "Register disconnected provider agent": case "Agents":
             case "Choose provider profile kind": case "Register disconnected provider profile":
-            case "Review provider profile removal":
+            case "Review provider profile removal": case "Backend relay readiness":
             case "Select context notes": case "Review exact context": case "Local review approved":
             case "Context preparation history": case "Vault source path": case "Vault source selection":
             case "Review vault source": case "Review Git note request": case "Public Git note retrieval":
@@ -80,7 +80,8 @@ final class LayoutPolicy {
     static boolean detachTransientReview(String title){
         return transientCredentialedScreen(title)||historicalCheckoutReview(title)||"Git tree result".equals(title)
                 ||checkoutPublicationScreen(title)||providerProfileInput(title)
-                ||"Choose provider profile kind".equals(title)||"Review provider profile removal".equals(title);
+                ||"Choose provider profile kind".equals(title)||"Review provider profile removal".equals(title)
+                ||backendRelayReadinessScreen(title);
     }
     static boolean canClearSecureWindow(boolean sameMountedRoot,boolean attached,boolean drawn,String title) {
         return canClearSecureWindow(sameMountedRoot,attached,drawn,title,false);
@@ -109,8 +110,9 @@ final class LayoutPolicy {
     static boolean providerProfileInput(String title){
         return "Register disconnected provider agent".equals(title)||providerProfileLabelInput(title);
     }
+    static boolean backendRelayReadinessScreen(String title){return "Backend relay readiness".equals(title);}
     static boolean ordinaryInputAllowed(String screen,String field,boolean numeric,boolean multiline){
-        if("Provider readiness".equals(screen)||"Choose provider profile kind".equals(screen)
+        if(backendRelayReadinessScreen(screen)||"Provider readiness".equals(screen)||"Choose provider profile kind".equals(screen)
                 ||"Review provider profile removal".equals(screen))return false;
         if(providerProfileLabelInput(screen))return "Profile label".equals(field)&&!numeric&&!multiline;
         if(providerProfileInput(screen))return "Agent display name".equals(field)&&!numeric&&!multiline;

@@ -136,3 +136,39 @@ unchanged; existing authenticated Git is a separate opt-in feature.
 No provider key, account, receipt transfer to Android, live inference,
 generation, network operation or deployment is introduced. Physical
 Android capture/autofill/IME and stale lifecycle acceptance remain pending.
+
+## QA32 wave 1: disconnected backend relay readiness
+
+Backend relay readiness is a protected, read-only capability checklist.
+Its exact title sets FLAG_SECURE and the existing private root; generic
+single-line, numeric and multiline input creation is denied. No token,
+URL, endpoint, account, server address, context/prompt entry, saved draft,
+network action, provider credential or execution JNI is introduced.
+The transient hierarchy detaches on pause/configuration while capture
+protection remains. Native's existing resume/configuration paths close the
+preview to refreshed Provider readiness before redraw; no new JNI.
+
+The Android-target feature graph and exact JNI export inventory now reject
+host relay_session, relay_attempt_journal and rescue-relay crate/symbol
+markers in both APK variants, in addition to all provider and Git gates.
+Source checks verify both host module declarations use the same explicit
+desktop OS allowlist and provider-openai-host feature when integrated, and
+that the separate rescue-relay workspace package is not an Android or core
+dependency (including aliases/target/build/dev edges). The pure
+relay_protocol wire/metadata module may be part of core; neither generic
+relay wording nor inert capability text is treated as a host transport.
+
+The generated DEX/stripped native payload gate also rejects the exact
+host module/crate, private relay-attempt journal filenames and host session/
+journal authority MAC-domain markers. The fixture suite distinguishes
+inert relay-readiness/protocol strings from actual host-only identifiers,
+and failure output is category-only without matched bytes. Source checks
+verify the exact readiness input denial and lifecycle redraw contract
+when the controller route lands. These are software boundaries, not
+proof of deployed service security or real Android connectivity.
+
+Physical acceptance pending: inspect the protected readiness checklist
+at normal/200% font and TalkBack, try screenshots/Recents/assist/autofill,
+rotate/background and confirm no blank stale root or resumed review
+permission. No credential field, URL, live session, relay deployment,
+provider request or account-switch control exists in this preview.

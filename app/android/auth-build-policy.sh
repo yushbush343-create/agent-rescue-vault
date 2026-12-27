@@ -69,8 +69,8 @@ apk_provider_host_verify_feature_tree() {
         echo "Missing Android Cargo feature graph." >&2
         return 65
     fi
-    if grep -Eiq 'provider[-_]openai[-_]host|provider[-_]usage[-_]receipt' <<<"$tree"; then
-        echo "Host-only provider transport must not be enabled for Android." >&2
+    if grep -Eiq 'provider[-_]openai[-_]host|provider[-_]usage[-_]receipt|relay[-_]session|relay[-_]attempt[-_]journal|rescue[-_]relay' <<<"$tree"; then
+        echo "Host-only provider/relay transport must not be enabled for Android." >&2
         return 65
     fi
 }
@@ -89,8 +89,8 @@ apk_android_verify_jni_inventory() {
         nativeDiscardAuthenticatedGitState)
     names="$(awk 'NF {print $NF}' <<<"$symbols")"
     case "$enabled" in 0|1) ;; *) return 64 ;; esac
-    if grep -Eiq 'provider[-_]openai[-_]host|provider[-_]usage[-_]receipt' <<<"$names"; then
-        echo "Host-only provider transport symbol found in APK." >&2
+    if grep -Eiq 'provider[-_]openai[-_]host|provider[-_]usage[-_]receipt|relay[-_]session|relay[-_]attempt[-_]journal|rescue[-_]relay' <<<"$names"; then
+        echo "Host-only provider/relay transport symbol found in APK." >&2
         return 65
     fi
     for symbol in "${common[@]}"; do
@@ -106,7 +106,7 @@ apk_android_verify_jni_inventory() {
             if [[ "$name" == "$prefix$candidate" ]]; then allowed=1; break; fi
         done
         if [[ "$allowed" != 1 ]]; then
-            echo "Unexpected JNI export in Android APK; provider transport is host-only." >&2
+            echo "Unexpected JNI export in Android APK; provider/relay transport is host-only." >&2
             return 65
         fi
     done <<<"$names"
