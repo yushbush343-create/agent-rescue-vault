@@ -167,6 +167,9 @@ enum Command {
     BackAttemptJournal,
     ReviewPublicNote(String),
     ReviewHistoricalCheckout(String, String),
+    ToggleCheckoutSelection(String, String),
+    ReviewCheckoutSelection,
+    ClearCheckoutSelection,
     HistoricalCheckoutPage(usize),
     CancelHistoricalCheckout,
     BeginPublicNote,
@@ -764,8 +767,14 @@ enum AssociationReadiness {
     NotRecorded,
     Recorded(Box<rescue_core::memory_sync_state::VaultSyncAssociation>),
 }
+struct CheckoutSelectionDraft {
+    origin: rescue_core::git_note_review::GitNoteOrigin,
+    picks: Vec<GitNotePick>,
+    project: Option<(String, u64)>,
+}
 struct LocalCheckoutReview {
-    pick: GitNotePick,
+    picks: Vec<GitNotePick>,
+    note_indices: Vec<usize>,
     project: Option<(String, u64)>,
     plan: rescue_core::git_checkout_rehearsal::PrivateCheckoutPlan,
     digest: String,
@@ -1160,6 +1169,7 @@ struct Controller {
     tree_request_id: Option<i64>,
     tree_snapshot: Option<TypedTreeSnapshot>,
     historical_checkout: Option<LocalCheckoutReview>,
+    checkout_selection: Option<CheckoutSelectionDraft>,
     tree_report: Option<PublicTreeReport>,
     tree_notice: String,
     tree_page: usize,
@@ -1279,6 +1289,7 @@ impl Controller {
             tree_request_id: None,
             tree_snapshot: None,
             historical_checkout: None,
+            checkout_selection: None,
             tree_report: None,
             tree_notice: String::new(),
             tree_page: 0,
@@ -1524,6 +1535,9 @@ impl Controller {
         if screen == Screen::CheckpointSummary {
             self.checkpoint_summary.clear();
         }
+        if screen != Screen::RemoteTreeResult {
+            self.checkout_selection = None;
+        }
         if screen != Screen::HistoricalCheckoutReview {
             self.historical_checkout = None;
         }
@@ -1752,6 +1766,22 @@ impl Controller {
         }
     }
     fn execute(&mut self, cmd: Command, input: String) {
+        if self.checkout_selection.as_ref().is_some_and(|draft| {
+            self.checkout_project_identity().ok().as_ref() != Some(&draft.project)
+                || self
+                    .tree_snapshot
+                    .as_ref()
+                    .is_none_or(|s| s.source().origin() != draft.origin)
+                || draft
+                    .picks
+                    .iter()
+                    .any(|p| self.current_note_pick(&p.path).as_ref() != Some(p))
+        }) {
+            self.discard_checkout_review();
+            self.error = "Checkout selection scope changed; discarded.".into();
+            return;
+        }
+
         if self.export_stage != 0
             || self.import_pending
             || (self.auth_pending.is_some() && !matches!(cmd, Command::CancelAuthenticatedRefs))
@@ -2145,15 +2175,121 @@ impl Controller {
             None => Ok(None),
         }
     }
+    fn checkout_current_page_pick(
+        &self,
+        path: &str,
+        blob: &str,
+    ) -> rescue_core::Result<GitNotePick> {
+        if self.screen != Screen::RemoteTreeResult {
+            return Err(rescue_core::RescueError::Invalid(
+                "open retained historical tree first",
+            ));
+        }
+        let pick = self
+            .current_note_pick(path)
+            .filter(|p| p.blob_id == blob)
+            .ok_or(rescue_core::RescueError::Invalid(
+                "selected path/blob changed",
+            ))?;
+        let report = self
+            .tree_report
+            .as_ref()
+            .ok_or(rescue_core::RescueError::Invalid("tree report unavailable"))?;
+        let snapshot = self
+            .tree_snapshot
+            .as_ref()
+            .ok_or(rescue_core::RescueError::Invalid(
+                "typed snapshot unavailable",
+            ))?;
+        if !report
+            .markdown
+            .iter()
+            .skip(self.tree_page * 6)
+            .take(6)
+            .any(|n| n.path == path && n.object_id == blob)
+            || tree_report_from_snapshot(snapshot, &pick.request).as_ref() != Some(report)
+        {
+            return Err(rescue_core::RescueError::Invalid(
+                "select exact eligible item on current page",
+            ));
+        }
+        Ok(pick)
+    }
+    fn prepare_checkout_review(
+        &mut self,
+        mut picks: Vec<GitNotePick>,
+        project: Option<(String, u64)>,
+    ) -> rescue_core::Result<()> {
+        picks.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        let first = picks.first().ok_or(rescue_core::RescueError::Invalid(
+            "select at least one Markdown path",
+        ))?;
+        let snapshot = self
+            .tree_snapshot
+            .as_ref()
+            .ok_or(rescue_core::RescueError::Invalid(
+                "typed snapshot unavailable",
+            ))?;
+        let destination = format!("checkout-preview-{}", next_public_note_request()?);
+        let selections = picks
+            .iter()
+            .map(|p| rescue_core::git_checkout_rehearsal::CheckoutSelection {
+                path: &p.path,
+                blob_id: &p.blob_id,
+            })
+            .collect::<Vec<_>>();
+        let plan = rescue_core::git_checkout_rehearsal::prepare_private_checkout(
+            snapshot,
+            &first.request.reviewed_oid,
+            &destination,
+            &selections,
+        )
+        .map_err(|_| {
+            rescue_core::RescueError::Invalid(
+                "selected Markdown subset not eligible for checkout planning",
+            )
+        })?;
+        let mut ranges = vec![];
+        let mut note_indices = vec![];
+        for i in 0..picks.len() {
+            let body = plan
+                .review_note_body(i)
+                .ok_or(rescue_core::RescueError::Invalid("exact note unavailable"))?;
+            let pages = bounded_inert_note_ranges(body).ok_or(
+                rescue_core::RescueError::Invalid("note exceeds safe review bounds"),
+            )?;
+            note_indices.extend(std::iter::repeat_n(i, pages.len()));
+            ranges.extend(pages);
+        }
+        let mut visited = vec![false; ranges.len()];
+        visited[0] = true;
+        let digest = plan.digest().to_owned();
+        let review = LocalCheckoutReview {
+            picks,
+            note_indices,
+            project,
+            plan,
+            digest,
+            ranges,
+            visited,
+            page: 0,
+        };
+        if !self.checkout_review_current(&review) {
+            return Err(rescue_core::RescueError::Invalid(
+                "checkout review source changed",
+            ));
+        }
+        self.historical_checkout = Some(review);
+        self.choose_screen(Screen::HistoricalCheckoutReview);
+        Ok(())
+    }
+
     fn checkout_review_current(&self, r: &LocalCheckoutReview) -> bool {
         let Some(snapshot) = self.tree_snapshot.as_ref() else {
             return false;
         };
         let m = r.plan.manifest();
-        let Some(body) = r.plan.review_note_body(0) else {
-            return false;
-        };
-        self.current_note_pick(&r.pick.path).as_ref() == Some(&r.pick)
+        !r.picks.is_empty()
             && self
                 .ui
                 .project
@@ -2166,22 +2302,34 @@ impl Controller {
             && snapshot.source().commit_id() == m.commit_id()
             && snapshot.snapshot().root_tree_id() == m.root_tree_id()
             && snapshot.source().origin() == m.origin()
-            && m.owner() == r.pick.request.owner
-            && m.repo() == r.pick.request.repo
-            && m.branch() == r.pick.request.branch
-            && m.commit_id() == r.pick.request.reviewed_oid
-            && m.root_tree_id() == r.pick.root_tree_id
-            && m.entries().len() == 1
-            && m.entries()[0].path() == r.pick.path
-            && m.entries()[0].blob_id() == r.pick.blob_id
-            && m.entries()[0].byte_count() == r.pick.byte_count
-            && body.len() == r.pick.byte_count
+            && m.entries().len() == r.picks.len()
             && r.plan.digest() == r.digest
+            && r.picks
+                .iter()
+                .zip(m.entries())
+                .enumerate()
+                .all(|(i, (pick, entry))| {
+                    self.current_note_pick(&pick.path).as_ref() == Some(pick)
+                        && m.owner() == pick.request.owner
+                        && m.repo() == pick.request.repo
+                        && m.branch() == pick.request.branch
+                        && m.commit_id() == pick.request.reviewed_oid
+                        && m.root_tree_id() == pick.root_tree_id
+                        && entry.path() == pick.path
+                        && entry.blob_id() == pick.blob_id
+                        && entry.byte_count() == pick.byte_count
+                        && r.plan
+                            .review_note_body(i)
+                            .is_some_and(|body| body.len() == pick.byte_count)
+                })
     }
     // Called before the first resume/configuration redraw. While paused Java
     // detaches/protects the old hierarchy; Rust drops the plan on resume/destroy.
     fn discard_checkout_review(&mut self) -> bool {
-        if self.screen == Screen::HistoricalCheckoutReview || self.historical_checkout.is_some() {
+        if self.screen == Screen::HistoricalCheckoutReview
+            || self.historical_checkout.is_some()
+            || self.checkout_selection.is_some()
+        {
             self.choose_screen(Screen::SyncReadiness);
             true
         } else {
@@ -3938,86 +4086,93 @@ impl Controller {
                 outcome?;
             }
             Command::ReviewHistoricalCheckout(path, blob) => {
-                if self.screen != Screen::RemoteTreeResult {
+                if self.checkout_selection.is_some() {
                     return Err(rescue_core::RescueError::Invalid(
-                        "open retained historical tree first",
+                        "review or clear existing multi-note selection first",
                     ));
                 }
-                let pick = self
-                    .current_note_pick(&path)
-                    .filter(|p| p.blob_id == blob)
-                    .ok_or(rescue_core::RescueError::Invalid(
-                        "selected path/blob changed",
-                    ))?;
-                let report = self
-                    .tree_report
+                let pick = self.checkout_current_page_pick(&path, &blob)?;
+                self.prepare_checkout_review(vec![pick], self.checkout_project_identity()?)?;
+            }
+            Command::ToggleCheckoutSelection(path, blob) => {
+                let pick = self.checkout_current_page_pick(&path, &blob)?;
+                let project = self.checkout_project_identity()?;
+                if self.checkout_selection.as_ref().is_some_and(|s| {
+                    s.project != project
+                        || s.picks
+                            .iter()
+                            .any(|p| self.current_note_pick(&p.path).as_ref() != Some(p))
+                }) {
+                    self.discard_checkout_review();
+                    return Err(rescue_core::RescueError::Invalid(
+                        "selection source changed; discarded",
+                    ));
+                }
+                let origin = self
+                    .tree_snapshot
                     .as_ref()
-                    .ok_or(rescue_core::RescueError::Invalid("tree report unavailable"))?;
-                if !report
-                    .markdown
-                    .iter()
-                    .skip(self.tree_page * 6)
-                    .take(6)
-                    .any(|n| n.path == path && n.object_id == blob)
-                {
-                    return Err(rescue_core::RescueError::Invalid(
-                        "select an eligible item on current page",
-                    ));
+                    .ok_or(rescue_core::RescueError::Invalid(
+                        "typed snapshot unavailable",
+                    ))?
+                    .source()
+                    .origin();
+                let draft = self
+                    .checkout_selection
+                    .get_or_insert_with(|| CheckoutSelectionDraft {
+                        origin,
+                        picks: vec![],
+                        project,
+                    });
+                if let Some(index) = draft.picks.iter().position(|p| p == &pick) {
+                    draft.picks.remove(index);
+                } else {
+                    if draft.picks.len() >= rescue_core::git_checkout_rehearsal::MAX_CHECKOUT_NOTES
+                        || draft.picks.iter().map(|p| p.byte_count).sum::<usize>() + pick.byte_count
+                            > rescue_core::git_checkout_rehearsal::MAX_CHECKOUT_BYTES
+                        || draft
+                            .picks
+                            .iter()
+                            .any(|p| p.path.to_lowercase() == pick.path.to_lowercase())
+                    {
+                        return Err(rescue_core::RescueError::Invalid(
+                            "selection quota or conflicting path",
+                        ));
+                    }
+                    draft.picks.push(pick);
                 }
-                let snapshot =
-                    self.tree_snapshot
+                if draft.picks.is_empty() {
+                    self.checkout_selection = None;
+                }
+            }
+            Command::ClearCheckoutSelection => {
+                if self.screen != Screen::RemoteTreeResult {
+                    return Err(rescue_core::RescueError::Invalid("selection closed"));
+                }
+                self.checkout_selection = None;
+            }
+            Command::ReviewCheckoutSelection => {
+                if self.screen != Screen::RemoteTreeResult {
+                    return Err(rescue_core::RescueError::Invalid("selection closed"));
+                }
+                let draft =
+                    self.checkout_selection
                         .as_ref()
                         .ok_or(rescue_core::RescueError::Invalid(
-                            "typed snapshot unavailable; inspect again",
+                            "select at least one Markdown path",
                         ))?;
-                if tree_report_from_snapshot(snapshot, &pick.request).as_ref() != Some(report) {
-                    return Err(rescue_core::RescueError::Invalid(
-                        "retained historical snapshot changed",
-                    ));
-                }
                 let project = self.checkout_project_identity()?;
-                let destination = format!("checkout-preview-{}", next_public_note_request()?);
-                let plan = rescue_core::git_checkout_rehearsal::prepare_private_checkout(
-                    snapshot,
-                    &pick.request.reviewed_oid,
-                    &destination,
-                    &[rescue_core::git_checkout_rehearsal::CheckoutSelection {
-                        path: &path,
-                        blob_id: &blob,
-                    }],
-                )
-                .map_err(|_| {
-                    rescue_core::RescueError::Invalid(
-                        "selected Markdown path is not eligible for checkout planning",
-                    )
-                })?;
-                let body = plan
-                    .review_note_body(0)
-                    .ok_or(rescue_core::RescueError::Invalid(
-                        "exact selected note unavailable",
-                    ))?;
-                let ranges = bounded_inert_note_ranges(body).ok_or(
-                    rescue_core::RescueError::Invalid("selected note exceeds safe review bounds"),
-                )?;
-                let mut visited = vec![false; ranges.len()];
-                visited[0] = true;
-                let digest = plan.digest().to_owned();
-                let review = LocalCheckoutReview {
-                    pick,
-                    project,
-                    plan,
-                    digest,
-                    ranges,
-                    visited,
-                    page: 0,
-                };
-                if !self.checkout_review_current(&review) {
+                if project != draft.project
+                    || draft
+                        .picks
+                        .iter()
+                        .any(|p| self.current_note_pick(&p.path).as_ref() != Some(p))
+                {
+                    self.discard_checkout_review();
                     return Err(rescue_core::RescueError::Invalid(
-                        "checkout review source changed",
+                        "selection source changed; discarded",
                     ));
                 }
-                self.historical_checkout = Some(review);
-                self.choose_screen(Screen::HistoricalCheckoutReview);
+                self.prepare_checkout_review(draft.picks.clone(), project)?;
             }
             Command::HistoricalCheckoutPage(page) => {
                 if self.screen != Screen::HistoricalCheckoutReview {
@@ -5873,6 +6028,27 @@ impl Controller {
                             );
                         }
                         if let Some(report) = &self.tree_report {
+                            if self.tree_snapshot.is_some() {
+                                let selected = self
+                                    .checkout_selection
+                                    .as_ref()
+                                    .map_or(0, |s| s.picks.len());
+                                let bytes = self.checkout_selection.as_ref().map_or(0, |s| {
+                                    s.picks.iter().map(|p| p.byte_count).sum::<usize>()
+                                });
+                                p.heading(format!("Checkout selection: {selected} of 16 notes"));
+                                p.secondary(format!("{bytes} of 1048576 bytes. Explicit selection only; no publication."));
+                                if selected > 0 {
+                                    p.button(
+                                        "Review selected checkout subset",
+                                        Command::ReviewCheckoutSelection,
+                                    );
+                                    p.button(
+                                        "Clear selected paths",
+                                        Command::ClearCheckoutSelection,
+                                    );
+                                }
+                            }
                             p.secondary(format!("Root tree: {}", report.root_tree_id));
                             p.text(format!(
                                 "{} tree entries · {} expanded bytes",
@@ -5907,16 +6083,36 @@ impl Controller {
                                         Command::ReviewPublicNote(item.path.clone()),
                                     );
                                     if self.tree_snapshot.is_some() {
+                                        let selected =
+                                            self.checkout_selection.as_ref().is_some_and(|s| {
+                                                s.picks.iter().any(|p| {
+                                                    p.path == item.path
+                                                        && p.blob_id == item.object_id
+                                                })
+                                            });
                                         p.button(
                                             format!(
-                                                "Preview checkout plan for {:?}",
+                                                "{} checkout path {:?}",
+                                                if selected { "Remove" } else { "Select" },
                                                 safe_context_text(&item.path)
                                             ),
-                                            Command::ReviewHistoricalCheckout(
+                                            Command::ToggleCheckoutSelection(
                                                 item.path.clone(),
                                                 item.object_id.clone(),
                                             ),
                                         );
+                                        if self.checkout_selection.is_none() {
+                                            p.button(
+                                                format!(
+                                                    "Preview checkout plan for {:?}",
+                                                    safe_context_text(&item.path)
+                                                ),
+                                                Command::ReviewHistoricalCheckout(
+                                                    item.path.clone(),
+                                                    item.object_id.clone(),
+                                                ),
+                                            );
+                                        }
                                     }
                                 }
                                 if self.tree_page > 0 {
@@ -5946,12 +6142,20 @@ impl Controller {
                 );
             }
             Screen::HistoricalCheckoutReview => {
-                p.heading("One exact historical Markdown path");
+                p.heading("Exact selected historical Markdown subset");
                 p.secondary("Read-only generated plan. No full worktree, filesystem destination, extraction, storage, network request, sync or remote write. Nothing will be published from this screen.");
                 if let Some(r) = &self.historical_checkout
                     && self.checkout_review_current(r)
                 {
                     let m = r.plan.manifest();
+                    let index = r.note_indices[r.page];
+                    let pick = &r.picks[index];
+                    p.heading(format!(
+                        "Selected note {} of {} · {} total bytes",
+                        index + 1,
+                        r.picks.len(),
+                        r.picks.iter().map(|p| p.byte_count).sum::<usize>()
+                    ));
                     p.text(format!(
                         "Repository label: {}/{}",
                         safe_context_text(m.owner()),
@@ -5963,11 +6167,11 @@ impl Controller {
                     p.secondary(git_origin_label(m.origin()));
                     p.text(format!(
                         "Selected path: {:?}",
-                        safe_context_text(&r.pick.path)
+                        safe_context_text(&pick.path)
                     ));
                     p.secondary(format!(
                         "Blob: {} · {} exact bytes",
-                        r.pick.blob_id, r.pick.byte_count
+                        pick.blob_id, pick.byte_count
                     ));
                     p.text(format!(
                         "Generated destination label (preview only): {}",
@@ -5984,14 +6188,14 @@ impl Controller {
                     if let Some(range) = r.ranges.get(r.page)
                         && let Some(body) = r
                             .plan
-                            .review_note_body(0)
+                            .review_note_body(index)
                             .and_then(|body| body.get(range.clone()))
                     {
                         p.secondary(format!(
                             "Source bytes {}–{} of {}",
                             range.start + 1,
                             range.end,
-                            r.pick.byte_count
+                            pick.byte_count
                         ));
                         p.widgets.push(Widget::Text(safe_context_text(body), 6));
                     }
@@ -9919,6 +10123,9 @@ mod tests {
     }
 
     fn fixture_note_pack(body: &str) -> (String, rescue_core::git_fetch::DecodedPack) {
+        fixture_notes_pack(&[("Note.md", body)])
+    }
+    fn fixture_notes_pack(notes: &[(&str, &str)]) -> (String, rescue_core::git_fetch::DecodedPack) {
         use std::io::Write;
         use std::process::{Command as Git, Stdio};
         let dir = tempfile::tempdir().unwrap();
@@ -9934,8 +10141,10 @@ mod tests {
             String::from_utf8(output.stdout).unwrap()
         };
         run(&["init", "-q", "-b", "main"]);
-        std::fs::write(dir.path().join("Note.md"), body).unwrap();
-        run(&["add", "Note.md"]);
+        for (path, body) in notes {
+            std::fs::write(dir.path().join(path), body).unwrap();
+        }
+        run(&["add", "."]);
         run(&[
             "-c",
             "user.name=Fixture",
@@ -10897,6 +11106,123 @@ mod tests {
             .unwrap();
         c.finish_typed_remote_tree(id, &json, Some(snapshot), 1);
         assert!(c.tree_snapshot.is_some());
+    }
+
+    #[test]
+    fn multi_checkout_selection_is_reversible_bounded_ordered_and_inert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(tmp.path(), true);
+        let a = format!("é\r\n{}", "🧪".repeat(180));
+        let b = format!("\u{feff}Ｂ\r\n{}", "\u{202e}".repeat(120));
+        let names = (0..17)
+            .map(|i| format!("Note{i:02}.md"))
+            .collect::<Vec<_>>();
+        let notes = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                (
+                    n.as_str(),
+                    if i == 0 {
+                        a.as_str()
+                    } else if i == 1 {
+                        b.as_str()
+                    } else {
+                        "fixture\r\n"
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let (oid, pack) = fixture_notes_pack(&notes);
+        let req = PublicTreeRequest {
+            owner: "fixture".into(),
+            repo: "notes".into(),
+            branch: "main".into(),
+            reviewed_oid: oid,
+        };
+        let snap = TypedTreeSnapshot::from_local_snapshot(
+            pack,
+            &req.owner,
+            &req.repo,
+            &req.branch,
+            &req.reviewed_oid,
+        )
+        .unwrap();
+        set_typed_tree(&mut c, req, snap);
+        assert!(c.checkout_selection.is_none());
+        c.execute(Command::ReviewCheckoutSelection, String::new());
+        assert!(!c.error.is_empty());
+        for (i, name) in names.iter().enumerate() {
+            command(&mut c, Command::RemoteTreePage(i / 6), "");
+            let pick = c.current_note_pick(name).unwrap();
+            if i == 16 {
+                c.execute(
+                    Command::ToggleCheckoutSelection(pick.path, pick.blob_id),
+                    String::new(),
+                );
+                assert!(!c.error.is_empty());
+            } else {
+                command(
+                    &mut c,
+                    Command::ToggleCheckoutSelection(pick.path, pick.blob_id),
+                    "",
+                );
+            }
+        }
+        assert_eq!(c.checkout_selection.as_ref().unwrap().picks.len(), 16);
+        for (i, name) in names.iter().enumerate().take(16).skip(2) {
+            command(&mut c, Command::RemoteTreePage(i / 6), "");
+            let pick = c.current_note_pick(name).unwrap();
+            command(
+                &mut c,
+                Command::ToggleCheckoutSelection(pick.path, pick.blob_id),
+                "",
+            );
+        }
+        assert_eq!(c.checkout_selection.as_ref().unwrap().picks.len(), 2);
+        command(&mut c, Command::ReviewCheckoutSelection, "");
+        let r = c.historical_checkout.as_ref().unwrap();
+        assert_eq!(r.plan.review_note_body(0), Some(a.as_str()));
+        assert_eq!(r.plan.review_note_body(1), Some(b.as_str()));
+        let label = r.plan.manifest().destination_id().to_owned();
+        let pages = r.ranges.len();
+        for i in 0..2 {
+            let body = r.plan.review_note_body(i).unwrap();
+            assert_eq!(
+                r.ranges
+                    .iter()
+                    .zip(&r.note_indices)
+                    .filter(|(_, n)| **n == i)
+                    .map(|(p, _)| &body[p.clone()])
+                    .collect::<String>(),
+                body
+            );
+        }
+        for i in 1..pages {
+            command(&mut c, Command::HistoricalCheckoutPage(i), "");
+        }
+        assert!(
+            c.historical_checkout
+                .as_ref()
+                .unwrap()
+                .visited
+                .iter()
+                .all(|v| *v)
+        );
+        assert!(!tmp.path().join(label).exists());
+        assert!(c.memory_library().list().unwrap().is_empty());
+        assert!(c.back());
+        assert!(c.checkout_selection.is_none() && c.historical_checkout.is_none());
+        command(&mut c, Command::RemoteTreePage(0), "");
+        let pick = c.current_note_pick(&names[0]).unwrap();
+        command(
+            &mut c,
+            Command::ToggleCheckoutSelection(pick.path, pick.blob_id),
+            "",
+        );
+        assert!(c.discard_checkout_review());
+        assert_eq!(c.screen, Screen::SyncReadiness);
+        assert!(c.checkout_selection.is_none() && c.tree_snapshot.is_none());
     }
 
     #[test]
