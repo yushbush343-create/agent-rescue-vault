@@ -2,7 +2,10 @@
 //! discovery, public listener, provider dispatch, or remote mint/approval.
 //! The caller supplies a deliberate private transfer sink; its security and
 //! execution time are outside the runner's trust boundary.
-use crate::{OperatorTlsRelay, RelayTransportError, ServeOutcome};
+use crate::{
+    ApprovedPrivateDeployment, OperatorTlsRelay, PrivateDeploymentPlan, PrivateRelayNetwork,
+    RelayTransportError, ServeOutcome,
+};
 use rescue_core::{
     relay_https_client::RelayEnrollmentMetadata,
     relay_pairing::{PairingCancellation, PairingSessionRevocation},
@@ -13,9 +16,9 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::{
     fs,
     io::Read,
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -142,6 +145,16 @@ fn private_der(root: &Path, path: &Path, private: bool) -> Result<Zeroizing<Vec<
     }
     Ok(data)
 }
+fn read_private_key(root: &Path, path: &Path) -> Result<PrivateKeyDer<'static>> {
+    let mut key = private_der(root, path, true)?;
+    let suite = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
+        .tls13()
+        .ok_or_else(denied)?;
+    if suite.common.hash_provider.hash(&key).as_ref() == FIXTURE_KEY_HASH {
+        return Err(denied());
+    }
+    Ok(PrivatePkcs8KeyDer::from(std::mem::take(&mut *key)).into())
+}
 /// Unapproved exact endpoint and project, with explicit bounded service
 /// policy. Bind validates the supplied CA/SAN and private root but creates no
 /// session, and does not read from the listener until confirmation.
@@ -168,18 +181,12 @@ impl OperatorRunReview {
             .map_err(|_| denied())?;
         let ca = private_der(root, ca, false)?;
         let leaf = private_der(root, leaf, false)?;
-        let mut key = private_der(root, key, true)?;
-        let suite = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
-            .tls13()
-            .ok_or_else(denied)?;
-        if suite.common.hash_provider.hash(&key).as_ref() == FIXTURE_KEY_HASH {
-            return Err(denied());
-        }
+        let key = read_private_key(root, key)?;
         Self::prepare_material(
             root,
             &ca,
             CertificateDer::from(leaf.to_vec()),
-            PrivatePkcs8KeyDer::from(std::mem::take(&mut *key)).into(),
+            key,
             project,
             limits,
         )
@@ -275,76 +282,266 @@ impl AuthorizedOperatorRun {
         self,
         transfer: impl FnOnce(PairingCodeTransfer) -> std::result::Result<(), ()>,
     ) -> Result<OperatorRunSummary> {
-        let server = &self.review.server;
-        let mut summary = OperatorRunSummary {
-            handled: 0,
-            rejected: 0,
-            paired: 0,
-            stop: OperatorRunStop::Budget,
-            cleanup_audited: true,
-        };
-        if self.cancel.is_cancelled() {
-            summary.stop = OperatorRunStop::Cancelled;
-            return Ok(summary);
-        }
-        let deadline = Instant::now() + Duration::from_secs(self.review.limits.seconds);
-        let (code, handle) = server
-            .issue_pairing(
-                &self.review.project,
-                server.endpoint_digest(),
-                Duration::from_secs(self.review.limits.seconds),
-            )?
-            .into_parts();
-        let mut guard = Cleanup {
-            server,
-            pending: Some(handle),
-            delivered: None,
-        };
-        if self.cancel.is_cancelled() {
-            summary.stop = OperatorRunStop::Cancelled;
-        } else if Instant::now() >= deadline {
-            summary.stop = OperatorRunStop::Deadline;
-        } else if transfer(code.into_transfer()).is_err() {
-            summary.stop = OperatorRunStop::TransferFailed;
-        } else {
-            for _ in 0..self.review.limits.requests {
-                if self.cancel.is_cancelled() {
-                    summary.stop = OperatorRunStop::Cancelled;
+        run_bound(
+            &self.review.server,
+            &self.review.project,
+            self.review.limits,
+            &self.cancel,
+            transfer,
+        )
+    }
+}
+
+fn run_bound(
+    server: &OperatorTlsRelay,
+    project: &str,
+    limits: OperatorRunLimits,
+    cancel: &OperatorRunCancellation,
+    transfer: impl FnOnce(PairingCodeTransfer) -> std::result::Result<(), ()>,
+) -> Result<OperatorRunSummary> {
+    let mut summary = OperatorRunSummary {
+        handled: 0,
+        rejected: 0,
+        paired: 0,
+        stop: OperatorRunStop::Budget,
+        cleanup_audited: true,
+    };
+    if cancel.is_cancelled() {
+        summary.stop = OperatorRunStop::Cancelled;
+        return Ok(summary);
+    }
+    let deadline = Instant::now() + Duration::from_secs(limits.seconds);
+    let (code, handle) = server
+        .issue_pairing(
+            project,
+            server.endpoint_digest(),
+            Duration::from_secs(limits.seconds),
+        )?
+        .into_parts();
+    let mut guard = Cleanup {
+        server,
+        pending: Some(handle),
+        delivered: None,
+    };
+    if cancel.is_cancelled() {
+        summary.stop = OperatorRunStop::Cancelled;
+    } else if Instant::now() >= deadline {
+        summary.stop = OperatorRunStop::Deadline;
+    } else if transfer(code.into_transfer()).is_err() {
+        summary.stop = OperatorRunStop::TransferFailed;
+    } else {
+        for _ in 0..limits.requests {
+            if cancel.is_cancelled() {
+                summary.stop = OperatorRunStop::Cancelled;
+                break;
+            }
+            if Instant::now() >= deadline {
+                summary.stop = OperatorRunStop::Deadline;
+                break;
+            }
+            match server.serve_once_until(Some((deadline, cancel.0.clone()))) {
+                Ok(outcome) => {
+                    match outcome.outcome() {
+                        ServeOutcome::Handled => summary.handled += 1,
+                        ServeOutcome::Rejected => summary.rejected += 1,
+                    }
+                    if let Some(handle) = outcome.into_revocation() {
+                        guard.pending.take();
+                        guard.delivered = Some(handle);
+                        summary.paired += 1;
+                    }
+                }
+                Err(RelayTransportError::Deadline) => {
+                    summary.stop = if cancel.is_cancelled() {
+                        OperatorRunStop::Cancelled
+                    } else {
+                        OperatorRunStop::Deadline
+                    };
                     break;
                 }
-                if Instant::now() >= deadline {
-                    summary.stop = OperatorRunStop::Deadline;
+                Err(_) => {
+                    summary.stop = OperatorRunStop::TransportFailed;
                     break;
-                }
-                match server.serve_once_until(Some((deadline, self.cancel.0.clone()))) {
-                    Ok(outcome) => {
-                        match outcome.outcome() {
-                            ServeOutcome::Handled => summary.handled += 1,
-                            ServeOutcome::Rejected => summary.rejected += 1,
-                        }
-                        if let Some(handle) = outcome.into_revocation() {
-                            guard.pending.take();
-                            guard.delivered = Some(handle);
-                            summary.paired += 1;
-                        }
-                    }
-                    Err(RelayTransportError::Deadline) => {
-                        summary.stop = if self.cancel.is_cancelled() {
-                            OperatorRunStop::Cancelled
-                        } else {
-                            OperatorRunStop::Deadline
-                        };
-                        break;
-                    }
-                    Err(_) => {
-                        summary.stop = OperatorRunStop::TransportFailed;
-                        break;
-                    }
                 }
             }
         }
-        summary.cleanup_audited = guard.finish();
-        Ok(summary)
+    }
+    summary.cleanup_audited = guard.finish();
+    Ok(summary)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PrivateRootStamp {
+    dev: u64,
+    ino: u64,
+    uid: u32,
+    mode: u32,
+}
+fn private_root_stamp(root: &Path) -> Result<PrivateRootStamp> {
+    rescue_core::relay_enrollment_journal::RelayEnrollmentJournal::open(root)
+        .map_err(|_| denied())?
+        .list()
+        .map_err(|_| denied())?;
+    let meta = fs::symlink_metadata(root).map_err(|_| denied())?;
+    if !meta.is_dir() || meta.mode() & 0o7777 != 0o700 {
+        return Err(denied());
+    }
+    Ok(PrivateRootStamp {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        uid: meta.uid(),
+        mode: meta.mode(),
+    })
+}
+
+/// Offline exact private deployment review. The canonical plan contains
+/// public DER, numeric local/peer, project, and bounded run policy; no socket,
+/// secret, key read, or pairing issuance occurs before authorization.
+pub struct PrivateOperatorRunReview {
+    plan: PrivateDeploymentPlan,
+    root: PathBuf,
+    root_stamp: PrivateRootStamp,
+    key: PathBuf,
+}
+impl PrivateOperatorRunReview {
+    pub fn prepare_from_files(
+        root: &Path,
+        ca: &Path,
+        leaf: &Path,
+        key: &Path,
+        project: &str,
+        network: PrivateRelayNetwork,
+        limits: OperatorRunLimits,
+    ) -> Result<Self> {
+        let stamp = private_root_stamp(root)?;
+        let ca = private_der(root, ca, false)?;
+        let leaf = private_der(root, leaf, false)?;
+        let plan = PrivateDeploymentPlan::prepare(network, project, limits, &ca, &leaf)
+            .map_err(|_| denied())?;
+        let review = Self::from_plan(root, key, plan)?;
+        if review.root_stamp != stamp {
+            return Err(denied());
+        }
+        Ok(review)
+    }
+    pub fn from_plan(root: &Path, key: &Path, plan: PrivateDeploymentPlan) -> Result<Self> {
+        let stamp = private_root_stamp(root)?;
+        if key.parent() != Some(root) || key.file_name().is_none() {
+            return Err(denied());
+        }
+        // Key is merely an explicit path selection. It is NOT read, opened,
+        // or inspected until an authorized consuming run starts.
+        Ok(Self {
+            plan,
+            root: root.into(),
+            root_stamp: stamp,
+            key: key.into(),
+        })
+    }
+    pub fn address(&self) -> SocketAddr {
+        SocketAddr::V4(self.plan.network().local())
+    }
+    pub fn peer(&self) -> Ipv4Addr {
+        self.plan.network().peer()
+    }
+    pub fn endpoint_digest(&self) -> &str {
+        self.plan.endpoint_digest()
+    }
+    pub fn scope_digest(&self) -> &str {
+        self.plan.digest()
+    }
+    pub fn project_id(&self) -> &str {
+        self.plan.project_id()
+    }
+    pub fn limits(&self) -> OperatorRunLimits {
+        self.plan.limits()
+    }
+    pub fn invitation_metadata(&self) -> Result<RelayEnrollmentMetadata> {
+        RelayEnrollmentMetadata::new(
+            self.address(),
+            &self.address().ip().to_string(),
+            self.plan.ca_der(),
+            self.project_id(),
+        )
+        .map_err(|_| denied())
+    }
+    pub fn confirm(
+        self,
+        independently_reviewed_scope_digest: &str,
+    ) -> Result<AuthorizedPrivateOperatorRun> {
+        let approved = self
+            .plan
+            .confirm(independently_reviewed_scope_digest)
+            .map_err(|_| denied())?;
+        Ok(AuthorizedPrivateOperatorRun {
+            approved,
+            root: self.root,
+            root_stamp: self.root_stamp,
+            key: self.key,
+            cancel: OperatorRunCancellation(Arc::new(AtomicBool::new(false))),
+        })
+    }
+}
+
+/// One consuming private run. Cancellation before dispatch performs no bind
+/// or key read. Once a run begins, cancellation bounds subsequent service;
+/// a late cancellation is not proof that no pairing/session was issued.
+pub struct AuthorizedPrivateOperatorRun {
+    approved: ApprovedPrivateDeployment,
+    root: PathBuf,
+    root_stamp: PrivateRootStamp,
+    key: PathBuf,
+    cancel: OperatorRunCancellation,
+}
+impl AuthorizedPrivateOperatorRun {
+    pub fn cancellation(&self) -> OperatorRunCancellation {
+        self.cancel.clone()
+    }
+    pub fn run(
+        self,
+        transfer: impl FnOnce(PairingCodeTransfer) -> std::result::Result<(), ()>,
+    ) -> Result<OperatorRunSummary> {
+        let cancelled = || OperatorRunSummary {
+            handled: 0,
+            rejected: 0,
+            paired: 0,
+            stop: OperatorRunStop::Cancelled,
+            cleanup_audited: true,
+        };
+        if self.cancel.is_cancelled() {
+            return Ok(cancelled());
+        }
+        if private_root_stamp(&self.root)? != self.root_stamp {
+            return Err(denied());
+        }
+        let key = read_private_key(&self.root, &self.key)?;
+        if self.cancel.is_cancelled() {
+            return Ok(cancelled());
+        }
+        if private_root_stamp(&self.root)? != self.root_stamp {
+            return Err(denied());
+        }
+        let plan = self.approved.plan();
+        let server = OperatorTlsRelay::bind_private(
+            &self.root,
+            *plan.network(),
+            plan.ca_der(),
+            vec![CertificateDer::from(plan.leaf_der().to_vec())],
+            key,
+        )?;
+        if server.endpoint_digest() != plan.endpoint_digest()
+            || server.local_addr()? != SocketAddr::V4(plan.network().local())
+            || private_root_stamp(&self.root)? != self.root_stamp
+        {
+            return Err(denied());
+        }
+        run_bound(
+            &server,
+            plan.project_id(),
+            plan.limits(),
+            &self.cancel,
+            transfer,
+        )
     }
 }
 
@@ -384,6 +581,101 @@ mod tests {
         let limits = review.limits();
         review.confirm(&digest, PROJECT, limits).unwrap()
     }
+    #[test]
+    fn private_preflight_requires_exact_scope_and_no_key_read_or_bind() {
+        const PRIVATE_CA: &[u8] = include_bytes!("../tests/fixtures/private-deployment/ca.der");
+        const PRIVATE_LEAF: &[u8] = include_bytes!("../tests/fixtures/private-deployment/leaf.der");
+        let r = root();
+        let ca = r.path().join("ca.der");
+        let leaf = r.path().join("leaf.der");
+        let key = r.path().join("missing.key.der");
+        fs::write(&ca, PRIVATE_CA).unwrap();
+        fs::write(&leaf, PRIVATE_LEAF).unwrap();
+        let network = PrivateRelayNetwork::review(
+            "192.168.77.10:44321".parse().unwrap(),
+            "192.168.77.11".parse().unwrap(),
+        )
+        .unwrap();
+        let limits = OperatorRunLimits::new(4, 2).unwrap();
+        let review = || {
+            PrivateOperatorRunReview::prepare_from_files(
+                r.path(),
+                &ca,
+                &leaf,
+                &key,
+                PROJECT,
+                network,
+                limits,
+            )
+            .unwrap()
+        };
+        let first = review();
+        assert_eq!(first.address(), SocketAddr::V4(network.local()));
+        assert_eq!(first.peer(), network.peer());
+        let invitation = first.invitation_metadata().unwrap().encode().unwrap();
+        let imported = RelayEnrollmentMetadata::parse(&invitation)
+            .unwrap()
+            .into_config()
+            .unwrap();
+        assert!(imported.review(first.endpoint_digest(), PROJECT).is_ok());
+        assert_ne!(first.scope_digest(), first.endpoint_digest());
+        assert!(first.confirm(&"0".repeat(64)).is_err());
+        // Exact scope review succeeds despite the deliberately absent key;
+        // cancellation must not open it, bind the unassigned address or emit.
+        let reviewed = review();
+        let digest = reviewed.scope_digest().to_owned();
+        let run = reviewed.confirm(&digest).unwrap();
+        run.cancellation().cancel();
+        assert_eq!(
+            run.run(|_| panic!("pre-cancel must not emit"))
+                .unwrap()
+                .stop,
+            OperatorRunStop::Cancelled
+        );
+        // Authorized but missing key: fail before any listener can bind.
+        let reviewed = review();
+        let digest = reviewed.scope_digest().to_owned();
+        assert!(
+            reviewed
+                .confirm(&digest)
+                .unwrap()
+                .run(|_| panic!("missing key must not emit"))
+                .is_err()
+        );
+        // Malformed non-fixture key is rejected by TLS key validation before
+        // bind; no valid private-SAN key exists in this fixture.
+        fs::write(&key, b"invalid synthetic DER").unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        let reviewed = review();
+        let digest = reviewed.scope_digest().to_owned();
+        assert!(
+            reviewed
+                .confirm(&digest)
+                .unwrap()
+                .run(|_| panic!("invalid key must not emit"))
+                .is_err()
+        );
+        // Known public fixture key is rejected before bind, even after consent.
+        fs::write(&key, KEY).unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        let reviewed = review();
+        let digest = reviewed.scope_digest().to_owned();
+        assert!(
+            reviewed
+                .confirm(&digest)
+                .unwrap()
+                .run(|_| panic!("fixture key must not emit"))
+                .is_err()
+        );
+        assert!(
+            RelayEnrollmentJournal::open(r.path())
+                .unwrap()
+                .list()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn explicit_review_required_and_synthetic_public_key_not_operator_material() {
         let r = root();

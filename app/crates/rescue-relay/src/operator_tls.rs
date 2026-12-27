@@ -41,6 +41,39 @@ impl OperatorServeOutcome {
     }
 }
 
+fn validate_identity(
+    ca_der: &[u8],
+    certificates: &[CertificateDer<'static>],
+    server_name: &str,
+) -> Result<(), RelayTransportError> {
+    let leaf = certificates.first().ok_or(RelayTransportError::Transport)?;
+    if certificates.len() > 8
+        || certificates
+            .iter()
+            .any(|c| c.is_empty() || c.len() > 16 * 1024)
+        || ca_der.is_empty()
+        || ca_der.len() > 16 * 1024
+    {
+        return Err(RelayTransportError::Transport);
+    }
+    let mut trust = RootCertStore::empty();
+    trust
+        .add(CertificateDer::from(ca_der.to_vec()))
+        .map_err(|_| RelayTransportError::Transport)?;
+    let verifier = WebPkiServerVerifier::builder_with_provider(
+        Arc::new(trust),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+    )
+    .build()
+    .map_err(|_| RelayTransportError::Transport)?;
+    let name =
+        ServerName::try_from(server_name.to_owned()).map_err(|_| RelayTransportError::Transport)?;
+    verifier
+        .verify_server_cert(leaf, &certificates[1..], &name, &[], UnixTime::now())
+        .map_err(|_| RelayTransportError::Transport)?;
+    Ok(())
+}
+
 /// Explicit DER CA and leaf/chain/private key. Fixed numeric IPv4 loopback;
 /// backend identity is derived, never accepted from the request or operator
 /// as an arbitrary digest. Caller explicitly services one connection.
@@ -58,32 +91,56 @@ impl OperatorTlsRelay {
         certificates: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
     ) -> Result<Self, RelayTransportError> {
-        let leaf = certificates.first().ok_or(RelayTransportError::Transport)?;
-        if certificates.len() > 8
-            || certificates
-                .iter()
-                .any(|c| c.is_empty() || c.len() > 16 * 1024)
-            || ca_der.is_empty()
-            || ca_der.len() > 16 * 1024
-        {
+        validate_identity(ca_der, &certificates, "127.0.0.1")?;
+        let tls = TlsLoopbackRelay::bind(certificates, key)?;
+        Self::from_bound(root, ca_der, tls, "127.0.0.1")
+    }
+
+    /// Private binding is accessible only inside the exact authorized run.
+    /// CA/SAN and existing private journals are validated before listener bind.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn bind_private(
+        root: &Path,
+        network: crate::PrivateRelayNetwork,
+        ca_der: &[u8],
+        certificates: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Result<Self, RelayTransportError> {
+        let name = network.local().ip().to_string();
+        validate_identity(ca_der, &certificates, &name)?;
+        let journal =
+            RelayEnrollmentJournal::open(root).map_err(|_| RelayTransportError::Transport)?;
+        journal.list().map_err(|_| RelayTransportError::Transport)?;
+        let backend = MockRelayBackend::new(root).map_err(|_| RelayTransportError::Transport)?;
+        let expected = SocketAddr::V4(network.local());
+        let endpoint = RelayEndpointReview::prepare(expected, &name, ca_der)
+            .map_err(|_| RelayTransportError::Transport)?;
+        let endpoint_digest = endpoint.digest().to_owned();
+        let registry = backend
+            .pairing_registry(&endpoint_digest)
+            .map_err(|_| RelayTransportError::Transport)?;
+        // The TLS binder validates the exact leaf/key and binds only the
+        // reviewed non-wildcard private IPv4 socket/peer, without fallback.
+        let tls = TlsLoopbackRelay::bind_private(network, certificates, key)?;
+        if tls.local_addr()? != expected {
             return Err(RelayTransportError::Transport);
         }
-        let mut trust = RootCertStore::empty();
-        trust
-            .add(CertificateDer::from(ca_der.to_vec()))
-            .map_err(|_| RelayTransportError::Transport)?;
-        let verifier = WebPkiServerVerifier::builder_with_provider(
-            Arc::new(trust),
-            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
-        )
-        .build()
-        .map_err(|_| RelayTransportError::Transport)?;
-        let name = ServerName::try_from("127.0.0.1").map_err(|_| RelayTransportError::Transport)?;
-        verifier
-            .verify_server_cert(leaf, &certificates[1..], &name, &[], UnixTime::now())
-            .map_err(|_| RelayTransportError::Transport)?;
-        let tls = TlsLoopbackRelay::bind(certificates, key)?;
-        let endpoint = RelayEndpointReview::prepare(tls.local_addr()?, "127.0.0.1", ca_der)
+        Ok(Self {
+            tls,
+            backend,
+            registry,
+            journal,
+            endpoint_digest,
+        })
+    }
+
+    fn from_bound(
+        root: &Path,
+        ca_der: &[u8],
+        tls: TlsLoopbackRelay,
+        server_name: &str,
+    ) -> Result<Self, RelayTransportError> {
+        let endpoint = RelayEndpointReview::prepare(tls.local_addr()?, server_name, ca_der)
             .map_err(|_| RelayTransportError::Transport)?;
         let endpoint_digest = endpoint.digest().to_owned();
         let backend = MockRelayBackend::new(root).map_err(|_| RelayTransportError::Transport)?;

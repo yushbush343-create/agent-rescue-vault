@@ -66,8 +66,9 @@ mod operator_run;
     any(target_os = "linux", target_os = "macos")
 ))]
 pub use operator_run::{
-    AuthorizedOperatorRun, OperatorRunCancellation, OperatorRunLimits, OperatorRunReview,
-    OperatorRunStop, OperatorRunSummary,
+    AuthorizedOperatorRun, AuthorizedPrivateOperatorRun, OperatorRunCancellation,
+    OperatorRunLimits, OperatorRunReview, OperatorRunStop, OperatorRunSummary,
+    PrivateOperatorRunReview,
 };
 
 #[cfg(all(
