@@ -33,10 +33,38 @@ mod platform {
         meta.is_dir() && meta.uid() == unsafe { libc::geteuid() }
     }
 
+    fn root_permissions_ok(
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        euid: u32,
+        egid: u32,
+        android: bool,
+    ) -> bool {
+        if uid != euid {
+            return false;
+        }
+        if mode & 0o022 == 0 {
+            return true;
+        }
+        // Android 13 ContextImpl.getFilesDir creates directories in mode
+        // 0771, retaining the process group. Android sandbox isolates apps
+        // by UID; allow this exact case only if all IDs agree. Do not infer
+        // trust from mode alone; caller must supply the app files directory.
+        // Other vendor layouts fail closed. Child still requires mode 0700.
+        android && mode & 0o7777 == 0o771 && uid == gid && gid == egid
+    }
+
     fn trusted_directory(meta: &Metadata) -> bool {
-        // The platform owns the trust decision. Reject root entries writable
-        // by another ordinary UID/GID; child must be strictly owner-only.
-        owned_directory(meta) && meta.mode() & 0o022 == 0
+        meta.is_dir()
+            && root_permissions_ok(
+                meta.mode(),
+                meta.uid(),
+                meta.gid(),
+                unsafe { libc::geteuid() },
+                unsafe { libc::getegid() },
+                cfg!(target_os = "android"),
+            )
     }
 
     fn private_directory(meta: &Metadata) -> bool {
@@ -96,6 +124,26 @@ mod platform {
             ));
         }
         Ok(file)
+    }
+
+    #[cfg(test)]
+    mod permission_tests {
+        use super::root_permissions_ok;
+
+        #[test]
+        fn only_exact_android_owned_uid_group_allows_platform_0771() {
+            const APP: u32 = 10123;
+            assert!(root_permissions_ok(0o040700, APP, APP, APP, APP, false));
+            assert!(!root_permissions_ok(0o040771, APP, APP, APP, APP, false));
+            assert!(root_permissions_ok(0o040771, APP, APP, APP, APP, true));
+            for mode in [0o040770, 0o040777, 0o040773, 0o042771, 0o040772] {
+                assert!(!root_permissions_ok(mode, APP, APP, APP, APP, true));
+            }
+            assert!(!root_permissions_ok(0o040771, APP, APP + 1, APP, APP, true));
+            assert!(!root_permissions_ok(0o040771, APP, APP, APP, APP + 1, true));
+            assert!(!root_permissions_ok(0o040771, APP + 1, APP, APP, APP, true));
+            assert!(!root_permissions_ok(0o040700, APP + 1, APP, APP, APP, true));
+        }
     }
 
     /// Process-owned authority. No Clone, serialization, alternate child
