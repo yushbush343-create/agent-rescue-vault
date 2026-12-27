@@ -87,6 +87,7 @@ enum Screen {
     NewTask,
     NewAgent,
     ProviderReadiness,
+    BackendRelayReadiness,
     ProviderRegistration,
     ProviderProfileKind,
     ProviderProfileRegistration,
@@ -235,6 +236,9 @@ enum Command {
     CreateTask,
     CreateAgent,
     OpenProviderReadiness,
+    OpenBackendRelayReadiness,
+    RefreshBackendRelayReadiness,
+    CloseBackendRelayReadiness,
     ChooseProvider(ProviderChoice),
     SaveProviderAgent,
     CancelProviderRegistration,
@@ -1400,6 +1404,20 @@ fn valid_profile_label(label: &str) -> bool {
     }
     !provider_label_credential_like(label)
 }
+struct RelayProjectPreview {
+    id: String,
+    revision: u64,
+    title: String,
+    providers: [usize; 6],
+    historical: usize,
+    legacy: usize,
+    simulators: usize,
+}
+struct RelayReadinessPreview {
+    root: CheckoutRootStamp,
+    project: Option<RelayProjectPreview>,
+    profile_counts: Option<[usize; 6]>,
+}
 struct Controller {
     ui: Ui,
     screen: Screen,
@@ -1413,6 +1431,7 @@ struct Controller {
     provider_registration: Option<ProviderRegistrationDraft>,
     provider_return: Screen,
     provider_notice: String,
+    relay_preview: Option<RelayReadinessPreview>,
     profile_snapshot: Option<rescue_core::provider_catalog::ProviderProfileSnapshot>,
     profile_snapshot_root: Option<CheckoutRootStamp>,
     profile_page: usize,
@@ -1553,6 +1572,7 @@ impl Controller {
             provider_registration: None,
             provider_return: Screen::Main,
             provider_notice: String::new(),
+            relay_preview: None,
             profile_snapshot: None,
             profile_snapshot_root: None,
             profile_page: 0,
@@ -1774,6 +1794,7 @@ impl Controller {
             }
             Screen::Settings => Command::Screen(self.settings_return),
             Screen::ProviderReadiness => Command::LeaveProviderReadiness,
+            Screen::BackendRelayReadiness => Command::CloseBackendRelayReadiness,
             Screen::ProviderRegistration => Command::CancelProviderRegistration,
             Screen::ProviderProfileKind
             | Screen::ProviderProfileRegistration
@@ -1818,6 +1839,9 @@ impl Controller {
             .ok_or(rescue_core::RescueError::Invalid("no open project"))
     }
     fn choose_screen(&mut self, screen: Screen) {
+        if screen != Screen::BackendRelayReadiness {
+            self.relay_preview = None;
+        }
         if screen != Screen::ProviderProfileRegistration {
             self.profile_registration = None;
         }
@@ -3089,6 +3113,83 @@ impl Controller {
         self.refresh_provider_profiles();
     }
 
+    fn build_relay_preview(&self) -> rescue_core::Result<RelayReadinessPreview> {
+        let root = CheckoutRootStamp::capture(&self.root).ok_or(
+            rescue_core::RescueError::Invalid("private read scope unavailable"),
+        )?;
+        let project = if let Some(p) = self.ui.project.as_ref() {
+            let fresh = self.store()?.load(p.id())?;
+            if fresh.revision() != p.revision() || fresh.id() != p.id() {
+                return Err(rescue_core::RescueError::Invalid(
+                    "workspace changed; reopen readiness",
+                ));
+            }
+            let mut providers = [0; 6];
+            let mut historical = 0;
+            let mut legacy = 0;
+            let mut simulators = 0;
+            for a in fresh.agents().agents() {
+                match a.kind() {
+                    AgentKind::Simulated => simulators += 1,
+                    AgentKind::Provider { name } => {
+                        if let Some(index) =
+                            ProviderChoice::ALL.iter().position(|p| p.label() == name)
+                        {
+                            providers[index] += 1;
+                        } else {
+                            legacy += 1;
+                        }
+                        if a.historical_provider_status().is_some() {
+                            historical += 1;
+                        }
+                    }
+                }
+            }
+            Some(RelayProjectPreview {
+                id: fresh.id().into(),
+                revision: fresh.revision(),
+                title: private_provider_label(fresh.title()),
+                providers,
+                historical,
+                legacy,
+                simulators,
+            })
+        } else {
+            None
+        };
+        let profile_counts = self.profiles().load().ok().map(|snapshot| {
+            let mut counts = [0; 6];
+            for profile in snapshot.profiles() {
+                if let Some(index) = rescue_core::provider_catalog::SUPPORTED_PROVIDERS
+                    .iter()
+                    .position(|kind| *kind == profile.provider())
+                {
+                    counts[index] += 1;
+                }
+            }
+            counts
+        });
+        if CheckoutRootStamp::capture(&self.root).as_ref() != Some(&root) {
+            return Err(rescue_core::RescueError::Invalid(
+                "private read scope changed",
+            ));
+        }
+        Ok(RelayReadinessPreview {
+            root,
+            project,
+            profile_counts,
+        })
+    }
+    fn relay_preview_current(&self, review: &RelayReadinessPreview) -> bool {
+        if CheckoutRootStamp::capture(&self.root).as_ref() != Some(&review.root) {
+            return false;
+        }
+        match (&review.project, &self.ui.project) {
+            (None, None) => true,
+            (Some(r), Some(p)) => r.id == p.id() && r.revision == p.revision(),
+            _ => false,
+        }
+    }
     fn apply(&mut self, cmd: Command) -> rescue_core::Result<()> {
         match cmd {
             Command::OpenContext => {
@@ -5726,6 +5827,7 @@ impl Controller {
                     screen,
                     Screen::PrivateNoteExport
                         | Screen::ProviderReadiness
+                        | Screen::BackendRelayReadiness
                         | Screen::ProviderRegistration
                         | Screen::ProviderProfileKind
                         | Screen::ProviderProfileRegistration
@@ -5871,6 +5973,46 @@ impl Controller {
                 self.profile_page = 0;
                 self.refresh_provider_profiles();
                 self.choose_screen(Screen::ProviderReadiness);
+            }
+            Command::OpenBackendRelayReadiness => {
+                if self.screen != Screen::ProviderReadiness {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "open provider readiness first",
+                    ));
+                }
+                self.relay_preview = Some(self.build_relay_preview()?);
+                self.choose_screen(Screen::BackendRelayReadiness);
+            }
+            Command::RefreshBackendRelayReadiness => {
+                if self.screen != Screen::BackendRelayReadiness {
+                    return Err(rescue_core::RescueError::Invalid("relay readiness closed"));
+                }
+                if !self
+                    .relay_preview
+                    .as_ref()
+                    .is_some_and(|r| self.relay_preview_current(r))
+                {
+                    self.close_profile_edit();
+                    return Err(rescue_core::RescueError::Invalid(
+                        "read scope changed; preview discarded",
+                    ));
+                }
+                match self.build_relay_preview() {
+                    Ok(preview) => self.relay_preview = Some(preview),
+                    Err(_) => {
+                        self.ui.refresh();
+                        self.close_profile_edit();
+                        return Err(rescue_core::RescueError::Invalid(
+                            "workspace or private read scope changed; preview discarded",
+                        ));
+                    }
+                }
+            }
+            Command::CloseBackendRelayReadiness => {
+                if self.screen != Screen::BackendRelayReadiness {
+                    return Err(rescue_core::RescueError::Invalid("relay readiness closed"));
+                }
+                self.close_profile_edit();
             }
             Command::RefreshProviderProfiles => {
                 if self.screen != Screen::ProviderReadiness {
@@ -6385,6 +6527,7 @@ impl Controller {
             Screen::NewTask => "New task",
             Screen::NewAgent => "Register agent",
             Screen::ProviderReadiness => "Provider readiness",
+            Screen::BackendRelayReadiness => "Backend relay readiness",
             Screen::ProviderRegistration => "Register disconnected provider agent",
             Screen::ProviderProfileKind => "Choose provider profile kind",
             Screen::ProviderProfileRegistration => "Register disconnected provider profile",
@@ -9062,6 +9205,12 @@ impl Controller {
                 p.info("3 · Server execution capability","OpenAI text adapter and historical usage receipt foundation tested with host mocks only. No Android relay connection or live authentication is configured.","Unavailable");
                 p.info("Provider usage","Unavailable in this app. Missing evidence is not zero tokens, a quota, pricing or an account estimate.","Not observed");
                 p.secondary("A separately authorized server relay and verified execution capability are required before any provider agent can run. No API key entry, request, account connection, model selection, automatic fallback, account switching or limit bypass.");
+                p.row(
+                    "Backend relay readiness",
+                    "Inspect local scope and setup requirements without connecting",
+                    "Offline preview",
+                    Command::OpenBackendRelayReadiness,
+                );
                 if !self.provider_notice.is_empty() {
                     p.text(&self.provider_notice);
                 }
@@ -9124,6 +9273,74 @@ impl Controller {
                     }
                 }
                 p.button("Back", Command::LeaveProviderReadiness);
+            }
+            Screen::BackendRelayReadiness => {
+                p.heading("Backend relay · Not connected");
+                p.secondary("Read-only offline preview. No session, endpoint, credentials, requests, task context or provider authority exists in this app. This checklist is information, not a connection wizard.");
+                p.heading("Local setup checklist");
+                p.info("1 · Choose an approved backend","Server deployment and trusted endpoint provisioning belong to a separately authorized environment.","Not configured");
+                p.info("2 · Establish scoped authentication","Server-held provider credentials and a separately scoped relay identity are required; no token is entered or retained here.","Unavailable");
+                p.info("3 · Verify capabilities","A verified relay session must advertise exact allowed provider actions before any request.","No session");
+                p.info("4 · Confirm each paid execution","Explicit task, data, recipient, token budget and cost consent; no automatic context transfer or fallback.","Unavailable");
+                p.info("5 · Review returned evidence","Provider-reported usage and sealed receipts require actual authorized execution. Missing evidence is not zero.","Not observed");
+                if let Some(r) = &self.relay_preview
+                    && self.relay_preview_current(r)
+                {
+                    p.heading("Local scope snapshot");
+                    if let Some(project) = &r.project {
+                        p.text(format!(
+                            "Workspace: {} · revision {}",
+                            project.title, project.revision
+                        ));
+                        p.secondary(format!("{} provider agent records · {} historical observations · {} local simulators",project.providers.iter().sum::<usize>()+project.legacy,project.historical,project.simulators));
+                        if project.legacy > 0 {
+                            p.secondary(format!(
+                                "{} legacy provider records are not mapped to known choices.",
+                                project.legacy
+                            ));
+                        }
+                    } else {
+                        p.text("No workspace open. Project scope is unavailable.");
+                    }
+                    if let Some(counts) = r.profile_counts {
+                        p.secondary(format!(
+                            "{} disconnected device profiles · no profile-to-agent linkage",
+                            counts.iter().sum::<usize>()
+                        ));
+                    } else {
+                        p.error("Local profile metadata unavailable; profile counts cannot be verified.");
+                    }
+                    for (i, provider) in ProviderChoice::ALL.iter().enumerate() {
+                        let profiles = r.profile_counts.map_or_else(
+                            || "unknown profiles".into(),
+                            |counts| format!("{} local profiles", counts[i]),
+                        );
+                        let agents = r.project.as_ref().map_or_else(
+                            || "workspace unavailable".into(),
+                            |project| format!("{} agent records", project.providers[i]),
+                        );
+                        p.info(
+                            provider.label(),
+                            format!("{profiles} · {agents}"),
+                            "No relay authority",
+                        );
+                    }
+                } else {
+                    p.error("Local scope preview changed or unavailable; reopen readiness.");
+                }
+                p.heading("Separate relay scopes · all unavailable");
+                p.info("Catalog","Read-only capability discovery only. Local provider labels are not a server capability response.","Unavailable");
+                p.info("Paid execution","Requires independently verified relay permission and explicit reviewed request. No execution or spending is authorized.","Unavailable");
+                p.info("Usage receipts","Read-only historical provider-reported counters only after verified execution. No price, quota, balance or estimate is available.","Unavailable");
+                p.secondary("No local task content, memory or agent context is transferred by inspecting this screen.");
+                p.button(
+                    "Refresh local preview",
+                    Command::RefreshBackendRelayReadiness,
+                );
+                p.button(
+                    "Back to Provider readiness",
+                    Command::CloseBackendRelayReadiness,
+                );
             }
             Screen::ProviderProfileKind => {
                 p.heading("Choose a descriptive provider kind");
@@ -10845,6 +11062,7 @@ mod jni_bridge {
                         if matches!(
                             s.controller.screen,
                             Screen::ProviderRegistration
+                                | Screen::BackendRelayReadiness
                                 | Screen::ProviderProfileKind
                                 | Screen::ProviderProfileRegistration
                                 | Screen::ProviderProfileRemoval
@@ -11027,6 +11245,7 @@ mod jni_bridge {
                             if matches!(
                                 s.controller.screen,
                                 Screen::ProviderRegistration
+                                    | Screen::BackendRelayReadiness
                                     | Screen::ProviderProfileKind
                                     | Screen::ProviderProfileRegistration
                                     | Screen::ProviderProfileRemoval
@@ -12504,6 +12723,113 @@ mod tests {
             .unwrap();
         c.finish_typed_remote_tree(id, &json, Some(snapshot), 1);
         assert!(c.tree_snapshot.is_some());
+    }
+
+    #[test]
+    fn backend_relay_readiness_is_offline_scoped_and_stale_safe() {
+        use rescue_core::provider_catalog::ProviderKind;
+        let tmp = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::Settings), "");
+        command(&mut c, Command::OpenProviderReadiness, "");
+        c.execute(
+            Command::Screen(Screen::BackendRelayReadiness),
+            String::new(),
+        );
+        assert!(!c.error.is_empty());
+        command(&mut c, Command::OpenBackendRelayReadiness, "");
+        let r = c.relay_preview.as_ref().unwrap();
+        assert!(r.project.is_none() && r.profile_counts == Some([0; 6]));
+        assert!(
+            !tmp.path().join(".provider-profiles.json").exists()
+                && !tmp.path().join(".provider-profiles.lock").exists()
+        );
+        let widgets = c.presentation().widgets;
+        let display = format!("{widgets:?}");
+        assert!(
+            display.contains("Not connected")
+                && display.contains("No session")
+                && display.contains("Paid execution")
+                && display.contains("Usage receipts")
+                && display.contains("No workspace open")
+        );
+        assert!(
+            !widgets
+                .iter()
+                .any(|w| matches!(w, Widget::Input { .. } | Widget::ContextInput(..)))
+        );
+        assert!(c.back());
+        assert!(c.relay_preview.is_none());
+        command(&mut c, Command::LeaveProviderReadiness, "");
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Relay fixture");
+        let project_id = c.project().unwrap().id().to_owned();
+        command(&mut c, Command::Screen(Screen::NewAgent), "");
+        command(&mut c, Command::CreateAgent, "Simulator");
+        command(&mut c, Command::Action(Action::Navigate(Route::Agents)), "");
+        command(&mut c, Command::OpenProviderReadiness, "");
+        command(&mut c, Command::ChooseProvider(ProviderChoice::OpenAi), "");
+        command(&mut c, Command::SaveProviderAgent, "Private review agent");
+        c.profiles()
+            .register(
+                0,
+                "profile-fixture",
+                ProviderKind::Gemini,
+                "Private profile label",
+            )
+            .unwrap();
+        let before = c.store().unwrap().load(&project_id).unwrap();
+        command(&mut c, Command::OpenBackendRelayReadiness, "");
+        let r = c.relay_preview.as_ref().unwrap();
+        let project = r.project.as_ref().unwrap();
+        assert_eq!(project.id, project_id);
+        assert_eq!(project.providers, [1, 0, 0, 0, 0, 0]);
+        assert_eq!(project.simulators, 1);
+        assert_eq!(r.profile_counts, Some([0, 0, 1, 0, 0, 0]));
+        let display = format!("{:?}", c.presentation().widgets);
+        assert!(
+            display.contains("no profile-to-agent linkage")
+                && display.contains("No relay authority")
+        );
+        assert!(
+            !display.contains("Private review agent") && !display.contains("Private profile label")
+        );
+        command(&mut c, Command::RefreshBackendRelayReadiness, "");
+        assert_eq!(c.store().unwrap().load(&project_id).unwrap(), before);
+        assert_eq!(c.profiles().load().unwrap().revision(), 1);
+        assert_eq!(available_agents(c.project().unwrap()).count(), 1);
+        let current = c.store().unwrap().load(&project_id).unwrap();
+        c.store()
+            .unwrap()
+            .save(&current, Some(current.revision()))
+            .unwrap();
+        c.execute(Command::RefreshBackendRelayReadiness, String::new());
+        assert!(!c.error.is_empty());
+        assert_eq!(c.screen, Screen::ProviderReadiness);
+        assert!(c.relay_preview.is_none());
+        command(&mut c, Command::OpenBackendRelayReadiness, "");
+        // Same lifecycle close routine used by native resume/configuration.
+        c.close_profile_edit();
+        assert!(c.relay_preview.is_none());
+        c.execute(Command::RefreshBackendRelayReadiness, String::new());
+        assert!(!c.error.is_empty());
+        std::fs::write(
+            tmp.path().join(".provider-profiles.json"),
+            b"corrupt fixture",
+        )
+        .unwrap();
+        command(&mut c, Command::OpenBackendRelayReadiness, "");
+        assert!(c.relay_preview.as_ref().unwrap().profile_counts.is_none());
+        assert!(format!("{:?}", c.presentation().widgets).contains("metadata unavailable"));
+        assert_eq!(
+            std::fs::read(tmp.path().join(".provider-profiles.json")).unwrap(),
+            b"corrupt fixture"
+        );
     }
 
     #[test]
