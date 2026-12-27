@@ -44,6 +44,28 @@ pub enum RelayAttemptState {
     /// The isolated deterministic mock ran; never a provider completion.
     MockCompleted,
 }
+/// Bounded historical counts only: no per-request scope or usage metadata.
+/// Uncertain does not imply a request was sent; MockCompleted never denotes
+/// actual provider work. This is not an availability or billing observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayAttemptSummary {
+    uncertain: usize,
+    mock_completed: usize,
+}
+impl RelayAttemptSummary {
+    pub fn uncertain_count(&self) -> usize {
+        self.uncertain
+    }
+    pub fn mock_completed_count(&self) -> usize {
+        self.mock_completed
+    }
+    pub fn total_count(&self) -> usize {
+        self.uncertain + self.mock_completed
+    }
+    pub fn remaining_capacity(&self) -> usize {
+        MAX_RELAY_ATTEMPTS - self.total_count()
+    }
+}
 /// Historical metadata, never a reusable dispatch capability.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RelayAttempt {
@@ -351,30 +373,64 @@ impl RelayDispatchAuthorization {
 /// journal. Unsupported platforms fail closed instead of weakening identity.
 pub struct RelayAttemptJournal {
     root: PathBuf,
+    bound: Option<RootIdentity>,
 }
 impl RelayAttemptJournal {
     pub fn new(root: impl AsRef<Path>) -> Self {
         Self {
             root: root.as_ref().into(),
+            bound: None,
         }
     }
-    pub fn list(&self) -> Result<Vec<RelayAttempt>> {
+    /// Exact private root authority for the lifespan of a local backend.
+    /// No persistent initialization occurs here.
+    pub(crate) fn open_bound(root: impl AsRef<Path>) -> Result<Self> {
+        let root = root.as_ref().to_owned();
+        let identity = RootIdentity::capture(&root)?;
+        Ok(Self {
+            root,
+            bound: Some(identity),
+        })
+    }
+    fn current_identity(&self) -> Result<RootIdentity> {
         let identity = RootIdentity::capture(&self.root)?;
+        if self.bound.as_ref().is_some_and(|bound| bound != &identity) {
+            return Err(invalid());
+        }
+        Ok(identity)
+    }
+    pub fn list(&self) -> Result<Vec<RelayAttempt>> {
+        let identity = self.current_identity()?;
         let Some(lock) = lock(&identity.path, false)? else {
-            if RootIdentity::capture(&self.root)? != identity {
+            if self.current_identity()? != identity {
                 return Err(invalid());
             }
             return Ok(vec![]);
         };
         let (_, records) = load(&identity)?;
         check_lock(&identity.path, &lock)?;
-        if RootIdentity::capture(&self.root)? != identity {
+        if self.current_identity()? != identity {
             return Err(invalid());
         }
         Ok(records
             .into_iter()
             .map(|data| RelayAttempt { data })
             .collect())
+    }
+    /// Read the same validated bounded journal without exposing request IDs,
+    /// digests or any actual provider evidence. No state is initialized.
+    pub fn summary(&self) -> Result<RelayAttemptSummary> {
+        let mut counts = RelayAttemptSummary {
+            uncertain: 0,
+            mock_completed: 0,
+        };
+        for attempt in self.list()? {
+            match attempt.state() {
+                RelayAttemptState::Uncertain => counts.uncertain += 1,
+                RelayAttemptState::MockCompleted => counts.mock_completed += 1,
+            }
+        }
+        Ok(counts)
     }
     /// Consumes the sealed exact session grant and persists uncertainty
     /// before returning one opaque authority. Any error forbids dispatch.
@@ -398,7 +454,7 @@ impl RelayAttemptJournal {
             return Err(invalid());
         }
         check_lock(&identity.path, &lock)?;
-        if RootIdentity::capture(&self.root)? != *identity {
+        if self.current_identity()? != *identity {
             return Err(invalid());
         }
         Ok(())
@@ -443,7 +499,7 @@ impl RelayAttemptJournal {
         write: bool,
     ) -> Result<File> {
         let identity = &authorization.identity;
-        if RootIdentity::capture(&self.root)? != *identity
+        if self.current_identity()? != *identity
             || authorization.attempt.data.state != RelayAttemptState::Uncertain
             || AttemptBinding::from_grant(&authorization.grant)?
                 != authorization.attempt.data.binding
@@ -459,16 +515,16 @@ impl RelayAttemptJournal {
             FileExt::lock_shared(&lock)?;
         }
         check_lock(&identity.path, &lock)?;
-        if RootIdentity::capture(&self.root)? != *identity {
+        if self.current_identity()? != *identity {
             return Err(invalid());
         }
         Ok(lock)
     }
     fn reserve_binding(&self, binding: AttemptBinding) -> Result<(RootIdentity, RelayAttempt)> {
         binding.validate()?;
-        let identity = RootIdentity::capture(&self.root)?;
+        let identity = self.current_identity()?;
         let lock = lock(&identity.path, true)?.ok_or_else(invalid)?;
-        if RootIdentity::capture(&self.root)? != identity {
+        if self.current_identity()? != identity {
             return Err(invalid());
         }
         let (key, mut attempts) = load(&identity)?;
@@ -512,7 +568,7 @@ impl RelayAttemptJournal {
         temp.write_all(&bytes)?;
         temp.as_file().sync_all()?;
         check_lock(&identity.path, lock)?;
-        if RootIdentity::capture(&self.root)? != *identity {
+        if self.current_identity()? != *identity {
             return Err(invalid());
         }
         temp.persist(identity.path.join(FILE_NAME))
@@ -572,6 +628,122 @@ mod grant_tests {
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         dir
     }
+    #[test]
+    fn bound_journal_detects_replaced_root_before_reservation_and_writes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private_temp();
+        let path = dir.path().join("journal");
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let journal = RelayAttemptJournal::open_bound(&path).unwrap();
+        let registry = RelaySessionRegistry::new().unwrap();
+        let id = "1".repeat(32);
+        let bearer = registry
+            .issue("project", RelayScope::CatalogRead, Duration::from_secs(60))
+            .unwrap();
+        let grant = registry.consume_catalog(&bearer, "project", &id).unwrap();
+        let old = dir.path().join("old");
+        fs::rename(&path, &old).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(journal.reserve(grant).is_err());
+        assert!(journal.summary().is_err());
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&old).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn aggregate_is_historical_read_only_across_mock_backend_restart() {
+        use crate::{
+            provider_usage_receipt::ProviderUsageReceiptStore,
+            relay_mock_backend::MockRelayBackend,
+            relay_protocol::{RelayCatalogRequest, RelayCatalogStatus, RelayRequest},
+        };
+        let dir = private_temp();
+        let journal = RelayAttemptJournal::new(dir.path());
+        let summary = journal.summary().unwrap();
+        assert_eq!(summary.total_count(), 0);
+        assert_eq!(summary.remaining_capacity(), MAX_RELAY_ATTEMPTS);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        let backend = MockRelayBackend::new(dir.path()).unwrap();
+        let project = "fixture-project";
+        let done = "1".repeat(32);
+        let bearer = backend
+            .issue_session(project, RelayScope::CatalogRead, Duration::from_secs(60))
+            .unwrap();
+        let response = backend
+            .handle(
+                &bearer,
+                RelayRequest::Catalog(RelayCatalogRequest::new(project, &done).unwrap()),
+            )
+            .unwrap();
+        assert_eq!(
+            response.catalog_status(),
+            Some(RelayCatalogStatus::MockOnly)
+        );
+        let registry = RelaySessionRegistry::new().unwrap();
+        let pending = "2".repeat(32);
+        let bearer2 = registry
+            .issue(project, RelayScope::CatalogRead, Duration::from_secs(60))
+            .unwrap();
+        drop(
+            journal
+                .reserve(
+                    registry
+                        .consume_catalog(&bearer2, project, &pending)
+                        .unwrap(),
+                )
+                .unwrap(),
+        );
+        drop(backend);
+        drop(registry);
+        let names = [LOCK, KEY, FILE_NAME];
+        let before = names.map(|name| {
+            let path = dir.path().join(name);
+            (
+                fs::read(&path).unwrap(),
+                fs::metadata(path).unwrap().modified().unwrap(),
+            )
+        });
+        let reopened = MockRelayBackend::new(dir.path()).unwrap();
+        let summary = RelayAttemptJournal::new(dir.path()).summary().unwrap();
+        assert_eq!(summary.uncertain_count(), 1);
+        assert_eq!(summary.mock_completed_count(), 1);
+        assert_eq!(summary.total_count(), 2);
+        assert_eq!(summary.remaining_capacity(), MAX_RELAY_ATTEMPTS - 2);
+        assert!(!format!("{summary:?}").contains(&done));
+        assert!(!format!("{summary:?}").contains(project));
+        assert!(
+            ProviderUsageReceiptStore::new(dir.path())
+                .list()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+        let after = names.map(|name| {
+            let path = dir.path().join(name);
+            (
+                fs::read(&path).unwrap(),
+                fs::metadata(path).unwrap().modified().unwrap(),
+            )
+        });
+        assert_eq!(before, after);
+        let fresh = reopened
+            .issue_session(project, RelayScope::CatalogRead, Duration::from_secs(60))
+            .unwrap();
+        for id in [&done, &pending] {
+            assert!(
+                reopened
+                    .handle(
+                        &fresh,
+                        RelayRequest::Catalog(RelayCatalogRequest::new(project, id).unwrap())
+                    )
+                    .is_err()
+            );
+        }
+        assert_eq!(journal.summary().unwrap(), summary);
+    }
+
     #[test]
     fn reservation_rechecks_exact_current_state_in_same_root() {
         let dir = private_temp();
@@ -856,29 +1028,38 @@ mod grant_tests {
         let path = dir.path().join(FILE_NAME);
         let original = fs::read(&path).unwrap();
         assert!(store.reserve_binding(binding(1000)).is_err());
+        assert_eq!(
+            store.summary().unwrap().uncertain_count(),
+            MAX_RELAY_ATTEMPTS
+        );
+        assert_eq!(store.summary().unwrap().remaining_capacity(), 0);
         assert_eq!(original, fs::read(&path).unwrap());
         let other = private_temp();
         for name in [KEY, FILE_NAME, LOCK] {
             fs::copy(dir.path().join(name), other.path().join(name)).unwrap();
         }
         assert!(RelayAttemptJournal::new(other.path()).list().is_err());
+        assert!(RelayAttemptJournal::new(other.path()).summary().is_err());
         let mut value: serde_json::Value = serde_json::from_slice(&original).unwrap();
         value["attempts"][0]["binding"]["review_digest"] = "b".repeat(64).into();
         let tampered = serde_json::to_vec(&value).unwrap();
         fs::write(&path, &tampered).unwrap();
         assert!(store.list().is_err());
+        assert!(store.summary().is_err());
         assert!(store.reserve_binding(binding(1000)).is_err());
         assert_eq!(fs::read(&path).unwrap(), tampered);
         fs::write(&path, &original).unwrap();
         let key = fs::read(dir.path().join(KEY)).unwrap();
         fs::remove_file(dir.path().join(KEY)).unwrap();
         assert!(store.list().is_err());
+        assert!(store.summary().is_err());
         assert!(store.reserve_binding(binding(1000)).is_err());
         assert!(!dir.path().join(KEY).exists());
         fs::copy(other.path().join(KEY), dir.path().join(KEY)).unwrap();
         assert_eq!(fs::read(dir.path().join(KEY)).unwrap(), key);
         fs::remove_file(dir.path().join(LOCK)).unwrap();
         assert!(store.list().is_err());
+        assert!(store.summary().is_err());
         assert!(store.reserve_binding(binding(1000)).is_err());
         assert!(!dir.path().join(LOCK).exists());
         assert_eq!(original, fs::read(&path).unwrap());
@@ -890,6 +1071,7 @@ mod grant_tests {
         let store = RelayAttemptJournal::new(dir.path());
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
         assert!(store.list().is_err());
+        assert!(store.summary().is_err());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(dir.path().join(KEY), [0u8; 32]).unwrap();
