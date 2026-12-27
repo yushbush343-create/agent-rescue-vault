@@ -36,6 +36,9 @@ enum Screen {
     RemoteTreeWaiting,
     RemoteTreeResult,
     HistoricalCheckoutReview,
+    CheckoutConsent,
+    CheckoutPending,
+    CheckoutResult,
     AssociationAnchor,
     AssociationReview,
     AssociationSaved,
@@ -172,6 +175,9 @@ enum Command {
     ClearCheckoutSelection,
     HistoricalCheckoutPage(usize),
     CancelHistoricalCheckout,
+    PrepareCheckoutPublication,
+    ConfirmCheckoutPublication,
+    LeaveCheckoutPublication,
     BeginPublicNote,
     CancelPublicNote,
     GitNotePage(usize),
@@ -782,6 +788,176 @@ struct LocalCheckoutReview {
     visited: Vec<bool>,
     page: usize,
 }
+#[derive(Clone, PartialEq, Eq)]
+struct CheckoutExpected {
+    leaf: String,
+    digest: String,
+    notes: usize,
+    bytes: usize,
+}
+impl CheckoutExpected {
+    fn from_plan(plan: &rescue_core::git_checkout_rehearsal::PrivateCheckoutPlan) -> Self {
+        let m = plan.manifest();
+        Self {
+            leaf: m.destination_id().into(),
+            digest: plan.digest().into(),
+            notes: m.entries().len(),
+            bytes: m.entries().iter().map(|e| e.byte_count()).sum(),
+        }
+    }
+    fn matches(&self, r: &rescue_core::git_checkout_journal::CheckoutAttempt) -> bool {
+        self.leaf == r.destination_id()
+            && self.digest == r.digest()
+            && self.notes == r.note_count()
+            && self.bytes == r.byte_count()
+    }
+}
+#[derive(PartialEq, Eq)]
+struct CheckoutRootStamp {
+    canonical: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+impl CheckoutRootStamp {
+    fn capture(root: &std::path::Path) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let canonical = std::fs::canonicalize(root).ok()?;
+            let m = std::fs::metadata(&canonical).ok()?;
+            if !m.is_dir() {
+                return None;
+            }
+            Some(Self {
+                canonical,
+                dev: m.dev(),
+                ino: m.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = root;
+            None
+        }
+    }
+}
+struct CheckoutWork {
+    root: PathBuf,
+    stamp: CheckoutRootStamp,
+    project: Option<(String, u64)>,
+    plan: rescue_core::git_checkout_rehearsal::PrivateCheckoutPlan,
+    digest: String,
+}
+enum CheckoutOutcome {
+    NotStarted,
+    Uncertain,
+    Report(rescue_core::git_checkout_journal::CheckoutAttempt),
+}
+impl CheckoutWork {
+    fn run(self) -> CheckoutOutcome {
+        if CheckoutRootStamp::capture(&self.root).as_ref() != Some(&self.stamp)
+            || self.project.as_ref().is_some_and(|(id, rev)| {
+                !Store::new(self.root.join("state"))
+                    .load(id)
+                    .is_ok_and(|p| p.revision() == *rev)
+            })
+        {
+            return CheckoutOutcome::NotStarted;
+        }
+        let Ok(root) = rescue_core::checkout_private_root::PrivateCheckoutRoot::prepare(&self.root)
+        else {
+            return CheckoutOutcome::Uncertain;
+        };
+        if CheckoutRootStamp::capture(&self.root).as_ref() != Some(&self.stamp) {
+            return CheckoutOutcome::Uncertain;
+        }
+        match rescue_core::git_checkout_journal::execute_private_checkout(
+            &root,
+            self.plan,
+            &self.digest,
+        ) {
+            Ok(r) => CheckoutOutcome::Report(r),
+            Err(_) => CheckoutOutcome::Uncertain,
+        }
+    }
+}
+enum CheckoutPhase {
+    Pending(Box<CheckoutWork>),
+    Running { abandoned: bool },
+    Ready(CheckoutOutcome),
+}
+#[derive(Default)]
+struct CheckoutWorkerRegistry {
+    slot: Option<(NoteWorkerToken, CheckoutPhase)>,
+}
+impl CheckoutWorkerRegistry {
+    fn register(&mut self, token: NoteWorkerToken, work: CheckoutWork) -> bool {
+        if self.slot.is_some() || token.session <= 0 || token.request <= 0 {
+            return false;
+        }
+        self.slot = Some((token, CheckoutPhase::Pending(Box::new(work))));
+        true
+    }
+    fn claim(&mut self, token: NoteWorkerToken) -> Option<Box<CheckoutWork>> {
+        if !self
+            .slot
+            .as_ref()
+            .is_some_and(|(id, p)| *id == token && matches!(p, CheckoutPhase::Pending(_)))
+        {
+            return None;
+        }
+        let (_, CheckoutPhase::Pending(work)) = self.slot.take()? else {
+            return None;
+        };
+        self.slot = Some((token, CheckoutPhase::Running { abandoned: false }));
+        Some(work)
+    }
+    fn finish(&mut self, token: NoteWorkerToken, outcome: CheckoutOutcome) {
+        if let Some((id, CheckoutPhase::Running { abandoned })) = &self.slot
+            && *id == token
+        {
+            if *abandoned {
+                self.slot = None;
+            } else {
+                self.slot = Some((token, CheckoutPhase::Ready(outcome)));
+            }
+        }
+    }
+    fn take(&mut self, token: NoteWorkerToken) -> Option<CheckoutOutcome> {
+        if !self
+            .slot
+            .as_ref()
+            .is_some_and(|(id, p)| *id == token && matches!(p, CheckoutPhase::Ready(_)))
+        {
+            return None;
+        }
+        match self.slot.take() {
+            Some((_, CheckoutPhase::Ready(outcome))) => Some(outcome),
+            _ => None,
+        }
+    }
+    fn cancel(&mut self, token: NoteWorkerToken) {
+        if let Some((id, p)) = &mut self.slot
+            && *id == token
+        {
+            if let CheckoutPhase::Running { abandoned } = p {
+                *abandoned = true;
+            } else {
+                self.slot = None;
+            }
+        }
+    }
+    fn discard_session(&mut self, session: i64) {
+        if let Some((id, _)) = &self.slot
+            && id.session == session
+        {
+            self.cancel(*id);
+        }
+    }
+}
+#[cfg(target_os = "android")]
+static CHECKOUT_WORKER: std::sync::LazyLock<std::sync::Mutex<CheckoutWorkerRegistry>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(CheckoutWorkerRegistry::default()));
 struct LocalGitNoteReview {
     candidate: GitNoteCandidate,
     digest: String,
@@ -1169,6 +1345,11 @@ struct Controller {
     tree_request_id: Option<i64>,
     tree_snapshot: Option<TypedTreeSnapshot>,
     historical_checkout: Option<LocalCheckoutReview>,
+    checkout_stamp: Option<CheckoutRootStamp>,
+    checkout_pending: Option<i64>,
+    checkout_work: Option<CheckoutWork>,
+    checkout_expected: Option<CheckoutExpected>,
+    checkout_outcome: Option<CheckoutOutcome>,
     checkout_selection: Option<CheckoutSelectionDraft>,
     tree_report: Option<PublicTreeReport>,
     tree_notice: String,
@@ -1289,6 +1470,11 @@ impl Controller {
             tree_request_id: None,
             tree_snapshot: None,
             historical_checkout: None,
+            checkout_stamp: None,
+            checkout_pending: None,
+            checkout_work: None,
+            checkout_expected: None,
+            checkout_outcome: None,
             checkout_selection: None,
             tree_report: None,
             tree_notice: String::new(),
@@ -1354,6 +1540,9 @@ impl Controller {
                 }
             }
             Screen::HistoricalCheckoutReview => Command::CancelHistoricalCheckout,
+            Screen::CheckoutConsent | Screen::CheckoutPending | Screen::CheckoutResult => {
+                Command::LeaveCheckoutPublication
+            }
             Screen::RemoteTreeReview | Screen::RemoteTreeWaiting | Screen::RemoteTreeResult => {
                 Command::CancelRemoteTree
             }
@@ -1538,8 +1727,24 @@ impl Controller {
         if screen != Screen::RemoteTreeResult {
             self.checkout_selection = None;
         }
-        if screen != Screen::HistoricalCheckoutReview {
+        if !matches!(
+            screen,
+            Screen::HistoricalCheckoutReview | Screen::CheckoutConsent
+        ) {
             self.historical_checkout = None;
+        }
+        if screen != Screen::CheckoutConsent {
+            self.checkout_stamp = None;
+        }
+        if screen != Screen::CheckoutPending {
+            self.checkout_pending = None;
+            self.checkout_work = None;
+        }
+        if !matches!(screen, Screen::CheckoutPending | Screen::CheckoutResult) {
+            self.checkout_expected = None;
+        }
+        if screen != Screen::CheckoutResult {
+            self.checkout_outcome = None;
         }
         if screen != Screen::VaultSourceReview {
             self.vault_review = None;
@@ -1628,6 +1833,7 @@ impl Controller {
             screen,
             Screen::RemoteTreeResult
                 | Screen::HistoricalCheckoutReview
+                | Screen::CheckoutConsent
                 | Screen::AssociationAnchor
                 | Screen::AssociationReview
                 | Screen::AssociationSaved
@@ -1646,6 +1852,7 @@ impl Controller {
                 | Screen::RemoteTreeWaiting
                 | Screen::RemoteTreeResult
                 | Screen::HistoricalCheckoutReview
+                | Screen::CheckoutConsent
                 | Screen::AssociationAnchor
                 | Screen::AssociationReview
                 | Screen::AssociationSaved
@@ -1676,6 +1883,7 @@ impl Controller {
                 | Screen::RemoteTreeWaiting
                 | Screen::RemoteTreeResult
                 | Screen::HistoricalCheckoutReview
+                | Screen::CheckoutConsent
                 | Screen::AssociationAnchor
                 | Screen::AssociationReview
                 | Screen::AssociationSaved
@@ -2230,7 +2438,7 @@ impl Controller {
             .ok_or(rescue_core::RescueError::Invalid(
                 "typed snapshot unavailable",
             ))?;
-        let destination = format!("checkout-preview-{}", next_public_note_request()?);
+        let destination = rescue_core::git_checkout_journal::generate_destination_id()?;
         let selections = picks
             .iter()
             .map(|p| rescue_core::git_checkout_rehearsal::CheckoutSelection {
@@ -2326,8 +2534,13 @@ impl Controller {
     // Called before the first resume/configuration redraw. While paused Java
     // detaches/protects the old hierarchy; Rust drops the plan on resume/destroy.
     fn discard_checkout_review(&mut self) -> bool {
-        if self.screen == Screen::HistoricalCheckoutReview
-            || self.historical_checkout.is_some()
+        if matches!(
+            self.screen,
+            Screen::HistoricalCheckoutReview
+                | Screen::CheckoutConsent
+                | Screen::CheckoutPending
+                | Screen::CheckoutResult
+        ) || self.historical_checkout.is_some()
             || self.checkout_selection.is_some()
         {
             self.choose_screen(Screen::SyncReadiness);
@@ -2335,6 +2548,58 @@ impl Controller {
         } else {
             false
         }
+    }
+
+    fn checkout_complete(&self, r: &LocalCheckoutReview) -> bool {
+        if r.ranges.is_empty()
+            || r.ranges.len() != r.visited.len()
+            || r.note_indices.len() != r.ranges.len()
+            || r.page + 1 != r.ranges.len()
+            || !r.visited.iter().all(|v| *v)
+            || !self.checkout_review_current(r)
+        {
+            return false;
+        }
+        let mut offset = 0;
+        for i in 0..r.picks.len() {
+            let Some(ranges) = r
+                .plan
+                .review_note_body(i)
+                .and_then(bounded_inert_note_ranges)
+            else {
+                return false;
+            };
+            let end = offset + ranges.len();
+            if r.ranges.get(offset..end) != Some(ranges.as_slice())
+                || !r
+                    .note_indices
+                    .get(offset..end)
+                    .is_some_and(|indices| indices.iter().all(|n| *n == i))
+            {
+                return false;
+            }
+            offset = end;
+        }
+        offset == r.ranges.len()
+    }
+    fn finish_checkout_publication(&mut self, id: i64, outcome: Option<CheckoutOutcome>) {
+        if self.screen != Screen::CheckoutPending || self.checkout_pending != Some(id) {
+            return;
+        }
+        let outcome = match outcome {
+            Some(CheckoutOutcome::Report(r))
+                if self
+                    .checkout_expected
+                    .as_ref()
+                    .is_some_and(|expected| expected.matches(&r)) =>
+            {
+                CheckoutOutcome::Report(r)
+            }
+            Some(CheckoutOutcome::NotStarted) => CheckoutOutcome::NotStarted,
+            _ => CheckoutOutcome::Uncertain,
+        };
+        self.checkout_outcome = Some(outcome);
+        self.choose_screen(Screen::CheckoutResult);
     }
 
     fn finish_public_note(
@@ -4195,6 +4460,73 @@ impl Controller {
                     r.visited[page] = true;
                 }
             }
+            Command::PrepareCheckoutPublication => {
+                if self.screen != Screen::HistoricalCheckoutReview
+                    || !self.historical_checkout.as_ref().is_some_and(|r| {
+                        self.checkout_complete(r)
+                            && self
+                                .checkout_project_identity()
+                                .is_ok_and(|p| p == r.project)
+                    })
+                {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "open every exact review page before separate publication consent",
+                    ));
+                }
+                self.checkout_stamp = Some(CheckoutRootStamp::capture(&self.root).ok_or(
+                    rescue_core::RescueError::Invalid("private root unavailable"),
+                )?);
+                self.choose_screen(Screen::CheckoutConsent);
+            }
+            Command::ConfirmCheckoutPublication => {
+                if self.screen != Screen::CheckoutConsent {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "separate publication consent required",
+                    ));
+                }
+                if !self.historical_checkout.as_ref().is_some_and(|r| {
+                    self.checkout_complete(r)
+                        && self
+                            .checkout_project_identity()
+                            .is_ok_and(|p| p == r.project)
+                }) || CheckoutRootStamp::capture(&self.root).as_ref()
+                    != self.checkout_stamp.as_ref()
+                {
+                    self.discard_checkout_review();
+                    return Err(rescue_core::RescueError::Invalid(
+                        "publication scope changed; nothing dispatched",
+                    ));
+                }
+                let stamp = self
+                    .checkout_stamp
+                    .take()
+                    .ok_or(rescue_core::RescueError::Invalid(
+                        "private root consent unavailable",
+                    ))?;
+                let r = self.historical_checkout.take().unwrap();
+                let id = next_public_note_request()?;
+                self.checkout_expected = Some(CheckoutExpected::from_plan(&r.plan));
+                self.checkout_work = Some(CheckoutWork {
+                    root: self.root.clone(),
+                    stamp,
+                    project: r.project,
+                    plan: r.plan,
+                    digest: r.digest,
+                });
+                self.checkout_pending = Some(id);
+                self.choose_screen(Screen::CheckoutPending);
+            }
+            Command::LeaveCheckoutPublication => {
+                if !matches!(
+                    self.screen,
+                    Screen::CheckoutConsent | Screen::CheckoutPending | Screen::CheckoutResult
+                ) {
+                    return Err(rescue_core::RescueError::Invalid(
+                        "publication screen closed",
+                    ));
+                }
+                self.choose_screen(Screen::SyncReadiness);
+            }
             Command::CancelHistoricalCheckout => {
                 if self.screen != Screen::HistoricalCheckoutReview {
                     return Err(rescue_core::RescueError::Invalid("checkout preview closed"));
@@ -5120,6 +5452,9 @@ impl Controller {
                         | Screen::RemoteTreeWaiting
                         | Screen::RemoteTreeResult
                         | Screen::HistoricalCheckoutReview
+                        | Screen::CheckoutConsent
+                        | Screen::CheckoutPending
+                        | Screen::CheckoutResult
                         | Screen::AssociationAnchor
                         | Screen::AssociationReview
                         | Screen::AssociationSaved
@@ -5394,6 +5729,9 @@ impl Controller {
             Screen::RemoteTreeWaiting => "Git tree inspection",
             Screen::RemoteTreeResult => "Git tree result",
             Screen::HistoricalCheckoutReview => "Review historical checkout plan",
+            Screen::CheckoutConsent => "Confirm isolated checkout publication",
+            Screen::CheckoutPending => "Private checkout publication pending",
+            Screen::CheckoutResult => "Private checkout publication result",
             Screen::AssociationAnchor => "Choose vault association anchor",
             Screen::AssociationReview => "Review vault association",
             Screen::AssociationSaved => "Vault association saved",
@@ -6143,7 +6481,7 @@ impl Controller {
             }
             Screen::HistoricalCheckoutReview => {
                 p.heading("Exact selected historical Markdown subset");
-                p.secondary("Read-only generated plan. No full worktree, filesystem destination, extraction, storage, network request, sync or remote write. Nothing will be published from this screen.");
+                p.secondary("Read-only generated plan. Nothing is published from this screen. A separate explicit consent can publish this exact subset inside fixed app-private storage only.");
                 if let Some(r) = &self.historical_checkout
                     && self.checkout_review_current(r)
                 {
@@ -6174,10 +6512,10 @@ impl Controller {
                         pick.blob_id, pick.byte_count
                     ));
                     p.text(format!(
-                        "Generated destination label (preview only): {}",
+                        "Generated private destination ID (preview only): {}",
                         m.destination_id()
                     ));
-                    p.secondary("No actual folder selected or created. The label is not an accessible path.");
+                    p.secondary("No folder created yet. Publication would use the fixed isolated app-private checkout parent, never a user path.");
                     p.secondary(format!("Plan digest: {}", r.digest));
                     p.heading(format!("Review page {} of {}", r.page + 1, r.ranges.len()));
                     p.secondary(format!(
@@ -6213,6 +6551,12 @@ impl Controller {
                     }
                     if r.visited.iter().all(|v| *v) {
                         p.secondary("Every preview page opened. Read-only preview complete; nothing saved or approved for publication.");
+                        if self.checkout_complete(r) {
+                            p.button(
+                                "Continue to separate publication consent",
+                                Command::PrepareCheckoutPublication,
+                            );
+                        }
                     }
                 } else {
                     p.text(
@@ -6223,6 +6567,85 @@ impl Controller {
                     "Discard preview and return to tree",
                     Command::CancelHistoricalCheckout,
                 );
+            }
+            Screen::CheckoutConsent => {
+                p.heading("Publish exact reviewed subset?");
+                if let Some(r) = &self.historical_checkout
+                    && self.checkout_complete(r)
+                {
+                    let m = r.plan.manifest();
+                    p.text(format!(
+                        "Historical source: {}/{} · {:?}",
+                        safe_context_text(m.owner()),
+                        safe_context_text(m.repo()),
+                        safe_context_text(m.branch())
+                    ));
+                    p.secondary(format!("Commit: {}", m.commit_id()));
+                    p.text(format!("Destination ID: {}", m.destination_id()));
+                    p.secondary(format!(
+                        "{} notes · {} exact UTF-8 bytes",
+                        r.picks.len(),
+                        r.picks.iter().map(|p| p.byte_count).sum::<usize>()
+                    ));
+                    p.secondary(format!("Plan digest: {}", r.digest));
+                    p.secondary("Creates only this selected historical Markdown subset in fixed isolated app-private storage. No full worktree, overwrite, source change, export, remote operation or sync. The result may be uncertain if interrupted; no automatic retry.");
+                    p.button(
+                        "Confirm publish exact isolated subset",
+                        Command::ConfirmCheckoutPublication,
+                    );
+                }
+                p.button(
+                    "Discard without publication",
+                    Command::LeaveCheckoutPublication,
+                );
+            }
+            Screen::CheckoutPending => {
+                p.heading("One confirmed private publication pending");
+                p.secondary("The worker may already be writing. Leaving suppresses this screen, not necessarily publication. No automatic retry; journal evidence may remain.");
+                p.button(
+                    "Leave (outcome may be uncertain)",
+                    Command::LeaveCheckoutPublication,
+                );
+            }
+            Screen::CheckoutResult => {
+                use rescue_core::git_checkout_journal::{
+                    CheckoutPublication, CheckoutReadbackStatus,
+                };
+                if let Some(expected) = &self.checkout_expected {
+                    p.text(format!("Destination ID: {}", expected.leaf));
+                    p.secondary(format!(
+                        "{} notes · {} bytes",
+                        expected.notes, expected.bytes
+                    ));
+                }
+                match &self.checkout_outcome {
+                    Some(CheckoutOutcome::Report(r)) => {
+                        p.heading(match r.publication() {
+                            CheckoutPublication::Uncertain => "Publication uncertain",
+                            CheckoutPublication::ReportedPublishedDurabilityUnknown => {
+                                "Publication reported; durability unknown"
+                            }
+                            CheckoutPublication::ReportedPublishedDurabilityConfirmed => {
+                                "Publication reported; durability confirmed"
+                            }
+                        });
+                        p.secondary(match r.readback() {
+                            CheckoutReadbackStatus::NotObserved => "Readback not observed",
+                            CheckoutReadbackStatus::ExactSubsetObserved => {
+                                "Exact subset independently observed"
+                            }
+                            CheckoutReadbackStatus::VerificationFailed => {
+                                "Readback verification failed"
+                            }
+                        });
+                    }
+                    Some(CheckoutOutcome::NotStarted) => {
+                        p.text("Worker did not execute publication. Nothing dispatched.")
+                    }
+                    _ => p.text("Publication status unknown; check local journal history when available. Do not retry automatically."),
+                }
+                p.secondary("Historical private evidence only. Not a live Git worktree, remote update or sync.");
+                p.button("Back to Sync readiness", Command::LeaveCheckoutPublication);
             }
             Screen::AssociationAnchor | Screen::AssociationReview | Screen::AssociationSaved => {
                 p.heading("Vault association assertion");
@@ -8743,6 +9166,11 @@ mod jni_bridge {
                 SESSION.with(|slot| {
                     let mut current = slot.borrow_mut();
                     if let Some(old) = current.as_ref()
+                        && let Ok(mut registry) = CHECKOUT_WORKER.lock()
+                    {
+                        registry.discard_session(old.id);
+                    }
+                    if let Some(old) = current.as_ref()
                         && let Ok(mut registry) = TREE_WORKER.lock()
                     {
                         registry.discard_session(old.id);
@@ -8786,6 +9214,8 @@ mod jni_bridge {
                             .and_then(|i| s.commands.get(i))
                             .cloned()
                     {
+                        let checkout_launch=matches!(command,Command::ConfirmCheckoutPublication)&&s.controller.checkout_pending.is_none();
+                        let checkout_was_pending=s.controller.checkout_pending;
                         let launch = matches!(command, Command::BeginExport)
                             && s.controller.export_stage == 0;
                         let open =
@@ -8807,6 +9237,11 @@ mod jni_bridge {
                         #[cfg(feature="authenticated-git")]
                         let auth_was_pending=s.controller.auth_pending;
                         s.controller.execute(command, value);
+                        if let Some(id)=checkout_was_pending&&s.controller.checkout_pending!=Some(id)&&let Ok(mut registry)=CHECKOUT_WORKER.lock(){registry.cancel(NoteWorkerToken{session,request:id});}
+                        if checkout_launch&&let Some(id)=s.controller.checkout_pending{
+                            let registered=s.controller.checkout_work.take().is_some_and(|work|CHECKOUT_WORKER.lock().is_ok_and(|mut r|r.register(NoteWorkerToken{session,request:id},work)));
+                            if !registered{s.controller.finish_checkout_publication(id,Some(CheckoutOutcome::NotStarted));}
+                        }
                         #[cfg(feature="authenticated-git")]
                         {
                             if let Some(id)=auth_was_pending && s.controller.auth_pending!=Some(id) && let Some(token)=auth_token(session,id) && let Ok(mut registry)=AUTH_WORKER.lock(){registry.cancel(token);}
@@ -8837,7 +9272,12 @@ mod jni_bridge {
                                 s.controller.finish_public_note(id, None, 2);
                             }
                         }
-                        render(env, &activity, s)?;
+                        if let Err(error)=render(env,&activity,s){
+                            if checkout_launch&&let Some(id)=s.controller.checkout_pending{if let Ok(mut registry)=CHECKOUT_WORKER.lock(){registry.cancel(NoteWorkerToken{session,request:id});}s.controller.finish_checkout_publication(id,Some(CheckoutOutcome::NotStarted));}
+                            return Err(error);
+                        }
+                        if checkout_was_pending.is_some()&&s.controller.checkout_pending.is_none(){env.call_method(&activity,jni_str!("discardPrivateCheckout"),jni_sig!("()V"),&[])?.v()?;}
+                        if checkout_launch&&let Some(id)=s.controller.checkout_pending{if let Err(error)=env.call_method(&activity,jni_str!("beginPrivateCheckout"),jni_sig!("(J)V"),&[JValue::Long(id)]).and_then(|v|v.v()){if let Ok(mut registry)=CHECKOUT_WORKER.lock(){registry.cancel(NoteWorkerToken{session,request:id});}s.controller.finish_checkout_publication(id,None);return Err(error);}}
                         if note_was_pending.is_some() && s.controller.public_note_pending.is_none() {
                             env.call_method(&activity, jni_str!("discardPublicNoteFetch"), jni_sig!("()V"), &[])?.v()?;
                         }
@@ -9494,6 +9934,56 @@ mod jni_bridge {
             .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
     }
     #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_agentrescue_mobile_RescueActivity_nativeRunPrivateCheckout<
+        'a,
+    >(
+        _env: EnvUnowned<'a>,
+        _activity: JObject<'a>,
+        session: jlong,
+        request: jlong,
+    ) {
+        let token = NoteWorkerToken { session, request };
+        let work = CHECKOUT_WORKER.lock().ok().and_then(|mut r| r.claim(token));
+        if let Some(work) = work {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.run()))
+                .unwrap_or(CheckoutOutcome::Uncertain);
+            if let Ok(mut r) = CHECKOUT_WORKER.lock() {
+                r.finish(token, outcome);
+            }
+        }
+    }
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_agentrescue_mobile_RescueActivity_nativePrivateCheckoutResult<
+        'a,
+    >(
+        mut owner: EnvUnowned<'a>,
+        activity: JObject<'a>,
+        session: jlong,
+        request: jlong,
+    ) {
+        owner
+            .with_env(|env| -> jni::errors::Result<()> {
+                let token = NoteWorkerToken { session, request };
+                let outcome = CHECKOUT_WORKER.lock().ok().and_then(|mut r| {
+                    let outcome = r.take(token);
+                    if outcome.is_none() {
+                        r.cancel(token);
+                    }
+                    outcome
+                });
+                SESSION.with(|slot| {
+                    if let Some(s) = slot.borrow_mut().as_mut().filter(|s| {
+                        s.id == session && s.controller.checkout_pending == Some(request)
+                    }) {
+                        s.controller.finish_checkout_publication(request, outcome);
+                        render(env, &activity, s)?;
+                    }
+                    Ok(())
+                })
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    }
+    #[unsafe(no_mangle)]
     pub extern "system" fn Java_dev_agentrescue_mobile_RescueActivity_nativeConfiguration<'a>(
         mut owner: EnvUnowned<'a>,
         activity: JObject<'a>,
@@ -9506,6 +9996,14 @@ mod jni_bridge {
                     let mut current = slot.borrow_mut();
                     if let Some(s) = current.as_mut().filter(|s| s.id == session) {
                         s.controller.system_dark = dark;
+                        if let Some(id) = s.controller.checkout_pending
+                            && let Ok(mut registry) = CHECKOUT_WORKER.lock()
+                        {
+                            registry.cancel(NoteWorkerToken {
+                                session,
+                                request: id,
+                            });
+                        }
                         s.controller.discard_checkout_review();
                         #[cfg(feature = "authenticated-git")]
                         {
@@ -9554,12 +10052,30 @@ mod jni_bridge {
                 SESSION.with(|slot| {
                     let mut current = slot.borrow_mut();
                     if let Some(s) = current.as_mut().filter(|s| s.id == session) {
+                        let checkout_was_pending = s.controller.checkout_pending;
                         let vault_was_pending = s.controller.vault_pending.is_some();
                         let tree_was_pending = s.controller.tree_request_id;
                         let note_was_pending = s.controller.public_note_pending;
                         #[cfg(feature = "authenticated-git")]
                         let auth_was_pending = s.controller.auth_pending;
                         if s.controller.back() {
+                            if let Some(id) = checkout_was_pending
+                                && s.controller.checkout_pending != Some(id)
+                            {
+                                if let Ok(mut registry) = CHECKOUT_WORKER.lock() {
+                                    registry.cancel(NoteWorkerToken {
+                                        session,
+                                        request: id,
+                                    });
+                                }
+                                env.call_method(
+                                    &activity,
+                                    jni_str!("discardPrivateCheckout"),
+                                    jni_sig!("()V"),
+                                    &[],
+                                )?
+                                .v()?;
+                            }
                             #[cfg(feature = "authenticated-git")]
                             if let Some(id) = auth_was_pending
                                 && s.controller.auth_pending != Some(id)
@@ -9644,16 +10160,25 @@ mod jni_bridge {
                 SESSION.with(|slot| {
                     let mut current = slot.borrow_mut();
                     if let Some(s) = current.as_mut().filter(|s| s.id == session)
-                        && (s.controller.discard_checkout_review()
-                            || matches!(
-                                s.controller.screen,
-                                Screen::Main
-                                    | Screen::Projects
-                                    | Screen::Recovery
-                                    | Screen::Memory
-                                    | Screen::SyncReadiness
-                                    | Screen::Notes
-                            ))
+                        && ({
+                            if let Some(id) = s.controller.checkout_pending
+                                && let Ok(mut registry) = CHECKOUT_WORKER.lock()
+                            {
+                                registry.cancel(NoteWorkerToken {
+                                    session,
+                                    request: id,
+                                });
+                            }
+                            s.controller.discard_checkout_review()
+                        } || matches!(
+                            s.controller.screen,
+                            Screen::Main
+                                | Screen::Projects
+                                | Screen::Recovery
+                                | Screen::Memory
+                                | Screen::SyncReadiness
+                                | Screen::Notes
+                        ))
                         && !s.controller.import_pending
                     {
                         if s.controller.screen == Screen::Projects {
@@ -9687,6 +10212,9 @@ mod jni_bridge {
     ) {
         owner
             .with_env(|env| -> jni::errors::Result<()> {
+                if let Ok(mut registry) = CHECKOUT_WORKER.lock() {
+                    registry.discard_session(session);
+                }
                 if let Ok(mut registry) = TREE_WORKER.lock() {
                     registry.discard_session(session);
                 }
@@ -11109,6 +11637,118 @@ mod tests {
     }
 
     #[test]
+    fn isolated_checkout_publication_requires_consent_and_exact_worker_token() {
+        use rescue_core::git_checkout_journal::{CheckoutPublication, CheckoutReadbackStatus};
+        let tmp = tempfile::tempdir().unwrap();
+        // A caller-owned fixture root only, never a real user filesystem.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut c = Controller::new(tmp.path(), true);
+        command(&mut c, Command::Screen(Screen::NewProject), "");
+        command(&mut c, Command::CreateProject, "Publication fixture");
+        let (request, snapshot) = typed_tree_fixture();
+        set_typed_tree(&mut c, request, snapshot);
+        let pick = c.current_note_pick("Note.md").unwrap();
+        command(
+            &mut c,
+            Command::ReviewHistoricalCheckout(pick.path, pick.blob_id),
+            "",
+        );
+        c.execute(Command::ConfirmCheckoutPublication, String::new());
+        assert!(!c.error.is_empty());
+        assert!(
+            !tmp.path()
+                .join(rescue_core::checkout_private_root::PRIVATE_CHECKOUT_DIRECTORY)
+                .exists()
+        );
+        let pages = c.historical_checkout.as_ref().unwrap().ranges.len();
+        for i in 1..pages {
+            command(&mut c, Command::HistoricalCheckoutPage(i), "");
+        }
+        command(&mut c, Command::PrepareCheckoutPublication, "");
+        assert_eq!(c.screen, Screen::CheckoutConsent);
+        assert!(
+            !tmp.path()
+                .join(rescue_core::checkout_private_root::PRIVATE_CHECKOUT_DIRECTORY)
+                .exists()
+        );
+        command(&mut c, Command::ConfirmCheckoutPublication, "");
+        let id = c.checkout_pending.unwrap();
+        let token = NoteWorkerToken {
+            session: 1,
+            request: id,
+        };
+        let wrong = NoteWorkerToken {
+            session: 2,
+            request: id,
+        };
+        let mut registry = CheckoutWorkerRegistry::default();
+        assert!(registry.register(token, c.checkout_work.take().unwrap()));
+        assert!(registry.claim(wrong).is_none());
+        let work = registry.claim(token).unwrap();
+        assert!(registry.claim(token).is_none());
+        let outcome = work.run();
+        registry.finish(token, outcome);
+        assert!(registry.take(wrong).is_none());
+        c.finish_checkout_publication(id + 1, None);
+        assert_eq!(c.screen, Screen::CheckoutPending);
+        c.finish_checkout_publication(id, registry.take(token));
+        assert_eq!(c.screen, Screen::CheckoutResult);
+        let Some(CheckoutOutcome::Report(r)) = &c.checkout_outcome else {
+            panic!("expected typed report");
+        };
+        assert_eq!(
+            r.publication(),
+            CheckoutPublication::ReportedPublishedDurabilityConfirmed
+        );
+        assert_eq!(r.readback(), CheckoutReadbackStatus::ExactSubsetObserved);
+        assert_eq!(
+            std::fs::read(
+                tmp.path()
+                    .join(rescue_core::checkout_private_root::PRIVATE_CHECKOUT_DIRECTORY)
+                    .join(r.destination_id())
+                    .join("Note.md")
+            )
+            .unwrap(),
+            b"fixture note\n"
+        );
+        assert!(c.memory_library().list().unwrap().is_empty());
+        assert!(registry.claim(token).is_none());
+        command(&mut c, Command::LeaveCheckoutPublication, "");
+        assert!(c.checkout_outcome.is_none() && c.checkout_expected.is_none());
+        let (request, snapshot) = typed_tree_fixture();
+        set_typed_tree(&mut c, request, snapshot);
+        let pick = c.current_note_pick("Note.md").unwrap();
+        command(
+            &mut c,
+            Command::ReviewHistoricalCheckout(pick.path, pick.blob_id),
+            "",
+        );
+        command(&mut c, Command::PrepareCheckoutPublication, "");
+        command(&mut c, Command::ConfirmCheckoutPublication, "");
+        let id = c.checkout_pending.unwrap();
+        let token = NoteWorkerToken {
+            session: 1,
+            request: id,
+        };
+        let leaf = c.checkout_expected.as_ref().unwrap().leaf.clone();
+        assert!(registry.register(token, c.checkout_work.take().unwrap()));
+        registry.discard_session(2);
+        registry.discard_session(1);
+        assert!(registry.claim(token).is_none());
+        command(&mut c, Command::LeaveCheckoutPublication, "");
+        assert!(
+            !tmp.path()
+                .join(rescue_core::checkout_private_root::PRIVATE_CHECKOUT_DIRECTORY)
+                .join(leaf)
+                .exists()
+        );
+    }
+
+    #[test]
     fn multi_checkout_selection_is_reversible_bounded_ordered_and_inert() {
         let tmp = tempfile::tempdir().unwrap();
         let mut c = Controller::new(tmp.path(), true);
@@ -11279,7 +11919,7 @@ mod tests {
         let r = c.historical_checkout.as_ref().unwrap();
         let m = r.plan.manifest();
         let destination = m.destination_id().to_owned();
-        assert!(destination.starts_with("checkout-preview-"));
+        assert!(destination.starts_with("subset-"));
         assert_eq!(m.entries().len(), 1);
         assert_eq!(m.entries()[0].path(), path);
         assert_eq!(m.entries()[0].blob_id(), blob);
