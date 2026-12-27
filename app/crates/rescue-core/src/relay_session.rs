@@ -102,6 +102,22 @@ impl RelayBearer {
     }
 }
 
+/// Opaque equality-only binding for a retained offline preview. Different
+/// bearers, registries and scopes cannot share the same binding. It is not
+/// an execution grant or reusable proof of liveness; obtain a fresh binding
+/// from the same registry before comparing, then recheck on consumption.
+///
+/// ```compile_fail
+/// use rescue_core::relay_session::RelaySessionBinding;
+/// fn leak(binding: &RelaySessionBinding) { let _ = format!("{binding:?}"); }
+/// ```
+/// ```compile_fail
+/// use rescue_core::relay_session::RelaySessionBinding;
+/// fn serialize(binding: &RelaySessionBinding) { let _ = serde_json::to_string(binding); }
+/// ```
+#[derive(PartialEq, Eq)]
+pub struct RelaySessionBinding([u8; 32]);
+
 /// One-shot authority for an already consumed, exact scoped operation.
 /// Cancellation/revocation can prevent future consumption, not revoke a grant
 /// that already left the registry: subsequent dispatch is potentially in
@@ -251,6 +267,29 @@ impl RelaySessionRegistry {
         scope: RelayScope,
     ) -> Result<(), RelaySessionError> {
         self.with_session(bearer, project_id, scope, |_| Ok(()))
+    }
+
+    /// Derive an equality-only binding for the currently live exact session
+    /// and scope. Never expose a bearer or lookup hash to a retained preview.
+    /// No request/reservation or provider authority is created.
+    pub fn binding_for(
+        &self,
+        bearer: &RelayBearer,
+        project_id: &str,
+        scope: RelayScope,
+    ) -> Result<RelaySessionBinding, RelaySessionError> {
+        self.with_session(bearer, project_id, scope, |_| {
+            let mut hash = blake3::Hasher::new_keyed(&self.key);
+            hash.update(b"agent-rescue/relay-retained-preview-binding/v1\0");
+            hash.update(bearer.0.as_ref());
+            hash.update(&(project_id.len() as u64).to_le_bytes());
+            hash.update(project_id.as_bytes());
+            hash.update(&[match scope {
+                RelayScope::CatalogRead => 0,
+                RelayScope::TextApproval => 1,
+            }]);
+            Ok(RelaySessionBinding(*hash.finalize().as_bytes()))
+        })
     }
 
     /// Backend operator approval only, following an exact independent review.
@@ -642,5 +681,141 @@ mod tests {
                 Some(RelaySessionError::InvalidScope)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    const REQUEST: &str = "11111111111111111111111111111111";
+
+    #[test]
+    fn retained_preview_binding_requires_exact_live_bearer_registry_and_scope() {
+        let r = RelaySessionRegistry::new().unwrap();
+        let ttl = Duration::from_secs(30);
+        let first = r.issue("project", RelayScope::TextApproval, ttl).unwrap();
+        let second = r.issue("project", RelayScope::TextApproval, ttl).unwrap();
+        let catalog = r.issue("project", RelayScope::CatalogRead, ttl).unwrap();
+        let binding = r
+            .binding_for(&first, "project", RelayScope::TextApproval)
+            .unwrap();
+        let again = r
+            .binding_for(&first, "project", RelayScope::TextApproval)
+            .unwrap();
+        assert!(binding == again);
+        assert!(
+            binding
+                != r.binding_for(&second, "project", RelayScope::TextApproval)
+                    .unwrap()
+        );
+        assert!(
+            binding
+                != r.binding_for(&catalog, "project", RelayScope::CatalogRead)
+                    .unwrap()
+        );
+        assert_eq!(
+            r.binding_for(&first, "other", RelayScope::TextApproval)
+                .err(),
+            Some(RelaySessionError::ScopeDenied)
+        );
+        assert_eq!(
+            r.binding_for(&first, "project", RelayScope::CatalogRead)
+                .err(),
+            Some(RelaySessionError::ScopeDenied)
+        );
+        let lookup = r.hash(&first);
+        assert!(binding.0 != lookup);
+        assert!(binding.0 != *first.0);
+        let foreign = RelaySessionRegistry::new().unwrap();
+        assert_eq!(
+            foreign
+                .binding_for(&first, "project", RelayScope::TextApproval)
+                .err(),
+            Some(RelaySessionError::SessionUnavailable)
+        );
+        let foreign_bearer = foreign
+            .issue("project", RelayScope::TextApproval, ttl)
+            .unwrap();
+        assert!(
+            binding
+                != foreign
+                    .binding_for(&foreign_bearer, "project", RelayScope::TextApproval)
+                    .unwrap()
+        );
+        let digest = "a".repeat(64);
+        // A retained preview is not an approval; no request was reserved.
+        assert_eq!(
+            r.consume_text(&first, "project", REQUEST, &digest).err(),
+            Some(RelaySessionError::ApprovalRequired)
+        );
+        r.approve_text(&first, "project", REQUEST, &digest).unwrap();
+        assert_eq!(
+            r.consume_text(&second, "project", REQUEST, &digest).err(),
+            Some(RelaySessionError::ApprovalRequired)
+        );
+        assert!(r.consume_text(&first, "project", REQUEST, &digest).is_ok());
+        r.revoke(&first).unwrap();
+        assert_eq!(
+            r.binding_for(&first, "project", RelayScope::TextApproval)
+                .err(),
+            Some(RelaySessionError::SessionUnavailable)
+        );
+    }
+
+    #[test]
+    fn monotonic_expiry_and_concurrent_binding_never_reserve_or_consume_approval() {
+        let start = Instant::now();
+        let clock = Arc::new(Mutex::new(start));
+        let server_clock = clock.clone();
+        let r = RelaySessionRegistry::with_clock(move || *server_clock.lock().unwrap()).unwrap();
+        let ttl = Duration::from_secs(30);
+        let bearer = r.issue("project", RelayScope::TextApproval, ttl).unwrap();
+        let expected = r
+            .binding_for(&bearer, "project", RelayScope::TextApproval)
+            .unwrap();
+        let barrier = Barrier::new(8);
+        std::thread::scope(|scope| {
+            let handles = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        r.binding_for(&bearer, "project", RelayScope::TextApproval)
+                            .unwrap()
+                    })
+                })
+                .collect::<Vec<_>>();
+            for h in handles {
+                assert!(h.join().unwrap() == expected);
+            }
+        });
+        let digest = "b".repeat(64);
+        assert_eq!(
+            r.consume_text(&bearer, "project", REQUEST, &digest).err(),
+            Some(RelaySessionError::ApprovalRequired)
+        );
+        r.approve_text(&bearer, "project", REQUEST, &digest)
+            .unwrap();
+        *clock.lock().unwrap() = start + ttl;
+        assert_eq!(
+            r.binding_for(&bearer, "project", RelayScope::TextApproval)
+                .err(),
+            Some(RelaySessionError::SessionUnavailable)
+        );
+        assert_eq!(
+            r.consume_text(&bearer, "project", REQUEST, &digest).err(),
+            Some(RelaySessionError::SessionUnavailable)
+        );
+        let fresh = r.issue("project", RelayScope::TextApproval, ttl).unwrap();
+        assert!(
+            r.binding_for(&fresh, "project", RelayScope::TextApproval)
+                .unwrap()
+                != expected
+        );
+        assert_eq!(
+            r.consume_text(&fresh, "project", REQUEST, &digest).err(),
+            Some(RelaySessionError::ApprovalRequired)
+        );
     }
 }
