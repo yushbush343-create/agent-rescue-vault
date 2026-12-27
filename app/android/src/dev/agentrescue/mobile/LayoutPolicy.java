@@ -26,6 +26,7 @@ final class LayoutPolicy {
         if(title==null)return false;
         switch(title){
             case "Sync readiness": case "Memory": case "Git conflict snapshot": case "Git tree result":
+            case "Provider readiness": case "Register disconnected provider agent": case "Agents":
             case "Select context notes": case "Review exact context": case "Local review approved":
             case "Context preparation history": case "Vault source path": case "Vault source selection":
             case "Review vault source": case "Review Git note request": case "Public Git note retrieval":
@@ -76,7 +77,7 @@ final class LayoutPolicy {
     static boolean checkoutHistoryScreen(String title){return "Private checkout attempt history".equals(title);}
     static boolean detachTransientReview(String title){
         return transientCredentialedScreen(title)||historicalCheckoutReview(title)||"Git tree result".equals(title)
-                ||checkoutPublicationScreen(title);
+                ||checkoutPublicationScreen(title)||providerProfileInput(title);
     }
     static boolean canClearSecureWindow(boolean sameMountedRoot,boolean attached,boolean drawn,String title) {
         return canClearSecureWindow(sameMountedRoot,attached,drawn,title,false);
@@ -99,7 +100,13 @@ final class LayoutPolicy {
     }
     static boolean exactPrivateInput(String title) {
         return "Vault source path".equals(title)||"Import with path label".equals(title)||"Reconciliation label".equals(title)
-                ||credentialTargetInput(title)||privateDraftInput(title);
+                ||credentialTargetInput(title)||privateDraftInput(title)||providerProfileInput(title);
+    }
+    static boolean providerProfileInput(String title){return "Register disconnected provider agent".equals(title);}
+    static boolean ordinaryInputAllowed(String screen,String field,boolean numeric,boolean multiline){
+        if("Provider readiness".equals(screen))return false;
+        if(providerProfileInput(screen))return "Agent display name".equals(field)&&!numeric&&!multiline;
+        return true;
     }
     static boolean credentialTargetInput(String title){return "Review credentialed Git target".equals(title);}
     static boolean privateDraftInput(String title){return "Replacement commit details".equals(title);}
@@ -111,7 +118,7 @@ final class LayoutPolicy {
     static boolean preserveInputDraft(boolean lifecycleRefresh,boolean sameDestination,String title) {
         // Preserve only an in-memory draft across a configuration/resume redraw;
         // never override a new destination or a normal Rust action's field value.
-        return lifecycleRefresh&&sameDestination&&exactPrivateInput(title)&&!credentialTargetInput(title)&&!privateDraftInput(title);
+        return lifecycleRefresh&&sameDestination&&exactPrivateInput(title)&&!credentialTargetInput(title)&&!privateDraftInput(title)&&!providerProfileInput(title);
     }
     static boolean pagedReview(String title) {
         return "Review exact context".equals(title)||"Review vault source".equals(title)

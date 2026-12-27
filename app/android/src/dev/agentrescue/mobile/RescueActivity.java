@@ -1357,7 +1357,7 @@ public final class RescueActivity extends Activity {
     }
     private void clearPrivateMetadataInput(){
         if(input==null||!(LayoutPolicy.privateDraftInput(displayedTitle)
-                ||LayoutPolicy.credentialTargetInput(displayedTitle)))return;
+                ||LayoutPolicy.credentialTargetInput(displayedTitle)||LayoutPolicy.providerProfileInput(displayedTitle)))return;
         try{input.getText().clear();}catch(RuntimeException ignored){}
         try{input.setText("");}catch(RuntimeException ignored){}
     }
@@ -1367,11 +1367,14 @@ public final class RescueActivity extends Activity {
         android.text.Editable text=input.getText();
         boolean target=LayoutPolicy.credentialTargetInput(displayedTitle);
         boolean draft=LayoutPolicy.privateDraftInput(displayedTitle);
+        boolean provider=LayoutPolicy.providerProfileInput(displayedTitle);
         if((target&&CredentialWorkerPolicy.looksCredentialLikeTarget(text))
-                ||(draft&&PrivateDraftInputPolicy.looksCredentialLikeMetadata(text))){
+                ||(draft&&PrivateDraftInputPolicy.looksCredentialLikeMetadata(text))
+                ||(provider&&PrivateDraftInputPolicy.looksCredentialLikeProviderName(text))){
             // Never turn a known token-shaped metadata paste into a generic JNI String.
             try{text.clear();input.setText("");}catch(RuntimeException ignored){}
-            Toast.makeText(this,draft?"Do not enter credentials in commit details."
+            Toast.makeText(this,provider?"Enter a nonsecret agent display name only. Provider keys are not accepted."
+                    :draft?"Do not enter credentials in commit details."
                     :"Enter only the repository owner/name; use the masked token field after review.",
                     Toast.LENGTH_LONG).show();
             return "";
@@ -1410,10 +1413,13 @@ public final class RescueActivity extends Activity {
     /** Whole-edit UTF-8 budget: reject the edit, never silently clip commit metadata. */
     private InputFilter privateDraftFilter(final String title){
         final int cap=PrivateDraftInputPolicy.byteCap(pendingTitle,title);
+        final boolean provider=LayoutPolicy.providerProfileInput(pendingTitle);
         return new InputFilter(){@Override public CharSequence filter(CharSequence source,int start,int end,
                 Spanned dest,int dstart,int dend){
-            if(PrivateDraftInputPolicy.fitsReplacement(dest,dstart,dend,source,start,end,cap))return null;
-            Toast.makeText(RescueActivity.this,"Input exceeds the reviewed field limit or is invalid; edit not inserted.",
+            if(provider?PrivateDraftInputPolicy.fitsProviderNameReplacement(dest,dstart,dend,source,start,end,cap)
+                    :PrivateDraftInputPolicy.fitsReplacement(dest,dstart,dend,source,start,end,cap))return null;
+            Toast.makeText(RescueActivity.this,provider?"Enter a nonsecret display name within the field limit; edit not inserted."
+                    :"Input exceeds the reviewed field limit or is invalid; edit not inserted.",
                     Toast.LENGTH_SHORT).show();
             return dest.subSequence(dstart,dend);
         }};
@@ -1426,11 +1432,13 @@ public final class RescueActivity extends Activity {
     }
 
     private void addInput(String title,String value,boolean numeric) {
+        if(!LayoutPolicy.ordinaryInputAllowed(pendingTitle,title,numeric,false))return;
         metricRow=null;metricCount=0;space(content,14);
         TextView fieldLabel=label(title,14,secondary,true);
         input=new EditText(this);input.setId(View.generateViewId());input.setSingleLine(true);
         final boolean privateDraft=LayoutPolicy.privateDraftInput(pendingTitle);
-        if(privateDraft)input.setFilters(new InputFilter[]{privateDraftFilter(title)});
+        if(privateDraft||LayoutPolicy.providerProfileInput(pendingTitle))
+            input.setFilters(new InputFilter[]{privateDraftFilter(title)});
         else input.setFilters(new InputFilter[]{new InputFilter(){
             @Override public CharSequence filter(CharSequence source,int start,int end,Spanned dest,int dstart,int dend){
                 if(dest.length()-(dend-dstart)+(end-start)>1024){
@@ -1448,7 +1456,8 @@ public final class RescueActivity extends Activity {
         input.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE
                 |(privateInput?(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING|EditorInfo.IME_FLAG_NO_EXTRACT_UI):0));
         input.setTextColor(foreground);input.setHintTextColor(secondary);input.setBackground(interactive(panel,border,6));
-        input.setTextSize(17);input.setText(exactPrivate&&retainedInputDraft!=null?retainedInputDraft:value);
+        input.setTextSize(17);input.setText(LayoutPolicy.providerProfileInput(pendingTitle)?""
+                :exactPrivate&&retainedInputDraft!=null?retainedInputDraft:value);
         retainedInputDraft=null;input.setHint(numeric&&!privateDraft?"0–100":title);
         input.setMinHeight(dp(56));input.setPadding(dp(14),dp(12),dp(14),dp(12));
         fieldLabel.setLabelFor(input.getId());
@@ -1456,6 +1465,7 @@ public final class RescueActivity extends Activity {
         content.addView(input,new LinearLayout.LayoutParams(-1,-2));space(content,14);
     }
     private void addContextInput(String title,String value){
+        if(!LayoutPolicy.ordinaryInputAllowed(pendingTitle,title,false,true))return;
         TextView field=label(title,15,foreground,true);space(content,12);content.addView(field);space(content,8);
         input=new EditText(this);input.setId(View.generateViewId());field.setLabelFor(input.getId());
         boolean privateDraft=LayoutPolicy.privateDraftInput(pendingTitle);

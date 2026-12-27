@@ -42,7 +42,7 @@ public class LayoutPolicyTest {
                 "Review authenticated access","Authenticated Git credential entry","Authenticated Git read",
                 "Review credentialed Git target","Review one-time Git read","One-time Git credential entry","Credentialed Git refs result",
                 "Credentialed Git tree result","Replacement commit details","Review offline replacement",
-                "Local replacement planned","Sync attempt journal","Review cancel planned attempt","Credentialed Git note review","Credentialed Git note reviewed","Sync readiness","Memory","Git conflict snapshot","Confirm keep private Git note","Credentialed Git note kept","Review historical checkout plan","Git tree result","Confirm isolated checkout publication","Private checkout publication pending","Private checkout publication result","Private checkout attempt history"};
+                "Local replacement planned","Sync attempt journal","Review cancel planned attempt","Credentialed Git note review","Credentialed Git note reviewed","Sync readiness","Memory","Git conflict snapshot","Confirm keep private Git note","Credentialed Git note kept","Review historical checkout plan","Git tree result","Confirm isolated checkout publication","Private checkout publication pending","Private checkout publication result","Private checkout attempt history","Provider readiness","Register disconnected provider agent","Agents"};
         for(String title:privateScreens){
             if(!LayoutPolicy.secureWindow(title))throw new AssertionError("private screen unprotected: "+title);
             checked++;
@@ -143,6 +143,25 @@ public class LayoutPolicyTest {
                 ||LayoutPolicy.credentialTargetInput("One-time Git credential entry")
                 ||LayoutPolicy.preserveInputDraft(true,true,"Review credentialed Git target"))
             throw new AssertionError("credential target input must not restore after lifecycle");
+        checked++;
+        if(!LayoutPolicy.providerProfileInput("Register disconnected provider agent")
+                ||!LayoutPolicy.exactPrivateInput("Register disconnected provider agent")
+                ||LayoutPolicy.providerProfileInput("Provider readiness")
+                ||LayoutPolicy.providerProfileInput("Agents")
+                ||LayoutPolicy.preserveInputDraft(true,true,"Register disconnected provider agent")
+                ||!LayoutPolicy.detachTransientReview("Register disconnected provider agent")
+                ||LayoutPolicy.detachTransientReview("Provider readiness")
+                ||LayoutPolicy.detachTransientReview("Agents"))
+            throw new AssertionError("provider profile metadata only; no lifecycle draft restoration");
+        checked++;
+        if(!LayoutPolicy.ordinaryInputAllowed("Register disconnected provider agent","Agent display name",false,false)
+                ||LayoutPolicy.ordinaryInputAllowed("Register disconnected provider agent","Agent display name",true,false)
+                ||LayoutPolicy.ordinaryInputAllowed("Register disconnected provider agent","Agent display name",false,true)
+                ||LayoutPolicy.ordinaryInputAllowed("Register disconnected provider agent","API key",false,false)
+                ||LayoutPolicy.ordinaryInputAllowed("Register disconnected provider agent","Token",false,false)
+                ||LayoutPolicy.ordinaryInputAllowed("Provider readiness","Agent display name",false,false)
+                ||!LayoutPolicy.ordinaryInputAllowed("Read note","Search",false,false))
+            throw new AssertionError("provider input is exact nonsecret name only");
         checked++;
         if(!LayoutPolicy.privateDraftInput("Replacement commit details")
                 ||!LayoutPolicy.exactPrivateInput("Replacement commit details")

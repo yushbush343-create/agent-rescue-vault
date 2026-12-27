@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Synthetic graph and export inventories. No compilation, signing or API call.
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$HERE/auth-build-policy.sh"
+count=0
+off_tree=$'rescue-android v0.1.0\n└── rescue-core feature "remote-https"'
+on_tree="$off_tree"$'\n└── rescue-core feature "authenticated-git"'
+apk_provider_host_verify_feature_tree "$off_tree"; count=$((count+1))
+apk_provider_host_verify_feature_tree "$on_tree"; count=$((count+1))
+for invalid in '' 'rescue-android' 'rescue-core'     "$off_tree"$'\n└── rescue-core feature "provider-openai-host"'     "$on_tree"$'\n└── rescue-core feature "provider_openai_host"'; do
+    if apk_provider_host_verify_feature_tree "$invalid" 2>/dev/null; then exit 1; fi
+    count=$((count+1))
+done
+prefix='Java_dev_agentrescue_mobile_RescueActivity_'
+common=(nativeCreate nativeAction nativeConfiguration nativeDestroy nativeBack nativeResume
+    nativeApprovedMarkdown nativeExportResult nativeImportedMarkdown nativeImportedGitIndex
+    nativeImportedVaultSource nativeFetchPublicRemote nativePublicRemoteResult nativeFetchPublicTree
+    nativePublicTreeResult nativeFetchPublicNote nativePublicNoteResult nativeRunPrivateCheckout
+    nativePrivateCheckoutResult)
+auth=(nativeFetchAuthenticatedGit nativeFetchAuthenticatedGitNote nativeAuthenticatedGitResult
+    nativeDiscardAuthenticatedGitState)
+off="$(printf '0001 T %s\n' "${common[@]/#/$prefix}")"
+on="$off"$'\n'"$(printf '0002 T %s\n' "${auth[@]/#/$prefix}")"
+apk_android_verify_jni_inventory 0 "$off"; count=$((count+1))
+apk_android_verify_jni_inventory 1 "$on"; count=$((count+1))
+apk_android_verify_jni_inventory 0 "$off"$'\n'"0003 T ${prefix}nativeDiscardAuthenticatedGitState"; count=$((count+1))
+apk_android_verify_jni_inventory 1 "$on"$'\n0004 T ANativeActivity_onCreate'; count=$((count+1))
+for extra in "${prefix}nativeProviderTransport" "${prefix}nativeOpenAI" "${prefix}nativeActionExtra"     "Java_other_Provider_nativeSend" "_ZNfoo_provider_openai_host_bar"; do
+    if apk_android_verify_jni_inventory 0 "$off"$'\n'"0004 T $extra" 2>/dev/null; then exit 1; fi
+    if apk_android_verify_jni_inventory 1 "$on"$'\n'"0004 T $extra" 2>/dev/null; then exit 1; fi
+    count=$((count+2))
+done
+if apk_android_verify_jni_inventory 0 "$on" 2>/dev/null; then exit 1; fi; count=$((count+1))
+if apk_android_verify_jni_inventory 1 "$off" 2>/dev/null; then exit 1; fi; count=$((count+1))
+if apk_android_verify_jni_inventory 0 "${off/nativeAction/nativeActionExtra}" 2>/dev/null; then exit 1; fi; count=$((count+1))
+if apk_android_verify_jni_inventory 1 "${on/nativeRunPrivateCheckout/nativeRunPrivateCheckoutExtra}" 2>/dev/null; then exit 1; fi; count=$((count+1))
+if apk_android_verify_jni_inventory 2 "$off" 2>/dev/null; then exit 1; fi; count=$((count+1))
+printf 'Provider host exclusion build policy: %d cases passed\n' "$count"

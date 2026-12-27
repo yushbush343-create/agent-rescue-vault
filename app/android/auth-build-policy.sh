@@ -59,3 +59,57 @@ apk_checkout_verify_symbols() {
         fi
     done
 }
+
+# Phase 5 provider transport is a host-only backend foundation. Inspect the
+# actual Android target's resolved normal/build feature graph before packaging,
+# in both ordinary and authenticated-Git variants.
+apk_provider_host_verify_feature_tree() {
+    local tree="$1"
+    if ! grep -Fq 'rescue-android' <<<"$tree" || ! grep -Fq 'rescue-core' <<<"$tree"; then
+        echo "Missing Android Cargo feature graph." >&2
+        return 65
+    fi
+    if grep -Eiq 'provider[-_]openai[-_]host' <<<"$tree"; then
+        echo "Host-only provider transport must not be enabled for Android." >&2
+        return 65
+    fi
+}
+
+# The APK has no provider-network JNI route. Require the exact existing Java
+# bridge inventory, not substring matches; reject every unknown JNI export.
+apk_android_verify_jni_inventory() {
+    local enabled="$1" symbols="$2" names symbol name candidate allowed
+    local prefix='Java_dev_agentrescue_mobile_RescueActivity_'
+    local common=(nativeCreate nativeAction nativeConfiguration nativeDestroy nativeBack nativeResume
+        nativeApprovedMarkdown nativeExportResult nativeImportedMarkdown nativeImportedGitIndex
+        nativeImportedVaultSource nativeFetchPublicRemote nativePublicRemoteResult nativeFetchPublicTree
+        nativePublicTreeResult nativeFetchPublicNote nativePublicNoteResult nativeRunPrivateCheckout
+        nativePrivateCheckoutResult)
+    local auth=(nativeFetchAuthenticatedGit nativeFetchAuthenticatedGitNote nativeAuthenticatedGitResult
+        nativeDiscardAuthenticatedGitState)
+    names="$(awk 'NF {print $NF}' <<<"$symbols")"
+    case "$enabled" in 0|1) ;; *) return 64 ;; esac
+    if grep -Eiq 'provider[-_]openai[-_]host' <<<"$names"; then
+        echo "Host-only provider transport symbol found in APK." >&2
+        return 65
+    fi
+    for symbol in "${common[@]}"; do
+        if ! grep -Fxq "$prefix$symbol" <<<"$names"; then
+            echo "Missing required Android JNI symbol: $symbol" >&2
+            return 65
+        fi
+    done
+    while IFS= read -r name; do
+        [[ "$name" == Java_* ]] || continue
+        allowed=0
+        for candidate in "${common[@]}" "${auth[@]}"; do
+            if [[ "$name" == "$prefix$candidate" ]]; then allowed=1; break; fi
+        done
+        if [[ "$allowed" != 1 ]]; then
+            echo "Unexpected JNI export in Android APK; provider transport is host-only." >&2
+            return 65
+        fi
+    done <<<"$names"
+    apk_auth_git_verify_symbols "$enabled" "$symbols" || return
+    apk_checkout_verify_symbols "$symbols"
+}

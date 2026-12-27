@@ -1,10 +1,12 @@
 package dev.agentrescue.mobile;
 
-/** Byte-budget and accidental-credential guards for offline Git commit metadata only. */
+/** Byte-budget and accidental-credential guards for explicit private metadata only. */
 final class PrivateDraftInputPolicy {
     private PrivateDraftInputPolicy(){}
 
     static int byteCap(String screen,String field){
+        if(LayoutPolicy.providerProfileInput(screen))
+            return "Agent display name".equals(field)?128:0;
         if(!LayoutPolicy.privateDraftInput(screen)||field==null)return 0;
         switch(field){
             case "Author name":return 128;
@@ -71,6 +73,56 @@ final class PrivateDraftInputPolicy {
             }
         }
         return false;
+    }
+
+    /**
+     * Provider labels are nonsecret profile metadata, never credential input.
+     * Reject likely pasted tokens without constructing a String. The Gemini
+     * prefix check requires a substantial token-like suffix, so an ordinary
+     * name such as Aiza is not rejected.
+     */
+    static boolean looksCredentialLikeProviderName(CharSequence value){
+        if(looksCredentialLikeMetadata(value))return true;
+        if(value==null)return false;
+        for(int i=0;i<value.length();i++){
+            if(i>0&&wordChar(value.charAt(i-1)))continue;
+            if(prefixAt(value,i,"AIza")&&tokenSuffix(value,i+4)>=20)return true;
+            for(String prefix:new String[]{"bearer ","api_key=","api-key=","api key:","api key ","api token ","token "})
+                if(prefixAt(value,i,prefix)&&tokenSuffix(value,i+prefix.length())>=8)return true;
+        }
+        return false;
+    }
+    private static boolean prefixAt(CharSequence value,int start,String prefix){
+        if(value.length()-start<prefix.length())return false;
+        for(int i=0;i<prefix.length();i++)
+            if(Character.toLowerCase(value.charAt(start+i))!=Character.toLowerCase(prefix.charAt(i)))return false;
+        return true;
+    }
+    private static int tokenSuffix(CharSequence value,int start){
+        int i=start;
+        while(i<value.length()&&value.charAt(i)==' ')i++;
+        int first=i;
+        while(i<value.length()){
+            char c=value.charAt(i);
+            if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_'||c=='-'||c=='.'))break;
+            i++;
+        }
+        return i-first;
+    }
+    static boolean fitsProviderNameReplacement(CharSequence destination,int dstart,int dend,
+            CharSequence source,int start,int end,int cap){
+        if(!fitsReplacement(destination,dstart,dend,source,start,end,cap))return false;
+        final int inserted=end-start;
+        final int units=destination.length()-(dend-dstart)+inserted;
+        // Read the prospective edit, never copy it to an immutable String.
+        CharSequence proposed=new CharSequence(){
+            @Override public int length(){return units;}
+            @Override public char charAt(int index){
+                return editedChar(destination,dstart,dend,source,start,inserted,index);
+            }
+            @Override public CharSequence subSequence(int first,int last){throw new UnsupportedOperationException();}
+        };
+        return !looksCredentialLikeProviderName(proposed);
     }
 
     private static boolean wordChar(char c){

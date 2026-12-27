@@ -57,6 +57,27 @@ public final class PrivateDraftInputPolicyTest {
         ok(PrivateDraftInputPolicy.looksCredentialLikeMetadata("metadata XOXB-test-only"));
         ok(PrivateDraftInputPolicy.looksCredentialLikeMetadata("(xoxp-test-only)"));
         ok(!PrivateDraftInputPolicy.looksCredentialLikeMetadata(noString));
+        String provider="Register disconnected provider agent";
+        ok(PrivateDraftInputPolicy.byteCap(provider,"Agent display name")==128);
+        ok(PrivateDraftInputPolicy.byteCap(provider,"API key")==0);
+        ok(PrivateDraftInputPolicy.byteCap(provider,"Token")==0);
+        ok(PrivateDraftInputPolicy.byteCap("Provider readiness","Agent display name")==0);
+        ok(PrivateDraftInputPolicy.byteCap("Agents","Agent display name")==0);
+        ok(!PrivateDraftInputPolicy.looksCredentialLikeProviderName("Agent Aiza"));
+        ok(!PrivateDraftInputPolicy.looksCredentialLikeProviderName("OpenAI planner"));
+        ok(!PrivateDraftInputPolicy.looksCredentialLikeProviderName("Bearer team"));
+        for(String fake:new String[]{"sk-test-only","SK-ANT-dummy","sk-or-test-only","ghp_dummy",
+                "Agent AIza"+"x".repeat(30),"Bearer dummy_only_123","api_key=dummy_only_123"}){
+            ok(PrivateDraftInputPolicy.looksCredentialLikeProviderName(fake));
+            ok(!PrivateDraftInputPolicy.fitsProviderNameReplacement("",0,0,fake,0,fake.length(),128));
+        }
+        ok(PrivateDraftInputPolicy.fitsProviderNameReplacement("",0,0,"é".repeat(64),0,64,128));
+        ok(!PrivateDraftInputPolicy.fitsProviderNameReplacement("",0,0,"é".repeat(65),0,65,128));
+        ok(!PrivateDraftInputPolicy.fitsProviderNameReplacement("sk",2,2,"-test-only",0,10,128));
+        ok(!PrivateDraftInputPolicy.fitsProviderNameReplacement("AIza",4,4,"x".repeat(30),0,30,128));
+        ok(PrivateDraftInputPolicy.fitsProviderNameReplacement("sk-test-only",0,12,"Planner",0,7,128));
+        ok(PrivateDraftInputPolicy.fitsProviderNameReplacement("",0,0,noString,0,2,128));
+        ok(!PrivateDraftInputPolicy.fitsProviderNameReplacement("",0,0,"x",0,1,0));
         System.out.println("Private draft input policy: "+checked+" cases passed");
     }
 }

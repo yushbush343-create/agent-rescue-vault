@@ -46,7 +46,10 @@ cd "$WORKSPACE"
 # Explicit target dir supports safe builds without assuming Cargo config paths.
 : "${CARGO_TARGET_DIR:=$WORKSPACE/target}"
 export CARGO_TARGET_DIR="$(realpath -m "$CARGO_TARGET_DIR")"
-cargo build --locked -p rescue-android --target aarch64-linux-android "${APK_AUTH_GIT_CARGO_ARGS[@]}"
+FEATURE_TREE="$(cargo tree --locked -p rescue-android --target aarch64-linux-android \
+    --no-default-features -e normal,build,features "${APK_AUTH_GIT_CARGO_ARGS[@]}")"
+apk_provider_host_verify_feature_tree "$FEATURE_TREE"
+cargo build --locked -p rescue-android --target aarch64-linux-android --no-default-features "${APK_AUTH_GIT_CARGO_ARGS[@]}"
 NATIVE="$CARGO_TARGET_DIR/aarch64-linux-android/debug/librescue_android.so"
 test -f "$NATIVE"
 "$BIN/llvm-readelf" -h "$NATIVE" | grep -q AArch64
@@ -70,11 +73,7 @@ PACKAGED_NATIVE="$STAGE/payload/lib/arm64-v8a/librescue_android.so"
 cp "$NATIVE" "$PACKAGED_NATIVE"
 "$BIN/llvm-strip" --strip-debug "$PACKAGED_NATIVE"
 SYMBOLS="$("$BIN/llvm-nm" -D --defined-only "$PACKAGED_NATIVE")"
-for symbol in nativeCreate nativeAction nativeConfiguration nativeDestroy nativeBack nativeResume nativeApprovedMarkdown nativeExportResult nativeImportedMarkdown nativeImportedGitIndex nativeImportedVaultSource nativeFetchPublicRemote nativePublicRemoteResult nativeFetchPublicTree nativePublicTreeResult nativeFetchPublicNote nativePublicNoteResult; do
-    grep -F "Java_dev_agentrescue_mobile_RescueActivity_$symbol" <<<"$SYMBOLS" >/dev/null
-done
-apk_auth_git_verify_symbols "$APK_AUTH_GIT" "$SYMBOLS"
-apk_checkout_verify_symbols "$SYMBOLS"
+apk_android_verify_jni_inventory "$APK_AUTH_GIT" "$SYMBOLS"
 # Every load segment must have at least 16 KiB p_align and be congruent.
 "$BIN/llvm-readelf" -lW "$PACKAGED_NATIVE" | python3 -c 'import sys
 loads=[l.split() for l in sys.stdin if l.strip().startswith("LOAD ")]
