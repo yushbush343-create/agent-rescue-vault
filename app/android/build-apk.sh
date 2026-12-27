@@ -13,8 +13,8 @@ apk_auth_git_configure "$APK_AUTH_GIT"
 : "${SIGNING_KEYSTORE:?Set SIGNING_KEYSTORE to a private keystore outside this repo}"
 : "${SIGNING_ALIAS:?Set SIGNING_ALIAS}"
 : "${APK_SIGN_PASSWORD:?Set APK_SIGN_PASSWORD in the environment without printing it}"
-: "${APK_VERSION_CODE:=28}"
-: "${APK_VERSION_NAME:=0.1.27}"
+: "${APK_VERSION_CODE:=29}"
+: "${APK_VERSION_NAME:=0.1.29}"
 : "${APK_PACKAGE:=dev.agentrescue.mobile.preview}"
 : "${APK_SIGN_KEY_PASSWORD:=$APK_SIGN_PASSWORD}"
 export APK_SIGN_PASSWORD APK_SIGN_KEY_PASSWORD
@@ -99,6 +99,9 @@ BADGING="$("$TOOLS/aapt2" dump badging "$STAGE/signed.apk")"
 grep -F "name='$APK_PACKAGE'" <<<"$BADGING" >/dev/null
 grep -F "versionCode='$APK_VERSION_CODE'" <<<"$BADGING" >/dev/null
 grep -F "versionName='$APK_VERSION_NAME'" <<<"$BADGING" >/dev/null
+if grep -Fq "application-debuggable" <<<"$BADGING"; then
+    echo "Refusing debuggable private-memory preview" >&2; exit 65
+fi
 grep -F "launchable-activity: name='dev.agentrescue.mobile.RescueActivity'" <<<"$BADGING" >/dev/null
 printf '%s\n' "$BADGING"
 # Publish only after every verification gate passes.
