@@ -263,3 +263,138 @@ fn fixed_private_root_replacement_or_corrupt_journal_never_materializes() {
     assert!(execute_private_checkout(&root, make_plan(), &digest).is_err());
     assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
 }
+
+#[test]
+fn history_never_initializes_absent_parent_or_untouched_journal() {
+    use rescue_core::{
+        checkout_private_root::PrivateCheckoutRoot,
+        git_checkout_journal::read_private_checkout_attempts,
+    };
+    let dir = tempdir().unwrap();
+    let trusted = private_parent(dir.path());
+    assert!(read_private_checkout_attempts(&trusted).unwrap().is_empty());
+    assert_eq!(fs::read_dir(&trusted).unwrap().count(), 0);
+    let root = PrivateCheckoutRoot::prepare(&trusted).unwrap();
+    let path = root.verified_path().unwrap();
+    assert!(read_private_checkout_attempts(&trusted).unwrap().is_empty());
+    assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+    fs::write(path.join(".checkout-attempts.json"), b"malformed").unwrap();
+    assert!(read_private_checkout_attempts(&trusted).is_err());
+    assert_eq!(fs::read_dir(&path).unwrap().count(), 1);
+    assert!(!path.join(".checkout-attempts.lock").exists());
+}
+
+#[test]
+fn history_reopens_published_and_uncertain_without_touching_any_subset() {
+    use rescue_core::{
+        checkout_private_root::PrivateCheckoutRoot,
+        git_checkout_journal::{
+            CheckoutJournal, CheckoutPublication, CheckoutReadbackStatus, execute_private_checkout,
+            generate_destination_id, read_private_checkout_attempts,
+        },
+    };
+    let dir = tempdir().unwrap();
+    let trusted = private_parent(dir.path());
+    let (_, snapshot) = fixture(dir.path());
+    let root = PrivateCheckoutRoot::prepare(&trusted).unwrap();
+    let path = root.verified_path().unwrap();
+    let journal = CheckoutJournal::new(&path);
+    let make_plan = |leaf: &str| {
+        prepare_private_checkout(
+            &snapshot,
+            snapshot.source().commit_id(),
+            leaf,
+            &[selected(&snapshot, "Docs/Note.md")],
+        )
+        .unwrap()
+    };
+    let uncertain_leaf = generate_destination_id().unwrap();
+    let plan = make_plan(&uncertain_leaf);
+    let digest = plan.digest().to_owned();
+    drop(
+        journal
+            .begin(journal.prepare(plan).unwrap(), &digest)
+            .unwrap(),
+    );
+    let published_leaf = generate_destination_id().unwrap();
+    let plan = make_plan(&published_leaf);
+    let digest = plan.digest().to_owned();
+    let published = execute_private_checkout(&root, plan, &digest).unwrap();
+    drop(root);
+    // Historical receipts must not reopen or require current copied bodies.
+    let copied = path.join(&published_leaf).join("Docs/Note.md");
+    fs::remove_file(&copied).unwrap();
+    let files = [
+        ".checkout-attempts-key",
+        ".checkout-attempts.json",
+        ".checkout-attempts.lock",
+    ];
+    let before = files.map(|name| {
+        let f = path.join(name);
+        (
+            fs::read(&f).unwrap(),
+            fs::metadata(f).unwrap().modified().unwrap(),
+        )
+    });
+    let history = read_private_checkout_attempts(&trusted).unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].destination_id(), uncertain_leaf);
+    assert_eq!(history[0].publication(), CheckoutPublication::Uncertain);
+    assert_eq!(history[0].readback(), CheckoutReadbackStatus::NotObserved);
+    assert_eq!(history[1], published);
+    assert!(!copied.exists());
+    let after = files.map(|name| {
+        let f = path.join(name);
+        (
+            fs::read(&f).unwrap(),
+            fs::metadata(f).unwrap().modified().unwrap(),
+        )
+    });
+    assert_eq!(before, after);
+    fs::remove_file(path.join(".checkout-attempts.lock")).unwrap();
+    assert!(read_private_checkout_attempts(&trusted).is_err());
+    assert!(!path.join(".checkout-attempts.lock").exists());
+}
+
+#[test]
+fn publication_cannot_recreate_deleted_lock_or_modify_old_receipt() {
+    use rescue_core::{
+        checkout_private_root::PrivateCheckoutRoot,
+        git_checkout_journal::{
+            execute_private_checkout, generate_destination_id, read_private_checkout_attempts,
+        },
+    };
+    let dir = tempdir().unwrap();
+    let trusted = private_parent(dir.path());
+    let (_, snapshot) = fixture(dir.path());
+    let root = PrivateCheckoutRoot::prepare(&trusted).unwrap();
+    let path = root.verified_path().unwrap();
+    let plan_for = |leaf: &str| {
+        prepare_private_checkout(
+            &snapshot,
+            snapshot.source().commit_id(),
+            leaf,
+            &[selected(&snapshot, "Docs/Note.md")],
+        )
+        .unwrap()
+    };
+    let first = generate_destination_id().unwrap();
+    let plan = plan_for(&first);
+    let digest = plan.digest().to_owned();
+    execute_private_checkout(&root, plan, &digest).unwrap();
+    let receipt = path.join(".checkout-attempts.json");
+    let key = path.join(".checkout-attempts-key");
+    let before = (fs::read(&receipt).unwrap(), fs::read(&key).unwrap());
+    fs::remove_file(path.join(".checkout-attempts.lock")).unwrap();
+    let next = generate_destination_id().unwrap();
+    let plan = plan_for(&next);
+    let digest = plan.digest().to_owned();
+    assert!(execute_private_checkout(&root, plan, &digest).is_err());
+    assert!(read_private_checkout_attempts(&trusted).is_err());
+    assert!(!path.join(".checkout-attempts.lock").exists());
+    assert!(!path.join(&next).exists());
+    assert_eq!(
+        before,
+        (fs::read(&receipt).unwrap(), fs::read(&key).unwrap())
+    );
+}

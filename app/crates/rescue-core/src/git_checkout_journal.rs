@@ -263,6 +263,22 @@ impl CheckoutDispatchAuthorization {
         &self.attempt
     }
 }
+/// Read bounded historical private checkout attempts without creating the
+/// fixed parent, lock, journal or key. This is not a fresh observation of
+/// any published subset: no manifest or copied note is accessed.
+pub fn read_private_checkout_attempts(trusted_app_root: &Path) -> Result<Vec<CheckoutAttempt>> {
+    let Some(root) = PrivateCheckoutRoot::open_existing(trusted_app_root)? else {
+        return Ok(vec![]);
+    };
+    let path = root.verified_path()?;
+    let identity = RootIdentity::capture(&path)?;
+    let attempts = CheckoutJournal::new(&path).read_attempts(&identity)?;
+    if RootIdentity::capture(&root.verified_path()?)? != identity {
+        return Err(invalid());
+    }
+    Ok(attempts)
+}
+
 /// Explicit synchronous local execution. Invoke only after consent to the
 /// retained exact digest and current session; callers should use a bounded
 /// background worker. No network or arbitrary destination parent is accepted.
@@ -367,17 +383,64 @@ impl CheckoutJournal {
             attempt,
         })
     }
-    fn lock(root: &Path) -> Result<File> {
-        let f = open_regular(
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false),
+    fn existing_lock(root: &Path, writable: bool) -> Result<Option<File>> {
+        match open_regular(
+            OpenOptions::new().read(true).write(writable),
             &root.join(LOCK),
-        )?;
+        ) {
+            Ok(file) => Ok(Some(file)),
+            Err(RescueError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    fn state_exists(root: &Path) -> Result<bool> {
+        let present = |name: &str| match fs::symlink_metadata(root.join(name)) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(RescueError::Io(e)),
+        };
+        Ok(present(KEY)? || present(SNAPSHOT)?)
+    }
+    fn check_lock(root: &Path, lock: &File) -> Result<()> {
+        private_file(lock)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let held = lock.metadata()?;
+            let live = fs::symlink_metadata(root.join(LOCK))?;
+            if !live.is_file() || held.dev() != live.dev() || held.ino() != live.ino() {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+    fn lock(root: &Path) -> Result<File> {
+        let f = match Self::existing_lock(root, true)? {
+            Some(f) => f,
+            None => {
+                // Never repair a removed lock over an extant key or journal.
+                // A first-use race may have created a genuine lock meanwhile.
+                if Self::state_exists(root)? {
+                    Self::existing_lock(root, true)?.ok_or_else(invalid)?
+                } else {
+                    match open_regular(
+                        OpenOptions::new().read(true).write(true).create_new(true),
+                        &root.join(LOCK),
+                    ) {
+                        Ok(f) => f,
+                        Err(RescueError::Io(e))
+                            if e.kind() == std::io::ErrorKind::AlreadyExists =>
+                        {
+                            Self::existing_lock(root, true)?.ok_or_else(invalid)?
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        };
         private_file(&f)?;
         FileExt::lock_exclusive(&f)?;
+        Self::check_lock(root, &f)?;
         Ok(f)
     }
     fn load(identity: &RootIdentity) -> Result<(Option<[u8; 32]>, Vec<CheckoutAttempt>)> {
@@ -409,13 +472,44 @@ impl CheckoutJournal {
             _ => Err(invalid()),
         }
     }
+    /// Read history from an already selected private journal parent; this
+    /// does not initialize its lock or other files. Native callers should
+    /// prefer the fixed-root `read_private_checkout_attempts` API.
     pub fn attempts(&self) -> Result<Vec<CheckoutAttempt>> {
         let identity = RootIdentity::capture(&self.parent)?;
-        let _lock = Self::lock(&identity.path)?;
-        if RootIdentity::capture(&self.parent)? != identity {
-            return Err(invalid());
-        }
-        let (_, attempts) = Self::load(&identity)?;
+        self.read_attempts(&identity)
+    }
+    fn read_attempts(&self, identity: &RootIdentity) -> Result<Vec<CheckoutAttempt>> {
+        let lock = match Self::existing_lock(&identity.path, false)? {
+            Some(lock) => lock,
+            None => {
+                // A writer creates the lock before either state file.
+                // Recheck lock after existence inspection to serialize a
+                // concurrent first writer; never initialize missing state.
+                let state_exists = Self::state_exists(&identity.path)?;
+                match Self::existing_lock(&identity.path, false)? {
+                    Some(lock) => lock,
+                    None => {
+                        if state_exists || RootIdentity::capture(&self.parent)? != *identity {
+                            return Err(invalid());
+                        }
+                        return Ok(vec![]);
+                    }
+                }
+            }
+        };
+        private_file(&lock)?;
+        FileExt::lock_shared(&lock)?;
+        let check_lock = || -> Result<()> {
+            Self::check_lock(&identity.path, &lock)?;
+            if RootIdentity::capture(&self.parent)? != *identity {
+                return Err(invalid());
+            }
+            Ok(())
+        };
+        check_lock()?;
+        let (_, attempts) = Self::load(identity)?;
+        check_lock()?;
         Ok(attempts)
     }
     fn reserve(&self, identity: &RootIdentity, attempt: CheckoutAttempt) -> Result<()> {
