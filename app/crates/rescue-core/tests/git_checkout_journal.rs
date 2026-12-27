@@ -180,3 +180,86 @@ fn typed_review_exact_consent_and_root_binding_precede_durable_uncertainty() {
         assert!(!bytes.contains(private));
     }
 }
+
+#[test]
+fn fixed_private_root_facade_materializes_once_and_records_exact_readback() {
+    use rescue_core::{
+        checkout_private_root::PrivateCheckoutRoot,
+        git_checkout_journal::{
+            CheckoutJournal, CheckoutPublication, CheckoutReadbackStatus, execute_private_checkout,
+            generate_destination_id,
+        },
+    };
+    let dir = tempdir().unwrap();
+    let trusted = private_parent(dir.path());
+    let (_, snapshot) = fixture(dir.path());
+    let root = PrivateCheckoutRoot::prepare(&trusted).unwrap();
+    let path = root.verified_path().unwrap();
+    let leaf = generate_destination_id().unwrap();
+    let make_plan = || {
+        prepare_private_checkout(
+            &snapshot,
+            snapshot.source().commit_id(),
+            &leaf,
+            &[selected(&snapshot, "Docs/Note.md")],
+        )
+        .unwrap()
+    };
+    let plan = make_plan();
+    let digest = plan.digest().to_owned();
+    assert!(execute_private_checkout(&root, make_plan(), "wrong").is_err());
+    assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+    let result = execute_private_checkout(&root, plan, &digest).unwrap();
+    assert_eq!(result.destination_id(), leaf);
+    assert_eq!(result.digest(), digest);
+    assert_eq!(
+        result.publication(),
+        CheckoutPublication::ReportedPublishedDurabilityConfirmed
+    );
+    assert_eq!(
+        result.readback(),
+        CheckoutReadbackStatus::ExactSubsetObserved
+    );
+    assert_eq!(
+        fs::read(path.join(&leaf).join("Docs/Note.md")).unwrap(),
+        b"exact nested note\r\n"
+    );
+    assert_eq!(
+        CheckoutJournal::new(&path).attempts().unwrap(),
+        vec![result]
+    );
+    assert!(execute_private_checkout(&root, make_plan(), &digest).is_err());
+    assert_eq!(CheckoutJournal::new(&path).attempts().unwrap().len(), 1);
+}
+
+#[test]
+fn fixed_private_root_replacement_or_corrupt_journal_never_materializes() {
+    use rescue_core::{
+        checkout_private_root::PrivateCheckoutRoot,
+        git_checkout_journal::{execute_private_checkout, generate_destination_id},
+    };
+    let dir = tempdir().unwrap();
+    let trusted = private_parent(dir.path());
+    let (_, snapshot) = fixture(dir.path());
+    let root = PrivateCheckoutRoot::prepare(&trusted).unwrap();
+    let path = root.verified_path().unwrap();
+    let leaf = generate_destination_id().unwrap();
+    let make_plan = || {
+        prepare_private_checkout(
+            &snapshot,
+            snapshot.source().commit_id(),
+            &leaf,
+            &[selected(&snapshot, "Docs/Note.md")],
+        )
+        .unwrap()
+    };
+    let digest = make_plan().digest().to_owned();
+    fs::write(path.join(".checkout-attempts.json"), b"malformed").unwrap();
+    assert!(execute_private_checkout(&root, make_plan(), &digest).is_err());
+    assert!(!path.join(&leaf).exists());
+    fs::rename(&path, path.with_extension("old")).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(execute_private_checkout(&root, make_plan(), &digest).is_err());
+    assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+}

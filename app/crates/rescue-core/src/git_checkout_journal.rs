@@ -1,12 +1,14 @@
-//! Metadata-only local checkout dispatch reservation. No worker or publication
-//! route is exposed here. A lost authorization leaves a durable uncertain
+//! Metadata-only local checkout dispatch reservation and fixed-root execution.
+//! A lost authorization leaves a durable uncertain
 //! attempt; destination IDs are never recycled within this journal.
 //! The app-private root is trusted. This cannot detect rollback/deletion of
 //! both the key and journal by an attacker controlling that root.
 use crate::{
     RescueError, Result,
+    checkout_private_root::PrivateCheckoutRoot,
     git_checkout_rehearsal::{
-        ApprovedPrivateCheckout, MAX_CHECKOUT_BYTES, MAX_CHECKOUT_NOTES, PrivateCheckoutPlan,
+        ApprovedPrivateCheckout, CheckoutPublicationReadback, MAX_CHECKOUT_BYTES,
+        MAX_CHECKOUT_NOTES, PrivateCheckoutPlan, VerifiedMaterializedPrivateCheckout,
     },
     open_regular,
 };
@@ -67,8 +69,11 @@ pub enum CheckoutReadbackStatus {
 }
 /// Historical local metadata. A publication report and independent point-in-time
 /// readback are distinct. Neither grants reusable authority nor proves causality.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Only the journal can read persisted records and validate their MAC.
+/// ```compile_fail
+/// let _: rescue_core::git_checkout_journal::CheckoutAttempt = serde_json::from_str("{}").unwrap();
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CheckoutAttempt {
     destination_id: String,
     digest: String,
@@ -101,6 +106,8 @@ impl CheckoutAttempt {
             || !valid_hex(&self.digest, 64)
             || !(1..=MAX_CHECKOUT_NOTES).contains(&self.note_count)
             || !(1..=MAX_CHECKOUT_BYTES).contains(&self.byte_count)
+            || ((self.publication == CheckoutPublication::Uncertain)
+                != (self.readback == CheckoutReadbackStatus::NotObserved))
         {
             return Err(invalid());
         }
@@ -165,8 +172,34 @@ impl RootIdentity {
 #[serde(deny_unknown_fields)]
 struct Snapshot {
     version: u8,
+    #[serde(deserialize_with = "deserialize_attempts")]
     attempts: Vec<CheckoutAttempt>,
     mac: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAttempt {
+    destination_id: String,
+    digest: String,
+    note_count: usize,
+    byte_count: usize,
+    publication: CheckoutPublication,
+    readback: CheckoutReadbackStatus,
+}
+fn deserialize_attempts<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Vec<CheckoutAttempt>, D::Error> {
+    Ok(Vec::<RawAttempt>::deserialize(d)?
+        .into_iter()
+        .map(|a| CheckoutAttempt {
+            destination_id: a.destination_id,
+            digest: a.digest,
+            note_count: a.note_count,
+            byte_count: a.byte_count,
+            publication: a.publication,
+            readback: a.readback,
+        })
+        .collect())
 }
 fn private_file(file: &File) -> Result<()> {
     #[cfg(unix)]
@@ -218,12 +251,11 @@ impl CheckoutPublicationReview {
         &self.plan
     }
 }
-/// Opaque one-shot dispatch authority. W1 has no execution route. Future worker
-/// integration must consume it, revalidate the exact root, and record sealed
-/// outcome evidence. It cannot be reconstructed from persisted metadata.
+/// Opaque one-shot dispatch authority, consumed only by the fixed-root
+/// facade. It cannot be reconstructed from persisted metadata.
 pub struct CheckoutDispatchAuthorization {
-    _approved: ApprovedPrivateCheckout,
-    _identity: RootIdentity,
+    approved: ApprovedPrivateCheckout,
+    identity: RootIdentity,
     attempt: CheckoutAttempt,
 }
 impl CheckoutDispatchAuthorization {
@@ -231,6 +263,62 @@ impl CheckoutDispatchAuthorization {
         &self.attempt
     }
 }
+/// Explicit synchronous local execution. Invoke only after consent to the
+/// retained exact digest and current session; callers should use a bounded
+/// background worker. No network or arbitrary destination parent is accepted.
+/// Errors after reservation are conservatively uncertain; never retry this
+/// destination. An error during final journal sync is also uncertain even if
+/// an authenticated terminal receipt is subsequently visible on disk.
+pub fn execute_private_checkout(
+    root: &PrivateCheckoutRoot,
+    plan: PrivateCheckoutPlan,
+    retained_digest: &str,
+) -> Result<CheckoutAttempt> {
+    let journal = CheckoutJournal::new(root.verified_path()?);
+    let review = journal.prepare(plan)?;
+    let authorization = journal.begin(review, retained_digest)?;
+    execute_authorized(&journal, root, authorization, |approved, root| {
+        approved.materialize_in_private_root(root)
+    })
+}
+
+// Only private code can supply the publisher; no callers can inject a mock or
+// submit a purported successful report into the journal.
+fn execute_authorized(
+    journal: &CheckoutJournal,
+    root: &PrivateCheckoutRoot,
+    authorization: CheckoutDispatchAuthorization,
+    publish: impl FnOnce(
+        ApprovedPrivateCheckout,
+        &PrivateCheckoutRoot,
+    ) -> std::io::Result<VerifiedMaterializedPrivateCheckout>,
+) -> Result<CheckoutAttempt> {
+    let CheckoutDispatchAuthorization {
+        approved,
+        identity,
+        attempt,
+    } = authorization;
+    if RootIdentity::capture(&root.verified_path()?)? != identity {
+        return Err(invalid());
+    }
+    // Verify the durable reservation still exists before invoking publisher.
+    // Do not retain the journal lock during potentially lengthy file I/O.
+    {
+        let _lock = CheckoutJournal::lock(&identity.path)?;
+        let (_, attempts) = CheckoutJournal::load(&identity)?;
+        if !attempts.contains(&attempt)
+            || RootIdentity::capture(&root.verified_path()?)? != identity
+        {
+            return Err(invalid());
+        }
+    }
+    let result = publish(approved, root)?;
+    if RootIdentity::capture(&root.verified_path()?)? != identity {
+        return Err(invalid());
+    }
+    journal.record_outcome(&identity, &attempt, result)
+}
+
 pub struct CheckoutJournal {
     parent: PathBuf,
 }
@@ -274,8 +362,8 @@ impl CheckoutJournal {
         let approved = review.plan.confirm(retained_digest)?;
         self.reserve(&review.identity, attempt.clone())?;
         Ok(CheckoutDispatchAuthorization {
-            _approved: approved,
-            _identity: review.identity,
+            approved,
+            identity: review.identity,
             attempt,
         })
     }
@@ -359,9 +447,73 @@ impl CheckoutJournal {
             None => save_new_key(&identity.path)?,
         };
         attempts.push(attempt);
+        self.save(identity, &key, attempts)
+    }
+
+    fn record_outcome(
+        &self,
+        identity: &RootIdentity,
+        expected: &CheckoutAttempt,
+        result: VerifiedMaterializedPrivateCheckout,
+    ) -> Result<CheckoutAttempt> {
+        let manifest = result.manifest();
+        let notes = manifest.entries().len();
+        let bytes = manifest
+            .entries()
+            .iter()
+            .map(|e| e.byte_count())
+            .sum::<usize>();
+        if manifest.destination_id() != expected.destination_id
+            || result.review_digest() != expected.digest
+            || notes != expected.note_count
+            || bytes != expected.byte_count
+        {
+            return Err(invalid());
+        }
+        let mut outcome = expected.clone();
+        outcome.publication = if result.durability_confirmed() {
+            CheckoutPublication::ReportedPublishedDurabilityConfirmed
+        } else {
+            CheckoutPublication::ReportedPublishedDurabilityUnknown
+        };
+        outcome.readback = match result.readback() {
+            CheckoutPublicationReadback::Verified(report) => {
+                if report.verified_notes() != notes || report.verified_bytes() != bytes {
+                    return Err(invalid());
+                }
+                CheckoutReadbackStatus::ExactSubsetObserved
+            }
+            CheckoutPublicationReadback::Unverified => CheckoutReadbackStatus::VerificationFailed,
+        };
+        let _lock = Self::lock(&identity.path)?;
+        if RootIdentity::capture(&self.parent)? != *identity {
+            return Err(invalid());
+        }
+        let (key, mut attempts) = Self::load(identity)?;
+        let record = attempts
+            .iter_mut()
+            .find(|a| a.destination_id == expected.destination_id)
+            .ok_or_else(invalid)?;
+        if record != expected
+            || expected.publication != CheckoutPublication::Uncertain
+            || expected.readback != CheckoutReadbackStatus::NotObserved
+        {
+            return Err(invalid());
+        }
+        *record = outcome.clone();
+        self.save(identity, &key.ok_or_else(invalid)?, attempts)?;
+        Ok(outcome)
+    }
+
+    fn save(
+        &self,
+        identity: &RootIdentity,
+        key: &[u8; 32],
+        attempts: Vec<CheckoutAttempt>,
+    ) -> Result<()> {
         let snapshot = Snapshot {
             version: 1,
-            mac: identity.mac(&key, &attempts)?,
+            mac: identity.mac(key, &attempts)?,
             attempts,
         };
         let bytes = serde_json::to_vec(&snapshot)?;
@@ -397,6 +549,103 @@ mod tests {
             publication: CheckoutPublication::Uncertain,
             readback: CheckoutReadbackStatus::NotObserved,
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn fixture_plan(leaf: &str) -> PrivateCheckoutPlan {
+        use crate::{
+            git_checkout_rehearsal::{CheckoutSelection, prepare_private_checkout},
+            git_fetch::{decode_fetch_pack, prepare_shallow_branch_fetch, verify_fetch_envelope},
+            git_public_snapshot::VerifiedPublicGitSnapshot,
+        };
+        let ad = include_bytes!("../tests/fixtures/upload-pack/shallow-advertisement.bin");
+        let response = include_bytes!("../tests/fixtures/upload-pack/shallow-response.bin");
+        let request = prepare_shallow_branch_fetch(ad, "main").unwrap();
+        let pack = decode_fetch_pack(
+            &request,
+            &verify_fetch_envelope(&request, response).unwrap(),
+        )
+        .unwrap();
+        let oid = pack.wanted_commit().to_owned();
+        let snapshot = VerifiedPublicGitSnapshot::from_local_snapshot(
+            pack,
+            "fixture-owner",
+            "fixture-repo",
+            "main",
+            &oid,
+        )
+        .unwrap();
+        let note = &snapshot.snapshot().markdown()[0];
+        prepare_private_checkout(
+            &snapshot,
+            &oid,
+            leaf,
+            &[CheckoutSelection {
+                path: note.path(),
+                blob_id: note.object_id(),
+            }],
+        )
+        .unwrap()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn worker_error_keeps_write_ahead_uncertain_and_cannot_retry() {
+        let trusted = tempfile::tempdir().unwrap();
+        make_private(trusted.path());
+        let root = PrivateCheckoutRoot::prepare(trusted.path()).unwrap();
+        let path = root.verified_path().unwrap();
+        let journal = CheckoutJournal::new(&path);
+        let leaf = generate_destination_id().unwrap();
+        let plan = fixture_plan(&leaf);
+        let digest = plan.digest().to_owned();
+        let authorization = journal
+            .begin(journal.prepare(plan).unwrap(), &digest)
+            .unwrap();
+        let called = std::cell::Cell::new(0);
+        let result = execute_authorized(&journal, &root, authorization, |_, _| {
+            called.set(called.get() + 1);
+            assert_eq!(
+                journal.attempts().unwrap()[0].publication(),
+                CheckoutPublication::Uncertain
+            );
+            Err(std::io::Error::other("simulated worker failure"))
+        });
+        assert!(result.is_err());
+        assert_eq!(called.get(), 1);
+        assert_eq!(
+            journal.attempts().unwrap()[0].publication(),
+            CheckoutPublication::Uncertain
+        );
+        assert!(!path.join(&leaf).exists());
+        assert!(execute_private_checkout(&root, fixture_plan(&leaf), &digest).is_err());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn sealed_result_for_other_review_is_not_recorded() {
+        let trusted = tempfile::tempdir().unwrap();
+        make_private(trusted.path());
+        let root = PrivateCheckoutRoot::prepare(trusted.path()).unwrap();
+        let journal = CheckoutJournal::new(root.verified_path().unwrap());
+        let leaf = generate_destination_id().unwrap();
+        let plan = fixture_plan(&leaf);
+        let digest = plan.digest().to_owned();
+        let authorization = journal
+            .begin(journal.prepare(plan).unwrap(), &digest)
+            .unwrap();
+        let other = fixture_plan(&generate_destination_id().unwrap());
+        let other_digest = other.digest().to_owned();
+        let unrelated = other.confirm(&other_digest).unwrap();
+        assert!(
+            execute_authorized(&journal, &root, authorization, |_, root| unrelated
+                .materialize_in_private_root(root))
+            .is_err()
+        );
+        let records = journal.attempts().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].publication(), CheckoutPublication::Uncertain);
+        assert_eq!(records[0].readback(), CheckoutReadbackStatus::NotObserved);
     }
 
     #[test]
