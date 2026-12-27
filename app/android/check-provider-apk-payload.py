@@ -87,8 +87,25 @@ KEY_SHAPES = (
     re.compile(rb"(?<![A-Za-z0-9_-])(?:gh[pousr]_|github_pat_|glpat-|xox[abprs]-|xapp-)[A-Za-z0-9_-]{20,}", re.I),
     # Relay authority is an exact bearer header with 64 lowercase hex chars.
     # Do not reject generic headers, standalone digests or Git networking.
-    re.compile(rb"(?<![A-Za-z0-9_])Bearer [0-9a-f]{64}(?![0-9A-Fa-f])"),
+    re.compile(rb"(?<![A-Za-z0-9_])Bearer [0-9a-f]{64}(?![0-9A-Fa-f])", re.I),
+    # A raw 32-hex string can be a request identifier, not a code. Reject
+    # only explicitly labelled pairing secrets rather than all digests.
+    re.compile(rb'(?<![A-Za-z0-9_])(?:pairing_code|pairing code)"?\s*[:=]\s*"?[0-9a-f]{32}(?![0-9a-f])', re.I),
 )
+
+
+def contains_key_shape(payload):
+    if any(pattern.search(payload) for pattern in KEY_SHAPES):
+        return True
+    # Resource/DEX strings can be UTF-16. Inspect contiguous printable ASCII
+    # runs in both byte orders, not arbitrary every-other-byte extraction
+    # (which would invent false secrets across unrelated binary data).
+    for encoding, shift in ((rb"(?:[ -~]\x00){16,}", 0), (rb"(?:\x00[ -~]){16,}", 1)):
+        for match in re.finditer(encoding, payload):
+            decoded = match.group()[shift::2]
+            if any(pattern.search(decoded) for pattern in KEY_SHAPES):
+                return True
+    return False
 
 
 def violation(payload, allow_client=False):
@@ -98,7 +115,7 @@ def violation(payload, allow_client=False):
             return "host provider/relay route or authority marker"
     if any(signature in payload for signature in FIXTURE_SIGNATURES):
         return "embedded TLS test fixture material"
-    if any(pattern.search(payload) for pattern in KEY_SHAPES):
+    if contains_key_shape(payload):
         return "known provider/relay key shape"
     return None
 
@@ -169,6 +186,18 @@ def self_test():
         (b"\x00glpat-" + b"X" * 30 + b"\x00", True),
         (b"\x00ghp_\x00sk-\x00xoxb-\x00", False),
     ]
+    known_secrets = (
+        b'{"pairing_code":"' + b"a" * 32 + b'"}',
+        b"Pairing code: " + b"B" * 32,
+        b"Bearer " + b"A" * 64,
+        b"sk-proj-" + b"X" * 30,
+    )
+    for secret in known_secrets:
+        cases.extend((encoded, True) for encoded in (
+            secret, secret.decode("ascii").encode("utf-16-le"),
+            secret.decode("ascii").encode("utf-16-be"),
+        ))
+    cases.append((b'request_id":"' + b"a" * 32 + b'"', False))
     for marker in HOST_MARKERS + CLIENT_MARKERS:
         cases.extend(((b"\x00" + marker + b"\x00", True),
                       (marker.decode("ascii").encode("utf-16-le"), True)))
@@ -226,7 +255,7 @@ def self_test():
             apk.writestr("classes.dex", CLIENT_MARKERS[0])
         check_apk(archive, True)
         checked += 1
-        for sample in HOST_MARKERS + FIXTURE_SIGNATURES:
+        for sample in HOST_MARKERS + FIXTURE_SIGNATURES + known_secrets:
             with zipfile.ZipFile(archive, "w") as apk:
                 apk.writestr("classes.dex", CLIENT_MARKERS[0])
                 apk.writestr("assets/synthetic-fixture", sample)

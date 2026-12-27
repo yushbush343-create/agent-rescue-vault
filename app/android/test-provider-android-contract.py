@@ -164,6 +164,15 @@ require(all(marker in field for marker in ("FLAG_SECURE", "TYPE_TEXT_VARIATION_P
 require("exactHex(current.getText(),size)" in field and "RelayEnrollmentPolicy.wipe(result)" in field
         and "e.clear()" in field and ".toString(" not in field and "getClipboard" not in field,
         "pairing input consumes bounded bytes and clears without generic String/clipboard")
+require("staticfinalclassEntryextendsEditText" in field
+        and all(marker in field for marker in (
+            "onTextContextMenuItem(intid){returnfalse;}",
+            "onKeyShortcut(intkeyCode,KeyEventevent){returntrue;}",
+            "onDragEvent(DragEventevent){returnfalse;}",
+            "performContextMenuAction(intid){returnfalse;}",
+            "commitContent(InputContentInfoinfo,intflags,Bundleopts){returnfalse;}",
+        )),
+        "dedicated masked pairing field blocks clipboard, shortcut, drag and IME content routes")
 submit_pairing = compact(between(JAVA, "private void submitRelayField(", "private void clearRelayField("))
 require("RelayPairingBuildConfig.ENABLED" in submit_pairing and "consumeField(ticket,session)" in submit_pairing
         and "field.consume()" in submit_pairing and "finally{RelayEnrollmentPolicy.wipe(bytes);}" in submit_pairing
@@ -187,6 +196,10 @@ multi_method = compact(between(JAVA, "private void addContextInput(", "private v
 require(multi_method.index("ordinaryInputAllowed(") < multi_method.index("newEditText("),
         "provider multiline input denied before widget creation")
 action = compact(between(JAVA, "private String ordinaryActionValue(", "private void addRow("))
+require('if(relayFieldTicket!=null||LayoutPolicy.relayEnrollmentReviewScreen(displayedTitle)||LayoutPolicy.relayEnrollmentReviewScreen(pendingTitle))return"";' in action
+        and action.index("relayFieldTicket!=null") < action.index("input.getText()"),
+        "generic action rejects pairing/metadata screens before reading ordinary input")
+
 require(action.index("looksCredentialLikeProviderName(text)") < action.index("returntext.toString()")
         and action.index("looksCredentialLikeProviderProfileLabel(text)") < action.index("returntext.toString()"),
         "known credential and profile segment guard before generic String")

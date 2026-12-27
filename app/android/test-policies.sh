@@ -46,7 +46,7 @@ credential_entry_code() {
         capture && /^[[:space:]]+[0-9]+:/ { sub(/^[[:space:]]+/,""); print }
     '
 }
-for method in addCredentialFields addNoteCredentialFields mountCredentialFields beginRelayEnrollmentImport addPairingFingerprintField addPairingCodeField mountRelayField; do
+for method in addCredentialFields addNoteCredentialFields mountCredentialFields beginRelayEnrollmentImport addPairingFingerprintField addPairingCodeField mountRelayField readRelayEnrollmentResult deliverPendingRelayResult submitRelayField; do
     off_code="$(credential_entry_code "$STAGE/bridge" "$method")"
     if [[ "$off_code" != "0: return" ]]; then
         echo "Default Java artifact unexpectedly exposes credential-entry code: $method" >&2
@@ -118,7 +118,7 @@ java -Dagentrescue.auth.expected=true -cp "$STAGE/tests:$STAGE/auth-bridge:$ANDR
     dev.agentrescue.mobile.CredentialWorkerPolicyTest
 java -cp "$STAGE/tests:$STAGE/auth-bridge:$ANDROID_JAR" \
     dev.agentrescue.mobile.CheckoutWorkerPolicyTest
-for method in beginRelayEnrollmentImport addPairingFingerprintField addPairingCodeField mountRelayField; do
+for method in beginRelayEnrollmentImport addPairingFingerprintField addPairingCodeField mountRelayField readRelayEnrollmentResult deliverPendingRelayResult submitRelayField; do
     [[ "$(credential_entry_code "$STAGE/auth-bridge" "$method")" == "0: return" ]] || exit 65
 done
 

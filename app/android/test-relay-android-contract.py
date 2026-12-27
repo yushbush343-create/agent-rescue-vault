@@ -272,7 +272,8 @@ layout = compact(LAYOUT)
 if "relayEnrollmentReviewScreen" in LAYOUT:
     helper = layout[layout.index("staticbooleanrelayEnrollmentReviewScreen("):layout.index("staticbooleanordinaryInputAllowed(")]
     for title in ("Reviewbackendconnection", "Backendcatalogobservation", "Reviewbackendpairing",
-                  "Backendpairingobservation", "Reviewpairedcatalogread"):
+                  "Backendpairingobservation", "Reviewpairedcatalogread",
+                  "Choosebackendenrollmentmetadata", "Verifybackendfingerprint", "Enterone-timepairingcode"):
         require(f'"{title}".equals(title)' in helper, "exact protected relay enrollment title")
     require("if(relayEnrollmentReviewScreen(title))returntrue;" in layout
             and "||relayEnrollmentReviewScreen(title);" in layout
@@ -333,6 +334,31 @@ for title, following in (("BackendRelayReadiness", "RelayScopeRehearsal"),
     require(not any(marker in body for marker in ("p.input(", "p.context_input(", "Widget::Input", "Widget::CredentialFields")),
             title + " actual offline renderer has no input or credential widget")
 source = compact(ACCESSIBLE)
+if '"Choose backend enrollment metadata"' in ACCESSIBLE:
+    for name, title, following in (
+        ("RelayPairingMetadataSelection", "Choosebackendenrollmentmetadata", "RelayPairingFingerprint"),
+        ("RelayPairingFingerprint", "Verifybackendfingerprint", "RelayPairingCode"),
+        ("RelayPairingCode", "Enterone-timepairingcode", "RelayPairingObservation"),
+    ):
+        require(f'Screen::{name}=>"{title}"' in source,
+                "exact enrollment stage title agrees with protected Java policy")
+        start = ACCESSIBLE.index("Screen::" + name + " => {")
+        end = ACCESSIBLE.index("Screen::" + following + " => {", start)
+        body = compact(ACCESSIBLE[start:end])
+        require(not any(x in body for x in ("p.input(", "p.context_input(", "Widget::Input", "Widget::CredentialFields")),
+                "enrollment stage has no unrestricted action/input widget")
+        if name != "RelayPairingMetadataSelection":
+            widget = "PairingFingerprintField" if name == "RelayPairingFingerprint" else "PairingCodeField"
+            require(f"Widget::{widget}{{request_id:*request," in body,
+                    "masked enrollment widget holds only request token")
+    for method in ("addPairingFingerprintField", "addPairingCodeField"):
+        require(f'jni_str!("{method}"),jni_sig!("(J)V"),&[JValue::Long(request_id)]' in source,
+                "native renderer passes request token only")
+    require("!relayEnrollmentPending(session,lastRelayRequest)" in compact(JAVA)
+            and "relayEnrollment.expectedPickerPause(session,lastRelayRequest)" in compact(JAVA)
+            and "relayEnrollment.resumeAfterPicker(session,lastRelayRequest)" in compact(JAVA)
+            and 'jni_str!("relayEnrollmentPending"),jni_sig!("(JJ)Z")' in source,
+            "only exact pending picker survives its pause; ordinary background invalidates enrollment")
 if '"Backend pairing observation"' in ACCESSIBLE:
     require('Screen::RelayPairingObservation=>"Backendpairingobservation"' in source
             and 'Screen::RelayPairedCatalogReview=>"Reviewpairedcatalogread"' in source,
