@@ -271,3 +271,49 @@ mod tests {
         ));
     }
 }
+
+// Exercise actual sealed mock-transport authenticated imports at the public
+// egress boundaries. The locked library rejects before a caller can obtain an
+// export/context/sync artifact; keep one policy source rather than duplicate a
+// second origin policy in each serializer.
+#[cfg(all(test, feature = "authenticated-git"))]
+#[path = "qa38_authenticated_egress.rs"]
+mod authenticated_egress;
+
+#[cfg(test)]
+mod restricted_metadata_default_tests {
+    use super::*;
+    use crate::{agents::AgentRole, memory_note_export::review_private_note_export};
+
+    #[test]
+    fn malformed_restriction_never_becomes_an_exportable_manual_note_without_auth_transport() {
+        // This test intentionally synthesizes only an invalid marker, not
+        // authenticated evidence. The storage fail-closed check must be active
+        // even in the default build where the transport module is absent.
+        let dir = tempfile::tempdir().unwrap();
+        let lib = MemoryLibrary::new(dir.path());
+        let id = lib.import(b"RESTRICTED_MARKER_CONTROL").unwrap().0;
+        let mut p = Project::new("proj", "Project").unwrap();
+        p.add_task("task", "Task").unwrap();
+        p.register_agent("agent", "Agent", AgentRole::Developer, AgentKind::Simulated)
+            .unwrap();
+        p.assign("task", "agent").unwrap();
+        lib.set_project_link(id, p.id(), false, true).unwrap();
+        let preview = ContextPreview::prepare(&p, &lib, "task", "agent", &[id]).unwrap();
+        let export = review_private_note_export(&lib, id).unwrap();
+        let digest = export.digest().to_owned();
+        let path = dir.path().join(".memory-library.json");
+        let original = std::fs::read(&path).unwrap();
+        let mut malformed: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        malformed["notes"][0]["authenticated_restricted"] = true.into();
+        let bytes = serde_json::to_vec(&malformed).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(lib.get(id).is_err());
+        assert!(review_private_note_export(&lib, id).is_err());
+        assert!(export.confirm(&lib, id, &digest).is_err());
+        assert!(preview.confirm(&p, &lib, preview.digest()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::write(&path, original).unwrap();
+        assert_eq!(lib.get(id).unwrap().body, "RESTRICTED_MARKER_CONTROL");
+    }
+}
