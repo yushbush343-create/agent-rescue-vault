@@ -6,7 +6,7 @@
 use crate::{
     relay_pairing_protocol::{PairingCode, PairingRequest},
     relay_protocol::catalog_review_digest,
-    relay_session::{RelayBearer, RelayScope, RelaySessionRegistry},
+    relay_session::{RelayBearer, RelaySessionRegistry, RelaySessionRevocationHandle},
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -60,16 +60,37 @@ impl IssuedPairing {
 }
 /// A real scoped local relay session, never a provider/account credential.
 /// Only an explicit consuming transfer can expose the bearer for transport.
+/// Opaque operator revocation authority, independent of delivered bearer.
+/// No Clone/Debug/Serialize or raw access.
+pub struct PairingSessionRevocation {
+    handle: RelaySessionRevocationHandle,
+}
 pub struct PairingRedemption {
     bearer: RelayBearer,
+    revocation: PairingSessionRevocation,
 }
 impl PairingRedemption {
     pub fn ttl_seconds(&self) -> u32 {
         PAIRING_SESSION_TTL.as_secs() as u32
     }
+    /// Trusted delivery must retain the independent handle for revocation
+    /// on response failure or later operator cancellation.
+    pub fn into_parts(self) -> (RelayBearer, PairingSessionRevocation) {
+        (self.bearer, self.revocation)
+    }
+    /// Compatibility for explicit local callers that deliberately discard
+    /// post-delivery revocation authority. Network delivery uses into_parts.
     pub fn into_bearer(self) -> RelayBearer {
         self.bearer
     }
+}
+/// Atomically consumed exact code, still not a session. The trusted
+/// enrollment journal must reserve before minting. No raw code retained.
+pub(crate) struct ClaimedPairingRedemption {
+    registry_binding: Tag,
+    code_tag: Tag,
+    project_id: String,
+    expires: Instant,
 }
 struct Pending {
     project_id: String,
@@ -211,15 +232,31 @@ impl RelayPairingRegistry {
     /// Trusted local caller may discard an undelivered redemption after a
     /// failed durable audit. No bearer is returned; revoke before drop.
     pub fn discard_redemption(&self, redemption: PairingRedemption) -> Result<()> {
+        self.revoke_session(redemption.revocation)
+    }
+    /// Trusted operator revocation after delivery, with no raw bearer.
+    /// The handle is consuming and bound to the exact issuing registry.
+    pub fn revoke_session(&self, handle: PairingSessionRevocation) -> Result<()> {
         self.sessions
-            .revoke(&redemption.bearer)
+            .revoke_paired_catalog(handle.handle)
             .map_err(|_| PairingRegistryError::Denied)
     }
-    /// This is the only redemption path. Global rolling rate bound applies
-    /// even to unknown codes; known code scope mismatch burns after 3 tries.
-    /// The mutex consumes before session issuance, so races cannot mint two
-    /// sessions. No caller can choose an elevated scope or session TTL.
+    fn registry_binding(&self) -> Tag {
+        *blake3::keyed_hash(&self.key, b"agent-rescue/relay-pairing-claim-registry/v1\0").as_bytes()
+    }
+    /// Trusted local convenience. Network enrollment must use the atomic
+    /// claim first, durable journal reservation, then fixed mint boundary.
     pub fn redeem(&self, request: PairingRequest) -> Result<PairingRedemption> {
+        let claim = self.claim_redemption(request)?;
+        self.mint_redemption(claim)
+    }
+    /// Validate/consume the exact live code before any durable allocation or
+    /// session mint. Invalid, replayed, or rate-limited requests produce no
+    /// claim. Dropping a claim never restores its spent code.
+    pub(crate) fn claim_redemption(
+        &self,
+        request: PairingRequest,
+    ) -> Result<ClaimedPairingRedemption> {
         let project = request.project_id().to_owned();
         let backend_matches = request.backend_digest() == self.backend_digest;
         let request_id = request.request_id().to_owned();
@@ -227,52 +264,85 @@ impl RelayPairingRegistry {
         let code = request.into_code();
         let tag = self.tag(&code);
         drop(code);
-        {
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| PairingRegistryError::Unavailable)?;
-            let now = (self.clock)();
-            state.pending.retain(|_, p| now < p.expires);
-            while state
-                .redemptions
-                .front()
-                .is_some_and(|t| now.saturating_duration_since(*t) >= REDEMPTION_WINDOW)
-            {
-                state.redemptions.pop_front();
-            }
-            if state.redemptions.len() >= MAX_REDEMPTIONS_PER_WINDOW {
-                return Err(PairingRegistryError::RateLimited);
-            }
-            state.redemptions.push_back(now);
-            if [&project, &request_id, &reviewed_backend]
-                .iter()
-                .any(|field| self.contains_live_code(&state, field))
-            {
-                return Err(PairingRegistryError::Denied);
-            }
-            let pending = state
-                .pending
-                .get_mut(&tag)
-                .ok_or(PairingRegistryError::Denied)?;
-            if !backend_matches || pending.project_id != project {
-                pending.mismatches += 1;
-                if pending.mismatches >= MAX_CODE_MISMATCHES {
-                    state.pending.remove(&tag);
-                }
-                return Err(PairingRegistryError::Denied);
-            }
-            state
-                .pending
-                .remove(&tag)
-                .ok_or(PairingRegistryError::Denied)?;
-        }
-        // Consumed permanently, even if actual bounded session mint fails.
-        let bearer = self
-            .sessions
-            .issue(&project, RelayScope::CatalogRead, PAIRING_SESSION_TTL)
+        let mut state = self
+            .state
+            .lock()
             .map_err(|_| PairingRegistryError::Unavailable)?;
-        Ok(PairingRedemption { bearer })
+        let now = (self.clock)();
+        state.pending.retain(|_, p| now < p.expires);
+        while state
+            .redemptions
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= REDEMPTION_WINDOW)
+        {
+            state.redemptions.pop_front();
+        }
+        if state.redemptions.len() >= MAX_REDEMPTIONS_PER_WINDOW {
+            return Err(PairingRegistryError::RateLimited);
+        }
+        state.redemptions.push_back(now);
+        if [&project, &request_id, &reviewed_backend]
+            .iter()
+            .any(|field| self.contains_live_code(&state, field))
+        {
+            return Err(PairingRegistryError::Denied);
+        }
+        let pending = state
+            .pending
+            .get_mut(&tag)
+            .ok_or(PairingRegistryError::Denied)?;
+        if !backend_matches || pending.project_id != project {
+            pending.mismatches += 1;
+            if pending.mismatches >= MAX_CODE_MISMATCHES {
+                state.pending.remove(&tag);
+            }
+            return Err(PairingRegistryError::Denied);
+        }
+        let pending = state
+            .pending
+            .remove(&tag)
+            .ok_or(PairingRegistryError::Denied)?;
+        Ok(ClaimedPairingRedemption {
+            registry_binding: self.registry_binding(),
+            code_tag: tag,
+            project_id: project,
+            expires: pending.expires,
+        })
+    }
+    /// Trusted fixed wrapper calls this only after reserving a valid claim
+    /// durably. Rechecks issuer and code expiry, consumes claim before
+    /// minting actual CatalogRead bearer. No auto retry or scope elevation.
+    pub(crate) fn mint_redemption(
+        &self,
+        claim: ClaimedPairingRedemption,
+    ) -> Result<PairingRedemption> {
+        if claim.registry_binding != self.registry_binding() || (self.clock)() >= claim.expires {
+            return Err(PairingRegistryError::Denied);
+        }
+        let (bearer, handle) = self
+            .sessions
+            .issue_paired_catalog(&claim.project_id, PAIRING_SESSION_TTL)
+            .map_err(|_| PairingRegistryError::Unavailable)?;
+        // No encoded bearer is exposed to pairing registry. Check presented
+        // and currently live pairing code tags before delivering it.
+        let collision = match self.state.lock() {
+            Ok(mut state) => {
+                let now = (self.clock)();
+                state.pending.retain(|_, p| now < p.expires);
+                let mut tags = state.pending.keys().copied().collect::<Vec<_>>();
+                tags.push(claim.code_tag);
+                bearer.collides_with_pairing_tags(&self.key, &tags)
+            }
+            Err(_) => true,
+        };
+        if collision || (self.clock)() >= claim.expires {
+            let _ = self.sessions.revoke_paired_catalog(handle);
+            return Err(PairingRegistryError::Denied);
+        }
+        Ok(PairingRedemption {
+            bearer,
+            revocation: PairingSessionRevocation { handle },
+        })
     }
 }
 #[cfg(test)]
@@ -299,6 +369,7 @@ mod tests {
 #[cfg(test)]
 mod redemption_tests {
     use super::*;
+    use crate::relay_session::RelayScope;
     fn backend() -> String {
         "a".repeat(64)
     }
@@ -310,6 +381,84 @@ mod redemption_tests {
             PairingCode::from_transfer(code.to_owned()).unwrap(),
         )
         .unwrap()
+    }
+    #[test]
+    fn valid_claim_is_spent_and_cannot_mint_in_other_registry_or_after_expiry() {
+        let sessions = Arc::new(RelaySessionRegistry::new().unwrap());
+        let clock = Arc::new(Mutex::new(Instant::now()));
+        let c = clock.clone();
+        let registry = RelayPairingRegistry::with_clock(&backend(), sessions.clone(), move || {
+            *c.lock().unwrap()
+        })
+        .unwrap();
+        let foreign = RelayPairingRegistry::new(&backend(), sessions).unwrap();
+        let (code, _) = registry
+            .issue("project", &backend(), MAX_PAIRING_TTL)
+            .unwrap()
+            .into_parts();
+        let t = code.into_transfer();
+        let claim = registry
+            .claim_redemption(request(t.as_str(), "project", &backend(), 1))
+            .unwrap();
+        assert!(foreign.mint_redemption(claim).is_err());
+        assert!(
+            registry
+                .claim_redemption(request(t.as_str(), "project", &backend(), 2))
+                .is_err()
+        );
+        let (code, _) = registry
+            .issue("project", &backend(), Duration::from_secs(1))
+            .unwrap()
+            .into_parts();
+        let t = code.into_transfer();
+        let claim = registry
+            .claim_redemption(request(t.as_str(), "project", &backend(), 3))
+            .unwrap();
+        *clock.lock().unwrap() += Duration::from_secs(1);
+        assert!(registry.mint_redemption(claim).is_err());
+        assert!(
+            registry
+                .claim_redemption(request(t.as_str(), "project", &backend(), 4))
+                .is_err()
+        );
+    }
+    #[test]
+    fn post_delivery_revocation_handle_denies_actual_backend_catalog_scope() {
+        use crate::{
+            relay_mock_backend::MockRelayBackend,
+            relay_protocol::{RelayCatalogRequest, RelayRequest},
+        };
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let backend = MockRelayBackend::new(root.path()).unwrap();
+        let registry = backend.pairing_registry(&backend_digest()).unwrap();
+        let (code, _) = registry
+            .issue("project", &backend_digest(), MAX_PAIRING_TTL)
+            .unwrap()
+            .into_parts();
+        let t = code.into_transfer();
+        let redemption = registry
+            .redeem(request(t.as_str(), "project", &backend_digest(), 1))
+            .unwrap();
+        let (bearer, handle) = redemption.into_parts();
+        let req =
+            || RelayRequest::Catalog(RelayCatalogRequest::new("project", &"a".repeat(32)).unwrap());
+        assert!(backend.handle(&bearer, req()).is_ok());
+        registry.revoke_session(handle).unwrap();
+        assert!(
+            backend
+                .handle(
+                    &bearer,
+                    RelayRequest::Catalog(
+                        RelayCatalogRequest::new("project", &"b".repeat(32)).unwrap()
+                    )
+                )
+                .is_err()
+        );
+    }
+    fn backend_digest() -> String {
+        backend()
     }
     #[test]
     fn actual_catalog_only_session_one_time_replay_cancel_and_foreign_registry() {

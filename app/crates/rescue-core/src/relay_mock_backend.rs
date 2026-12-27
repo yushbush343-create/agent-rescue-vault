@@ -18,7 +18,7 @@ use crate::{
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use thiserror::Error;
@@ -97,7 +97,7 @@ struct Retained {
 /// Own only on a trusted host. Sessions and prompt previews live in memory;
 /// the durable journal contains request metadata only. No provider connector.
 pub struct MockRelayBackend {
-    sessions: RelaySessionRegistry,
+    sessions: Arc<RelaySessionRegistry>,
     journal: RelayAttemptJournal,
     retained: Mutex<RetentionState>,
 }
@@ -106,7 +106,7 @@ impl MockRelayBackend {
         let journal = RelayAttemptJournal::open_bound(root).map_err(|_| MockRelayError::Journal)?;
         journal.list().map_err(|_| MockRelayError::Journal)?;
         Ok(Self {
-            sessions: RelaySessionRegistry::new()?,
+            sessions: Arc::new(RelaySessionRegistry::new()?),
             journal,
             retained: Mutex::new(RetentionState {
                 entries: HashMap::new(),
@@ -115,6 +115,18 @@ impl MockRelayBackend {
         })
     }
 
+    /// Trusted operator provisioning only. The supplied backend identity
+    /// must be derived from the exact configured TLS endpoint; a client
+    /// assertion is never accepted here. Pairing mints into this backend's
+    /// actual session registry without exposing generic registry authority.
+    #[cfg(feature = "relay-pairing")]
+    pub fn pairing_registry(
+        &self,
+        backend_digest: &str,
+    ) -> Result<crate::relay_pairing::RelayPairingRegistry, MockRelayError> {
+        crate::relay_pairing::RelayPairingRegistry::new(backend_digest, Arc::clone(&self.sessions))
+            .map_err(|_| MockRelayError::Unavailable)
+    }
     /// Trusted local operator only. Do not expose over HTTP.
     pub fn issue_session(
         &self,

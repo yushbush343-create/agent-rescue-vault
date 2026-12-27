@@ -92,6 +92,21 @@ impl RelayBearer {
             .any(|window| window.eq_ignore_ascii_case(encoded.as_bytes()))
     }
 
+    /// Pairing transport echo guard without returning raw bearer bytes.
+    /// Compare each encoded 128-bit window against opaque keyed code tags.
+    #[cfg(feature = "relay-pairing")]
+    pub(crate) fn collides_with_pairing_tags(&self, key: &[u8; 32], tags: &[[u8; 32]]) -> bool {
+        let mut encoded = Zeroizing::new(String::with_capacity(64));
+        for byte in self.0.iter() {
+            write!(&mut encoded, "{byte:02x}").expect("writing to String cannot fail");
+        }
+        encoded.as_bytes().windows(32).any(|window| {
+            let mut h = blake3::Hasher::new_keyed(key);
+            h.update(b"agent-rescue/relay-pairing-code/v1\0");
+            h.update(window);
+            tags.contains(h.finalize().as_bytes())
+        })
+    }
     /// Parse a presented header into an ephemeral candidate. Format validity
     /// is not authentication: only a matching registered keyed hash grants
     /// authority. The caller must clear any owned transport header buffer.
@@ -182,6 +197,14 @@ struct Session {
 }
 type SessionKey = [u8; 32];
 
+/// Trusted operator's one-shot revocation handle for a paired catalog
+/// session. Registry-keyed identity only; no raw bearer, Debug, Clone or
+/// serialization. It cannot authorize a request.
+#[cfg(feature = "relay-pairing")]
+pub(crate) struct RelaySessionRevocationHandle {
+    key: SessionKey,
+    project_id: String,
+}
 /// Own on the trusted server only. Raw bearers are never retained in this
 /// registry; only domain-separated keyed hashes index bounded session state.
 /// Process restart loses all sessions/approvals. No persistence or logging.
@@ -519,6 +542,46 @@ impl RelaySessionRegistry {
             })
         })
     }
+    /// Pairing-only issuance retains an independent opaque revocation
+    /// handle. The caller chooses no scope other than CatalogRead.
+    #[cfg(feature = "relay-pairing")]
+    pub(crate) fn issue_paired_catalog(
+        &self,
+        project_id: &str,
+        ttl: Duration,
+    ) -> Result<(RelayBearer, RelaySessionRevocationHandle), RelaySessionError> {
+        let bearer = self.issue(project_id, RelayScope::CatalogRead, ttl)?;
+        let handle = RelaySessionRevocationHandle {
+            key: self.hash(&bearer),
+            project_id: project_id.into(),
+        };
+        Ok((bearer, handle))
+    }
+    /// Exact same issuing registry and project/scope, no bearer needed.
+    /// Revocation wins only against future consumption; it cannot undo an
+    /// already-consumed in-flight grant.
+    #[cfg(feature = "relay-pairing")]
+    pub(crate) fn revoke_paired_catalog(
+        &self,
+        handle: RelaySessionRevocationHandle,
+    ) -> Result<(), RelaySessionError> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| RelaySessionError::Unavailable)?;
+        let now = (self.clock)();
+        let session = sessions
+            .get(&handle.key)
+            .filter(|s| now < s.expires)
+            .ok_or(RelaySessionError::SessionUnavailable)?;
+        if session.project_id != handle.project_id || session.scope != RelayScope::CatalogRead {
+            return Err(RelaySessionError::ScopeDenied);
+        }
+        sessions
+            .remove(&handle.key)
+            .ok_or(RelaySessionError::SessionUnavailable)?;
+        Ok(())
+    }
     /// Revoke exact bearer, preventing future requests. Any already consumed
     /// grant is not evidence of cancellation before dispatch.
     pub fn revoke(&self, bearer: &RelayBearer) -> Result<(), RelaySessionError> {
@@ -581,6 +644,56 @@ fn reserve_request(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "relay-pairing")]
+    #[test]
+    fn paired_revocation_exact_registry_expiry_and_consume_race() {
+        let clock = std::sync::Arc::new(Mutex::new(Instant::now()));
+        let server_clock = clock.clone();
+        let registry =
+            RelaySessionRegistry::with_clock(move || *server_clock.lock().unwrap()).unwrap();
+        let foreign = RelaySessionRegistry::new().unwrap();
+        let (bearer, handle) = registry
+            .issue_paired_catalog("project", Duration::from_secs(60))
+            .unwrap();
+        assert!(foreign.revoke_paired_catalog(handle).is_err());
+        assert!(
+            registry
+                .validate_scope(&bearer, "project", RelayScope::CatalogRead)
+                .is_ok()
+        );
+        let (expired, handle) = registry
+            .issue_paired_catalog("project", Duration::from_secs(1))
+            .unwrap();
+        *clock.lock().unwrap() += Duration::from_secs(1);
+        assert!(registry.revoke_paired_catalog(handle).is_err());
+        assert!(
+            registry
+                .validate_scope(&expired, "project", RelayScope::CatalogRead)
+                .is_err()
+        );
+        let (bearer, handle) = registry
+            .issue_paired_catalog("project", Duration::from_secs(60))
+            .unwrap();
+        let gate = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            let r = &registry;
+            let b = &bearer;
+            let g = &gate;
+            let consume = s.spawn(move || {
+                g.wait();
+                r.consume_catalog(b, "project", &"2".repeat(32)).is_ok()
+            });
+            gate.wait();
+            assert!(registry.revoke_paired_catalog(handle).is_ok());
+            let _ = consume.join().unwrap(); // whichever linearized first
+        });
+        assert!(
+            registry
+                .consume_catalog(&bearer, "project", &"3".repeat(32))
+                .is_err()
+        );
+    }
+
     use super::*;
     use std::sync::{Arc, Barrier};
 
