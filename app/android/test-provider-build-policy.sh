@@ -21,6 +21,7 @@ apk_provider_host_verify_feature_tree "$on_tree"; count=$((count+1))
 apk_provider_host_verify_feature_tree "$off_tree"$'\n└── relay_protocol'; count=$((count+1))
 apk_provider_host_verify_feature_tree "$on_tree"$'\n└── relay_protocol'; count=$((count+1))
 for invalid in '' 'rescue-android' 'rescue-core'     "$off_tree"$'\n└── rescue-core feature "provider-openai-host"'     "$on_tree"$'\n└── rescue-core feature "provider_openai_host"' "$off_tree"$'\n└── provider_usage_receipt' \
+    "$off_tree"$'\n└── rescue-core feature "bridge-github-host"' "$on_tree"$'\n└── bridge_github_host' \
     "$off_tree"$'\n└── rescue-relay v0.1.0' "$on_tree"$'\n└── rescue_relay' \
     "$off_tree"$'\n└── relay_session' "$on_tree"$'\n└── relay_attempt_journal' "$off_tree"$'\n└── relay_mock_backend' \
     "$off_tree"$'\n└── relay_provider_bridge' "$off_tree"$'\n└── rescue-core feature "relay-https-client"' \

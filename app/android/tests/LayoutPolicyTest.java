@@ -250,6 +250,23 @@ public class LayoutPolicyTest {
                     }
             checked++;
         }
+        for(String title:new String[]{"External coordination","Import bridge observation","Review bridge observation"}){
+            boolean compose=title.equals("Import bridge observation");
+            if(!LayoutPolicy.secureWindow(title)||!LayoutPolicy.detachTransientReview(title)
+                    ||LayoutPolicy.canClearSecureWindow(true,true,true,title)
+                    ||LayoutPolicy.preserveInputDraft(true,true,title)||LayoutPolicy.offlineReplacementScreen(title)
+                    ||LayoutPolicy.privateDraftInput(title)!=compose||LayoutPolicy.exactPrivateInput(title)!=compose)
+                throw new AssertionError("bridge review privacy and lifecycle: "+title);
+            for(String field:new String[]{"Observation metadata","Body","Token","API key","Message"})
+                for(boolean numeric:new boolean[]{false,true})
+                    for(boolean multiline:new boolean[]{false,true}){
+                        if(LayoutPolicy.ordinaryInputAllowed(title,field,numeric,multiline)
+                                !=(compose&&field.equals("Observation metadata")&&!numeric&&multiline))
+                            throw new AssertionError("bridge field allow-list");
+                        checked++;
+                    }
+            checked++;
+        }
         for(String title:new String[]{"Replacement commit details","Review offline replacement","Local replacement planned",
                 "Sync attempt journal","Review cancel planned attempt"}){
             if(!LayoutPolicy.offlineReplacementScreen(title))throw new AssertionError("offline replacement screen");

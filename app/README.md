@@ -201,3 +201,24 @@ This is scripted local simulation; it never contacts a model provider or
 executes external work. History bodies are private local data, not public vault
 export content. See [QA37 local collaboration](docs/QA37-LOCAL-COLLABORATION.md)
 for bounds, trust limits and physical-device acceptance steps.
+
+
+## QA38 external coordination
+Open Agents → External coordination to review and import sanitized historical
+bridge metadata. This does not make either participant an authenticated or
+connected agent. For a bounded copied comment envelope:
+
+    rescue-cli inspect-bridge-observation FILE
+
+For a separately authorized host-only GET, build with the
+`bridge-github-host` feature and review one issue/comment:
+
+    rescue-cli preview-bridge-comment ISSUE COMMENT
+    rescue-cli read-bridge-comment ISSUE COMMENT REVIEWED_DIGEST --confirm-read
+
+The host-only credential is sourced from `AGENT_RESCUE_BRIDGE_GITHUB_TOKEN`
+only after exact review; never embed or pass a token as an argument. Use a
+separate narrowly scoped GitHub credential with permission only to read the
+selected repository's issues. The command emits sanitized local metadata,
+not comment bodies. No automatic polling, posting, dispatch or live model
+execution is included. See [QA38 bridge coordination](docs/QA38-BRIDGE-COORDINATION.md).

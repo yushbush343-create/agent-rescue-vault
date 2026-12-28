@@ -14,6 +14,8 @@ import zipfile
 
 MAX_PAYLOAD = 256 * 1024 * 1024
 HOST_MARKERS = (
+    b"AGENT_RESCUE_BRIDGE_GITHUB_TOKEN", b"bridge-github-host", b"bridge_github_host",
+    b"AuthorizedBridgeComment", b"BridgeCommentReview",
     b"OPENAI_API_KEY", b"api.openai.com", b"provider_openai_host",
     b"provider-openai-host", b"/v1/models", b"/v1/responses",
     b"probe-openai-models", b"generate-openai-text", b"preview-openai-text",

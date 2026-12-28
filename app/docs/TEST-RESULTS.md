@@ -861,3 +861,58 @@ Signed non-debug ARM64 versionCode 37/versionName 0.1.37:
   alignment, launcher, version and label verified. Source manifest (247
   Cargo/crate/Android files) before and after all three builds matches
   SHA256 e0ea429b483ee67e14c7919f977f8137323545c0374826db2df34778ab9bff30.
+
+## QA38 — Read-only external bridge evidence and local reviewed handoff
+
+Cloned exact QA37 published main 1830df77520789a16709b28762ce5c3ba442845a,
+tree 6fb70290dbe6660916264c3411691c2a74474c26. Six specialist implementation
+and verification wave. Final source:
+- **894 all-feature Rust tests passed**, 0 failed, one optional ignored.
+- **787 default host Rust tests passed**, 0 failed, one optional ignored.
+- Fresh certificate smoke separately selected and executed: **1/1 passed**.
+- Strict host workspace default/all-feature Clippy, fmt and diff checks passed.
+- New tests: 7 bridge core, 6 reviewed local claim/handoff, 14 independent
+  adversarial, 7 bounded host GET tests (mock transport), 3 CLI, 4 native
+  controller tests. Reproduced raw bidi, oversized source ID and inconsistent
+  READY digest acceptance failures, then fixed. Real concurrent SQLite writes,
+  duplicate no-op/conflict, stale/replayed claim rejection, historical
+  checkpoint preservation, QA37 legacy checksum compatibility, invalid
+  rehashed snapshots, and no private body/public export leakage verified.
+- Native Android default controller library 82/82, with explicit revision-bound
+  review, project switch/cancel/rotation/resume invalidation and field size
+  guard. Java exact screen/input/layout guard reproduced red then green;
+  API35 **1,447 policy cases** across 12 harnesses, credential/checkout
+  142+102 and pairing 118 repeated; auth build 24, checkout bridge 30,
+  provider host graph 122, provider Android 89, payload 759, relay 179.
+- Agent Rescue's bridge host feature newly fails Android graph policy and
+  its host credential marker is denied by the actual APK payload scanner.
+- Independently fetched two exact extant owner-repo bridge comments via
+  authorized GitHub connector. Transformed their exact source data with
+  compiled offline CLI under a seccomp filter verified to deny sockets.
+  Both outputs contained only the eight permitted metadata fields, no raw
+  body. No extracted records or private comment contents committed to Git.
+  No host real REST request made; connector access and host mock tests are
+  intentionally distinct evidence.
+
+No real agent identity, current presence, background polling, model inference,
+actual provider or host credential, paid request, external task execution,
+deployed service, actual phone installation or live queue ownership claimed.
+
+Signed non-debug ARM64 versionCode 38/versionName 0.1.38:
+- Default (dev.agentrescue.mobile.qa38): 6,242,907 bytes, SHA256
+  33bfd86fb8e73334d9f4e43f85459b3cd6ee2418bc9270ac9ffd397e9b1cfb45.
+- Auth-read (same package, Git auth only): 6,349,403 bytes, SHA256
+  28389e4a25f1c6521a3b829762da7eb4a239144d10001548c08f69c20b291ca0.
+- Pairing-only (dev.agentrescue.mobile.qa38pair): 6,439,515 bytes, SHA256
+  3ebc884660f86a25c8ddaaaee870ca0baaed331eb88a4840471a8e66fac89a92.
+- Signing certificate SHA256
+  3fa78484f2147d362fe3ef67d2a19a8709a2fcf0eb2ae3bb4d3e606b85c4f7d4.
+- Strict ARM64 Clippy, exact JNI and feature boundary, signed all-member
+  payload checks, v2/v3 signatures, ZIP integrity and 16 KiB ELF alignment,
+  non-debug QA38 label and package verified for all three. Pairing requires
+  explicit scan policy and is denied by default.
+- The 257-file Cargo/crate/Android source manifest before and after the
+  builds matches SHA256 f96a1cc67eeee03ec9bdceb34a60b78ff4ac9409daf8103aacf3a2087d4b00c4.
+
+- Forced Android build with `bridge-github-host` rejected by the intended
+  compile-time host-only error, not a toolchain failure.

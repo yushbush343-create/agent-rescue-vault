@@ -10,6 +10,9 @@ use std::path::PathBuf;
 #[path = "collaboration_view.rs"]
 mod collaboration_view;
 use collaboration_view::{CollaborationCommand, LocalCollaboration};
+#[path = "external_coordination_view.rs"]
+mod external_coordination_view;
+use external_coordination_view::{ExternalCoordinationCommand, ExternalCoordinationView};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Screen {
@@ -18,6 +21,9 @@ enum Screen {
     TaskChannel,
     ChatCompose,
     TaskCompose,
+    ExternalCoordination,
+    BridgeImport,
+    BridgeReview,
     Memory,
     SyncReadiness,
     AuthTarget,
@@ -122,6 +128,7 @@ enum Screen {
 #[derive(Clone, Debug)]
 enum Command {
     Collaboration(CollaborationCommand),
+    ExternalCoordination(ExternalCoordinationCommand),
     OpenProject(String),
     SearchHistory,
     RefreshSyncReadiness,
@@ -1668,6 +1675,8 @@ struct Controller {
     ui: Ui,
     collaboration_view: Option<LocalCollaboration>,
     collaboration_generation: u64,
+    external_coordination_view: Option<ExternalCoordinationView>,
+    external_generation: u64,
     screen: Screen,
     settings_return: Screen,
     root: PathBuf,
@@ -1824,6 +1833,8 @@ impl Controller {
             ui,
             collaboration_view: None,
             collaboration_generation: 0,
+            external_coordination_view: None,
+            external_generation: 0,
             root: root.to_owned(),
             screen,
             settings_return: Screen::Projects,
@@ -1977,6 +1988,17 @@ impl Controller {
             Screen::Projects => return false,
             Screen::AgentChat | Screen::TaskChannel | Screen::ChatCompose | Screen::TaskCompose => {
                 Command::Collaboration(CollaborationCommand::Back)
+            }
+            Screen::ExternalCoordination | Screen::BridgeImport | Screen::BridgeReview => {
+                match self.external_coordination_view.as_ref() {
+                    Some(view) => Command::ExternalCoordination(ExternalCoordinationCommand::Back(
+                        view.generation(),
+                    )),
+                    None => {
+                        self.discard_external_coordination();
+                        return true;
+                    }
+                }
             }
             Screen::Memory => Command::Action(Action::Navigate(Route::Dashboard)),
             Screen::SyncReadiness => Command::Screen(Screen::Memory),
@@ -2134,6 +2156,9 @@ impl Controller {
     fn choose_screen(&mut self, screen: Screen) {
         if !screen.collaboration() {
             self.collaboration_view = None;
+        }
+        if !screen.external_coordination() {
+            self.external_coordination_view = None;
         }
         #[cfg(feature = "relay-catalog-client")]
         let catalog_screen = screen == Screen::RelayCatalogObservation;
@@ -2588,6 +2613,15 @@ impl Controller {
         }
         if self.screen.collaboration() {
             self.discard_collaboration();
+        }
+        if let Command::ExternalCoordination(command) = cmd {
+            if let Err(error) = self.external_coordination_action(command, &input) {
+                self.error = error.to_string();
+            }
+            return;
+        }
+        if self.screen.external_coordination() {
+            self.discard_external_coordination();
         }
         if self.git_pending.is_some()
             && matches!(
@@ -3763,7 +3797,7 @@ impl Controller {
     }
     fn apply(&mut self, cmd: Command) -> rescue_core::Result<()> {
         match cmd {
-            Command::Collaboration(_) => {
+            Command::Collaboration(_) | Command::ExternalCoordination(_) => {
                 return Err(rescue_core::RescueError::Invalid(
                     "use the explicit collaboration workflow",
                 ));
@@ -6425,6 +6459,9 @@ impl Controller {
                         | Screen::TaskChannel
                         | Screen::ChatCompose
                         | Screen::TaskCompose
+                        | Screen::ExternalCoordination
+                        | Screen::BridgeImport
+                        | Screen::BridgeReview
                         | Screen::ProviderReadiness
                         | Screen::BackendRelayReadiness
                         | Screen::RelayScopeRehearsal
@@ -7409,6 +7446,11 @@ impl Controller {
         {
             return format!("{:?}:{project}:{}", self.screen, view.destination());
         }
+        if self.screen.external_coordination()
+            && let Some(view) = &self.external_coordination_view
+        {
+            return format!("{:?}:{project}:{}", self.screen, view.destination());
+        }
         let task = if self.screen == Screen::Main
             && matches!(self.ui.route, Route::Detail | Route::EditTitle)
         {
@@ -7498,6 +7540,9 @@ impl Controller {
             Screen::TaskChannel => "Shared task channel",
             Screen::ChatCompose => "Record local chat entry",
             Screen::TaskCompose => "Record task message",
+            Screen::ExternalCoordination => "External coordination",
+            Screen::BridgeImport => "Import bridge observation",
+            Screen::BridgeReview => "Review bridge observation",
             Screen::Memory => "Memory",
             Screen::SyncReadiness => "Sync readiness",
             Screen::AuthTarget => "Review credentialed Git target",
@@ -7603,6 +7648,9 @@ impl Controller {
         match self.screen {
             Screen::AgentChat | Screen::TaskChannel | Screen::ChatCompose | Screen::TaskCompose => {
                 self.collaboration_presentation(&mut p)
+            }
+            Screen::ExternalCoordination | Screen::BridgeImport | Screen::BridgeReview => {
+                self.external_coordination_presentation(&mut p)
             }
             Screen::ContextSelect | Screen::ContextReview => {
                 if let Some(r) = &self.context_review {
@@ -11043,6 +11091,7 @@ impl Controller {
                     Route::Agents=>{
                         p.button("Register simulated agent",Command::Screen(Screen::NewAgent));
                         Self::create_team_button(project, &mut p);
+                        Self::external_coordination_entry(project, &mut p);
                         p.row("Provider readiness","Register disconnected provider agents; no live execution","Offline",Command::OpenProviderReadiness);
                         let layout=Layout::for_view(360,640);
                         let page=self.ui.page.min(self.ui.pages(layout)-1);
@@ -11268,6 +11317,9 @@ fn primary_action(cmd: &Command) -> bool {
                 CollaborationCommand::CreateTeam { .. }
                     | CollaborationCommand::RunRehearsal
                     | CollaborationCommand::Save(_)
+            )
+            | Command::ExternalCoordination(
+                ExternalCoordinationCommand::Review(_) | ExternalCoordinationCommand::Save(_)
             )
             | Command::CreateTask
             | Command::CreateAgent
@@ -11855,8 +11907,10 @@ mod jni_bridge {
                     {
                         #[cfg(feature="relay-pairing-client")]
                         if !owns_activity(env,&activity,s){ return Ok(()); }
-                        let ignore_collaboration_value = s.controller.screen.collaboration()
-                            && !matches!(command, Command::Collaboration(CollaborationCommand::Save(_)));
+                        let ignore_collaboration_value = (s.controller.screen.collaboration()
+                            && !matches!(command, Command::Collaboration(CollaborationCommand::Save(_))))
+                            || (s.controller.screen.external_coordination()
+                                && !matches!(command, Command::ExternalCoordination(ExternalCoordinationCommand::Review(_))));
                         #[cfg(feature="relay-pairing-client")]
                         let value=if ignore_collaboration_value || pairing_action_without_value(s.controller.screen,&command){String::new()}else{value.try_to_string(env)?};
                         #[cfg(not(feature="relay-pairing-client"))]
@@ -12835,6 +12889,9 @@ mod jni_bridge {
                             }
                         }
                         s.controller.system_dark = dark;
+                        // Configuration changes invalidate transient bridge
+                        // metadata reviews and any prior save callbacks.
+                        s.controller.discard_external_coordination();
                         #[cfg(feature = "relay-pairing-client")]
                         if matches!(
                             s.controller.screen,
@@ -13103,7 +13160,9 @@ mod jni_bridge {
                             if s.controller.screen == Screen::RelayCatalogObservation {
                                 s.controller.close_profile_edit();
                             }
-                            if s.controller.discard_collaboration() {
+                            if s.controller.discard_collaboration()
+                                || s.controller.discard_external_coordination()
+                            {
                                 true
                             } else if matches!(
                                 s.controller.screen,
@@ -19059,3 +19118,7 @@ mod tests {
 #[cfg(test)]
 #[path = "collaboration_tests.rs"]
 mod collaboration_tests;
+
+#[cfg(test)]
+#[path = "external_coordination_tests.rs"]
+mod external_coordination_tests;

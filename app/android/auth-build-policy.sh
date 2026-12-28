@@ -94,7 +94,7 @@ apk_provider_host_verify_feature_tree() {
         echo "Missing Android Cargo feature graph." >&2
         return 65
     fi
-    if grep -Eiq 'provider[-_]openai[-_]host|provider[-_]usage[-_]receipt|relay[-_]session|relay[-_]attempt[-_]journal|relay[-_]mock[-_]backend|relay[-_]provider[-_]bridge|relay[-_]enrollment[-_]journal|operator[-_]tls|operator[-_]run|operator[-_]provisioning|private[-_]deployment|PrivateDeploymentPlan|ApprovedPrivateDeployment|write_private_invitation|PrivateRelayNetwork|PrivateOperatorRunReview|AuthorizedPrivateOperatorRun|rescue[-_]relay|RelayPairingRegistry|PairingCancellation|PairingSessionRevocation' <<<"$tree"; then
+    if grep -Eiq 'bridge[-_]github[-_]host|provider[-_]openai[-_]host|provider[-_]usage[-_]receipt|relay[-_]session|relay[-_]attempt[-_]journal|relay[-_]mock[-_]backend|relay[-_]provider[-_]bridge|relay[-_]enrollment[-_]journal|operator[-_]tls|operator[-_]run|operator[-_]provisioning|private[-_]deployment|PrivateDeploymentPlan|ApprovedPrivateDeployment|write_private_invitation|PrivateRelayNetwork|PrivateOperatorRunReview|AuthorizedPrivateOperatorRun|rescue[-_]relay|RelayPairingRegistry|PairingCancellation|PairingSessionRevocation' <<<"$tree"; then
         echo "Host-only provider/relay transport must not be enabled for Android." >&2
         return 65
     fi

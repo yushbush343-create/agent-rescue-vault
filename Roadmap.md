@@ -118,6 +118,10 @@ The master development prompt supersedes the early 20-phase grouping. The prior 
 - [x] Bounded durable per-agent histories and separate per-task shared advisory messages, exact revision-bound writes, old checkpoint compatibility, no automatic dispatch or public export
 - [x] Actual local scripted rehearsal with five dependent simulated tasks, independent chats, shared messages, 50% interruption, durable checkpoint and Developer-to-Reviewer handoff, reopen and exact receipt checks (QA37 software)
 - [x] Native Android local team, chat and shared task-channel views, explicit disposable rehearsal, protected bounded input and stale/cancel/lifecycle policy (QA37 host controller tests; physical device pending)
+- [x] QA38 read-only Termux bridge observation import, fixed source identifiers, exact readiness marker consistency, bounded metadata, no identity/status promotion or public-body egress
+- [x] QA38 host-only one-shot reviewed GitHub comment read adapter and offline copied observation inspection; tests mock the HTTP response, not actual host credential acceptance
+- [x] QA38 reviewed local simulated assignment completion and exact stopped checkpoint handoff with revision CAS, duplicate/stale-owner denial (software)
+- [ ] Actual authenticated bridge transport on phone or separately authorized host, both agent participants independently reported and verified; live queue dispatch, execution and recovery only after authorization
 - [ ] Physical Android acceptance, real provider-supported conversation execution, scoped task delivery and independent agent responses
 - [ ] Actual private/group communication between connected agents, consented shared context delivery, parallel/swarm orchestration and execution environment leases
 

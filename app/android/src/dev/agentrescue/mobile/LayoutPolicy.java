@@ -29,6 +29,7 @@ final class LayoutPolicy {
             case "Sync readiness": case "Memory": case "Git conflict snapshot": case "Git tree result":
             case "Provider readiness": case "Register disconnected provider agent": case "Agents":
             case "Agent chat": case "Shared task channel": case "Record local chat entry": case "Record task message":
+            case "External coordination": case "Import bridge observation": case "Review bridge observation":
             case "Choose provider profile kind": case "Register disconnected provider profile":
             case "Review provider profile removal": case "Backend relay readiness": case "Local relay scope rehearsal":
             case "Select context notes": case "Review exact context": case "Local review approved":
@@ -82,6 +83,7 @@ final class LayoutPolicy {
     static boolean detachTransientReview(String title){
         return transientCredentialedScreen(title)||historicalCheckoutReview(title)||"Git tree result".equals(title)
                 ||collaborationDraftInput(title)||"Agent chat".equals(title)||"Shared task channel".equals(title)
+                ||bridgeObservationScreen(title)
                 ||checkoutPublicationScreen(title)||providerProfileInput(title)
                 ||"Choose provider profile kind".equals(title)||"Review provider profile removal".equals(title)
                 ||backendRelayReadinessScreen(title)||localRelayScopeRehearsalScreen(title)||relayEnrollmentReviewScreen(title);
@@ -127,6 +129,7 @@ final class LayoutPolicy {
     static boolean ordinaryInputAllowed(String screen,String field,boolean numeric,boolean multiline){
         if(relayEnrollmentReviewScreen(screen)||backendRelayReadinessScreen(screen)||localRelayScopeRehearsalScreen(screen)||"Provider readiness".equals(screen)||"Choose provider profile kind".equals(screen)
                 ||"Review provider profile removal".equals(screen))return false;
+        if(bridgeObservationScreen(screen))return bridgeObservationDraft(screen)&&"Observation metadata".equals(field)&&!numeric&&multiline;
         if(collaborationDraftInput(screen))return "Message".equals(field)&&!numeric&&multiline;
         if("Agent chat".equals(screen)||"Shared task channel".equals(screen))return false;
         if(providerProfileLabelInput(screen))return "Profile label".equals(field)&&!numeric&&!multiline;
@@ -137,7 +140,11 @@ final class LayoutPolicy {
     static boolean collaborationDraftInput(String title){
         return "Record local chat entry".equals(title)||"Record task message".equals(title);
     }
-    static boolean privateDraftInput(String title){return "Replacement commit details".equals(title)||collaborationDraftInput(title);}
+    static boolean bridgeObservationDraft(String title){return "Import bridge observation".equals(title);}
+    static boolean bridgeObservationScreen(String title){
+        return bridgeObservationDraft(title)||"External coordination".equals(title)||"Review bridge observation".equals(title);
+    }
+    static boolean privateDraftInput(String title){return "Replacement commit details".equals(title)||collaborationDraftInput(title)||bridgeObservationDraft(title);}
     static boolean offlineReplacementScreen(String title){
         return "Replacement commit details".equals(title)||"Review offline replacement".equals(title)
                 ||"Local replacement planned".equals(title)||"Sync attempt journal".equals(title)

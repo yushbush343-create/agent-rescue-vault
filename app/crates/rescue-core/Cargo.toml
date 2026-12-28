@@ -37,6 +37,7 @@ relay-pairing = ["dep:zeroize"]
 relay-pairing-client = ["relay-pairing", "relay-https-client"]
 authenticated-git = ["remote-https", "dep:base64", "dep:zeroize", "dep:log"]
 provider-openai-host = ["remote-https", "dep:zeroize", "dep:log"]
+bridge-github-host = ["remote-https", "dep:zeroize", "dep:log"]
 
 [target.'cfg(target_os = "android")'.dependencies.ureq]
 version = "=3.6.0"

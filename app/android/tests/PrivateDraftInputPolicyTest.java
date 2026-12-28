@@ -18,6 +18,12 @@ public final class PrivateDraftInputPolicyTest {
         }
         ok(PrivateDraftInputPolicy.byteCap("Agent chat","Message")==0);
         ok(PrivateDraftInputPolicy.byteCap("Shared task channel","Message")==0);
+        ok(PrivateDraftInputPolicy.byteCap("Import bridge observation","Observation metadata")==2048);
+        ok(PrivateDraftInputPolicy.byteCap("Import bridge observation","Token")==0);
+        ok(PrivateDraftInputPolicy.byteCap("Review bridge observation","Observation metadata")==0);
+        ok(PrivateDraftInputPolicy.byteCap("External coordination","Observation metadata")==0);
+        ok(accepts("",0,0,"😀".repeat(512),2048));
+        ok(!accepts("",0,0,"😀".repeat(513),2048));
         String screen="Replacement commit details";
         ok(PrivateDraftInputPolicy.byteCap(screen,"Author name")==128);
         ok(PrivateDraftInputPolicy.byteCap(screen,"Author email")==254);

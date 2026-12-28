@@ -761,3 +761,33 @@ fmt/diff and ARM64 APK checks. Physical Tecno/device runtime remains unverified.
 Actual autonomous provider collaboration, provider eligibility/authorization,
 execution environments, backend deployment and real shared delivery remain open.
 See [QA37 local collaboration](app/docs/QA37-LOCAL-COLLABORATION.md).
+
+## QA38 — Read-only external bridge integration
+
+Owner chose ChatGPT + Chat BBT via the Termux bridge. QA38 adds a bounded
+historical observation model separate from simulated agent and provider state,
+a reviewed native metadata import, and an opt-in host-only fixed repository
+GitHub comment reader. Exact source IDs, timestamps, marker/digest binding,
+strict schema, duplicate/conflict handling, and project revision CAS prevent
+silently changing recorded evidence. No raw comment bodies, credentials,
+provider status, execution permission or task approval are imported. Existing
+task-history public Markdown export remains metadata-only and excludes bridge
+observations. The Android host-only credential/transport feature is excluded.
+
+A consuming reviewed local task completion or stopped checkpoint handoff binds
+the exact persisted project revision, owner and checkpoint. Existing SQLite
+CAS/atomic receipts remain authoritative; no distributed lease or automatic
+external task retries are implied.
+
+Six specialists participated in a focused implementation/QA wave. Actual
+GitHub connector-read readiness and planning-result comments were converted
+offline into sanitized metadata with the verified CLI under a syscall-blocking
+filter. The host REST transport was tested against bounded synthetic responses,
+not live host authentication. Self-reported labels are not identities, live
+agent status, or dispatch authority. No live provider calls, bridge repo
+mutations, paid operations, credentials or phone execution were undertaken.
+894 all-feature Rust tests, 787 default host tests, separately run optional
+fresh certificate smoke, 1,447 Android JVM policy cases; strict host Clippy and
+fmt/diff passed. QA38 remains a read-only bridge integration foundation;
+physical native testing, a separately authenticated live connection and real
+workflow dispatch remain open. See [QA38 bridge coordination](app/docs/QA38-BRIDGE-COORDINATION.md).

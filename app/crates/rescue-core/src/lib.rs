@@ -1,4 +1,12 @@
 pub mod agents;
+#[cfg(all(feature = "bridge-github-host", target_os = "android"))]
+compile_error!("Bridge GitHub credentials and transport must remain host-only");
+#[cfg(all(
+    feature = "bridge-github-host",
+    any(target_os = "linux", target_os = "windows", target_os = "macos")
+))]
+pub mod bridge_github_host;
+pub mod bridge_observation;
 pub mod checkout_private_root;
 pub mod collaboration;
 pub mod collaboration_demo;
@@ -40,6 +48,7 @@ pub mod provider_catalog;
 #[cfg(all(test, feature = "authenticated-git"))]
 mod qa36_adversarial;
 pub mod recovery;
+pub mod reviewed_local_claim;
 pub mod simulation;
 pub mod tasks;
 use fs2::FileExt;
@@ -138,6 +147,8 @@ pub struct Project {
     workflow: tasks::TaskWorkflow,
     #[serde(skip_serializing_if = "collaboration::Collaboration::is_empty")]
     collaboration: collaboration::Collaboration,
+    #[serde(skip_serializing_if = "bridge_observation::BridgeObservations::is_empty")]
+    bridge_observations: bridge_observation::BridgeObservations,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -153,6 +164,8 @@ struct RawProject {
     workflow: tasks::TaskWorkflow,
     #[serde(default)]
     collaboration: collaboration::Collaboration,
+    #[serde(default)]
+    bridge_observations: bridge_observation::BridgeObservations,
 }
 impl From<RawProject> for Project {
     fn from(p: RawProject) -> Self {
@@ -165,6 +178,7 @@ impl From<RawProject> for Project {
             agents: p.agents,
             workflow: p.workflow,
             collaboration: p.collaboration,
+            bridge_observations: p.bridge_observations,
         }
     }
 }
@@ -198,6 +212,7 @@ impl Project {
             agents: Default::default(),
             workflow: Default::default(),
             collaboration: Default::default(),
+            bridge_observations: Default::default(),
         })
     }
     pub fn id(&self) -> &str {
@@ -373,6 +388,7 @@ impl Project {
         self.agents.validate_against(self)?;
         self.workflow.validate(&self.tasks)?;
         self.collaboration.validate_against(self)?;
+        self.bridge_observations.validate()?;
         Ok(())
     }
 }

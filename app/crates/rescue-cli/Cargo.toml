@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [features]
 provider-openai-host = ["rescue-core/provider-openai-host"]
+bridge-github-host = ["rescue-core/bridge-github-host"]
 
 [dependencies]
 blake3.workspace = true
