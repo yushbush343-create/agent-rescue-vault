@@ -1,4 +1,7 @@
 # Roadmap
+
+[Agent Rescue development plan and workflow diagrams](Agent%20Rescue%20Development%20Plan.md)
+
 The master development prompt supersedes the early 20-phase grouping. The prior checklist is retained below for traceability, not a second completion counter.
 
 - [ ] Phase 1 — Foundation (in progress)
